@@ -32,7 +32,7 @@ This repository provides a fast, stable, low-context **ADB smartphone control en
      - UI hierarchy dumps MUST prune invisible/empty container noise and enforce hard `max_nodes` and `max_chars` limits, exposing compact `#ref`-indexed interactive elements instead of raw multi-kilobyte XML.
 4. **Payment & Sensitive-Screen Mandatory Human Confirmation Guardrail**:
    - Every mutating action (`tap`, `swipe`, `input`, confirm `key`, app stop/sensitive launch) MUST pass through `ActionGuard` before reaching the phone.
-   - Payment apps/cashiers (Alipay, WeChat Pay, UnionPay, banking/wallet apps), system security/biometric/permission/installer/reset flows, windows with `FLAG_SECURE` (`fl=... SECURE`), and sensitive UI action keywords (支付/付款/转账/密码/卸载/恢复出厂/授权登录等) MUST block by default and return a structured `ConfirmationRequired` response with a single-use, short-TTL, action-bound `confirm_token`.
+   - Payment apps/cashiers (Alipay, WeChat Pay, UnionPay, banking/wallet apps), system security/biometric/permission/installer/reset flows, windows with `FLAG_SECURE` (`fl=... SECURE`), and sensitive UI action keywords (支付/付款/转账/密码/卸载/恢复出厂/授权登录等) MUST block by default by raising `GuardBlockedError` (`code="confirmation_required"`, details on `exc.confirmation` / `exc.details`, flat CLI/MCP payload via `exc.to_response_dict()`) containing a single-use, short-TTL, action-bound `confirm_token`.
    - Safe read-only perception (`status`, `observe`, `doctor`) and safe escape keys (`back`, `home`, `sleep`) MUST remain unblocked so the agent/user can always safely exit a sensitive screen.
 5. **Zero Leftover Processes & Temporary Files**:
    - Never leave orphaned `adb`, `uiautomator`, `TspiFastUi`, or `screenrecord` processes on the board or phone.

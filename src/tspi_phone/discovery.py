@@ -15,6 +15,7 @@ from .exceptions import (
     DeviceNotFoundError,
     LockTimeoutError,
 )
+from .tasks import cancellable_sleep
 from .transport import AdbTransport, CancelLike, ensure_allowed_serial, is_blocked_serial
 
 try:
@@ -315,7 +316,7 @@ class DeviceLock:
                             f"Phone lock {self.path} is busy after {self.timeout_sec:.1f}s",
                             details={"lock_path": str(self.path)},
                         )
-                    time.sleep(0.025)
+                    cancellable_sleep(cancel_token, 0.025)
         except BaseException:
             os.close(fd)
             raise

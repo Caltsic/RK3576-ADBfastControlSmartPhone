@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
-from .system_ops import SETTING_ACTIONS
+from .system_ops import SETTING_ACTIONS, resolve_setting_action
 from .tasks import CancellationToken, TaskController
 
 if TYPE_CHECKING:
@@ -72,9 +72,15 @@ _EXACT_COMMAND_MAP: dict[str, tuple[str, dict[str, Any]]] = {
     "cancel": ("interrupt", {}),
     "abort": ("interrupt", {}),
     "停": ("interrupt", {}),
+    "停下": ("interrupt", {}),
     "停止": ("interrupt", {}),
     "别动": ("interrupt", {}),
     "取消": ("interrupt", {}),
+    "等一下": ("interrupt", {}),
+    "先停": ("interrupt", {}),
+    "先停下": ("interrupt", {}),
+    "住手": ("interrupt", {}),
+    "别操作了": ("interrupt", {}),
     # Navigation
     "back": ("key", {"key": "back"}),
     "返回": ("key", {"key": "back"}),
@@ -83,7 +89,10 @@ _EXACT_COMMAND_MAP: dict[str, tuple[str, dict[str, Any]]] = {
     "桌面": ("key", {"key": "home"}),
     "回到桌面": ("key", {"key": "home"}),
     "回桌面": ("key", {"key": "home"}),
+    "返回桌面": ("key", {"key": "home"}),
     "主页": ("key", {"key": "home"}),
+    "回到主页": ("key", {"key": "home"}),
+    "回主页": ("key", {"key": "home"}),
     "recents": ("key", {"key": "recents"}),
     "recent": ("key", {"key": "recents"}),
     "多任务": ("key", {"key": "recents"}),
@@ -101,13 +110,41 @@ _EXACT_COMMAND_MAP: dict[str, tuple[str, dict[str, Any]]] = {
     "volume_up": ("key", {"key": "volume_up"}),
     "vol_up": ("key", {"key": "volume_up"}),
     "大声": ("key", {"key": "volume_up"}),
+    "大声点": ("key", {"key": "volume_up"}),
     "大声一点": ("key", {"key": "volume_up"}),
     "音量加": ("key", {"key": "volume_up"}),
+    "音量调大": ("key", {"key": "volume_up"}),
+    "音量大点": ("key", {"key": "volume_up"}),
+    "音量大一点": ("key", {"key": "volume_up"}),
+    "音量调大一点": ("key", {"key": "volume_up"}),
+    "音量调大点": ("key", {"key": "volume_up"}),
+    "声音大点": ("key", {"key": "volume_up"}),
+    "声音大一点": ("key", {"key": "volume_up"}),
+    "声音调大": ("key", {"key": "volume_up"}),
+    "声音调大一点": ("key", {"key": "volume_up"}),
+    "调大音量": ("key", {"key": "volume_up"}),
+    "调大声音": ("key", {"key": "volume_up"}),
+    "增大音量": ("key", {"key": "volume_up"}),
+    "音量加大": ("key", {"key": "volume_up"}),
     "volume_down": ("key", {"key": "volume_down"}),
     "vol_down": ("key", {"key": "volume_down"}),
     "小声": ("key", {"key": "volume_down"}),
+    "小声点": ("key", {"key": "volume_down"}),
     "小声一点": ("key", {"key": "volume_down"}),
     "音量减": ("key", {"key": "volume_down"}),
+    "音量调小": ("key", {"key": "volume_down"}),
+    "音量小点": ("key", {"key": "volume_down"}),
+    "音量小一点": ("key", {"key": "volume_down"}),
+    "音量调小一点": ("key", {"key": "volume_down"}),
+    "音量调小点": ("key", {"key": "volume_down"}),
+    "声音小点": ("key", {"key": "volume_down"}),
+    "声音小一点": ("key", {"key": "volume_down"}),
+    "声音调小": ("key", {"key": "volume_down"}),
+    "声音调小一点": ("key", {"key": "volume_down"}),
+    "调小音量": ("key", {"key": "volume_down"}),
+    "调小声音": ("key", {"key": "volume_down"}),
+    "减小音量": ("key", {"key": "volume_down"}),
+    "音量减小": ("key", {"key": "volume_down"}),
     "mute": ("key", {"key": "mute"}),
     "静音": ("key", {"key": "mute"}),
     "play_pause": ("key", {"key": "media_play_pause"}),
@@ -120,23 +157,44 @@ _EXACT_COMMAND_MAP: dict[str, tuple[str, dict[str, Any]]] = {
     "prev": ("key", {"key": "media_prev"}),
     "media_prev": ("key", {"key": "media_prev"}),
     "上一首": ("key", {"key": "media_prev"}),
-    # Scrolling
+    # Scrolling & short-video feeds (`direction="down"` scrolls content down = finger swipes up = next video)
     "scroll_down": ("swipe", {"direction": "down"}),
     "下滑": ("swipe", {"direction": "down"}),
     "往下滑": ("swipe", {"direction": "down"}),
     "往下翻": ("swipe", {"direction": "down"}),
     "下一页": ("swipe", {"direction": "down"}),
+    "下一个": ("swipe", {"direction": "down"}),
+    "下一个视频": ("swipe", {"direction": "down"}),
+    "下个视频": ("swipe", {"direction": "down"}),
+    "刷下一个": ("swipe", {"direction": "down"}),
+    "下一条": ("swipe", {"direction": "down"}),
+    "下一条视频": ("swipe", {"direction": "down"}),
+    "换一个": ("swipe", {"direction": "down"}),
+    "滑下一个": ("swipe", {"direction": "down"}),
+    "next_video": ("swipe", {"direction": "down"}),
     "scroll_up": ("swipe", {"direction": "up"}),
     "上滑": ("swipe", {"direction": "up"}),
     "往上滑": ("swipe", {"direction": "up"}),
     "往上翻": ("swipe", {"direction": "up"}),
     "上一页": ("swipe", {"direction": "up"}),
+    "上一个": ("swipe", {"direction": "up"}),
+    "上一个视频": ("swipe", {"direction": "up"}),
+    "上个视频": ("swipe", {"direction": "up"}),
+    "刷上一个": ("swipe", {"direction": "up"}),
+    "上一条": ("swipe", {"direction": "up"}),
+    "上一条视频": ("swipe", {"direction": "up"}),
+    "滑上一个": ("swipe", {"direction": "up"}),
+    "prev_video": ("swipe", {"direction": "up"}),
     "scroll_left": ("swipe", {"direction": "left"}),
     "左滑": ("swipe", {"direction": "left"}),
     "往左滑": ("swipe", {"direction": "left"}),
     "scroll_right": ("swipe", {"direction": "right"}),
     "右滑": ("swipe", {"direction": "right"}),
     "往右滑": ("swipe", {"direction": "right"}),
+    # Explicit double-tap center (e.g. Douyin double-tap like; generic "点个赞" stays with slow brain for #ref accuracy)
+    "双击点赞": ("double_tap", {"x": 0.5, "y": 0.5, "normalized": True}),
+    "双击屏幕": ("double_tap", {"x": 0.5, "y": 0.5, "normalized": True}),
+    "double_tap": ("double_tap", {"x": 0.5, "y": 0.5, "normalized": True}),
     # System shade, search & quick read
     "notifications": ("statusbar", {"panel": "notifications"}),
     "通知栏": ("statusbar", {"panel": "notifications"}),
@@ -154,6 +212,57 @@ _EXACT_COMMAND_MAP: dict[str, tuple[str, dict[str, Any]]] = {
 
 _OPEN_CMD_RE = re.compile(r"^(?:open[:\s]+|launch[:\s]+|打开\s*)(.+)$", re.IGNORECASE)
 _SETTING_CMD_RE = re.compile(r"^setting[:\s]+(.+)$", re.IGNORECASE)
+_VALID_APP_TARGET_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+(?:/[A-Za-z0-9_.$]+)?$"
+)
+_SPOKEN_PREFIX_RE = re.compile(
+    r"^(?:麻烦你?|请你?|帮我|给我|帮忙|please\s+|can\s+you\s+|help\s+me\s+)\s*",
+    re.IGNORECASE,
+)
+_SPOKEN_SUFFIX_RE = re.compile(
+    r"\s*(?:一下|一哈|吧|呀|啊|呢|呗|哦|好吗|谢谢|\s+please)$",
+    re.IGNORECASE,
+)
+_PUNCT_STRIP = " 。，！？!?.,;；"
+
+
+def normalize_spoken_command(command: str) -> str:
+    """Normalize ASR punctuation and strictly anchored polite prefixes/suffixes (never strips '把').
+
+    Short-circuits immediately whenever an exact command in `_EXACT_COMMAND_MAP` is reached so
+    phrases like `'等一下'` or `'请帮我等一下吧'` are never over-stripped into `'等'`.
+    """
+    s = (command or "").strip().strip(_PUNCT_STRIP)
+    if not s or s.lower() in _EXACT_COMMAND_MAP:
+        return s
+    # Strip up to 2 polite prefixes, stopping as soon as an exact command matches
+    for _ in range(2):
+        nxt = _SPOKEN_PREFIX_RE.sub("", s, count=1).strip(_PUNCT_STRIP)
+        if nxt and nxt != s:
+            s = nxt
+            if s.lower() in _EXACT_COMMAND_MAP:
+                return s
+        else:
+            break
+    # Strip up to 2 polite suffixes, stopping as soon as an exact command matches
+    for _ in range(2):
+        nxt = _SPOKEN_SUFFIX_RE.sub("", s, count=1).strip(_PUNCT_STRIP)
+        if nxt and nxt != s:
+            s = nxt
+            if s.lower() in _EXACT_COMMAND_MAP:
+                return s
+        else:
+            break
+    return s
+
+
+def is_interrupt_command(command: str) -> bool:
+    """Return True if `command` maps to an L0 emergency interrupt (used by lock-free MCP barge-in)."""
+    cleaned = normalize_spoken_command(command)
+    if not cleaned:
+        return False
+    entry = _EXACT_COMMAND_MAP.get(cleaned.lower())
+    return entry is not None and entry[0] == "interrupt"
 
 
 @dataclass(frozen=True)
@@ -270,57 +379,70 @@ class FastPathRouter:
         return None
 
     def match(self, command: str) -> FastPathIntent | None:
-        """Deterministically match a command or short utterance to an L0 intent."""
+        """Deterministically match a command or short spoken utterance to an L0 intent."""
         raw = (command or "").strip()
         if not raw:
             return None
-        # Strip trailing Chinese/English punctuation common in ASR outputs
-        cleaned = raw.strip(" 。，！？!.,;；")
-        low = cleaned.lower()
+        # Try bare punctuation-stripped form first, then polite-filler normalized spoken form
+        bare = raw.strip(_PUNCT_STRIP)
+        cleaned = normalize_spoken_command(raw)
+        candidates = [bare] if bare == cleaned else [bare, cleaned]
 
         for fn in self._custom_matchers:
-            hit = fn(cleaned)
-            if hit is not None:
-                return hit
+            for cand in candidates:
+                hit = fn(cand)
+                if hit is not None:
+                    return hit
 
-        if low in _EXACT_COMMAND_MAP:
-            action, args = _EXACT_COMMAND_MAP[low]
-            return FastPathIntent(action=action, args=dict(args), raw=raw, matched_rule=f"exact:{low}")
+        for cand in candidates:
+            low = cand.lower()
+            if low in _EXACT_COMMAND_MAP:
+                action, args = _EXACT_COMMAND_MAP[low]
+                return FastPathIntent(action=action, args=dict(args), raw=raw, matched_rule=f"exact:{low}")
 
-        ms = _SETTING_CMD_RE.match(cleaned)
-        if ms:
-            setting_name = ms.group(1).strip()
-            if setting_name:
-                if self._is_parameterized_setting(setting_name):
-                    return None
-                return FastPathIntent(
-                    action="open_setting",
-                    args={"setting": setting_name},
-                    raw=raw,
-                    matched_rule="prefix:setting",
-                )
-
-        m = _OPEN_CMD_RE.match(cleaned)
-        if m:
-            target = m.group(1).strip()
-            if target:
-                if self._is_parameterized_setting(target):
-                    return None
-                setting_hit = self._match_open_setting_alias(target)
-                if setting_hit is not None:
+        for cand in candidates:
+            ms = _SETTING_CMD_RE.match(cand)
+            if ms:
+                setting_name = ms.group(1).strip()
+                if setting_name:
+                    if self._is_parameterized_setting(setting_name):
+                        return None
+                    try:
+                        resolve_setting_action(setting_name)
+                    except ValueError:
+                        # Unrecognized target (or trailing polite filler on `bare`): try next candidate / fall through
+                        continue
                     return FastPathIntent(
                         action="open_setting",
-                        args={"setting": setting_hit},
+                        args={"setting": setting_name},
                         raw=raw,
-                        matched_rule="prefix:open_setting",
+                        matched_rule="prefix:setting",
                     )
-                pkg = self.resolve_app_alias(target)
-                return FastPathIntent(
-                    action="launch_app",
-                    args={"app": pkg, "alias": target},
-                    raw=raw,
-                    matched_rule="prefix:open",
-                )
+
+            m = _OPEN_CMD_RE.match(cand)
+            if m:
+                target = m.group(1).strip()
+                if target:
+                    if self._is_parameterized_setting(target):
+                        return None
+                    setting_hit = self._match_open_setting_alias(target)
+                    if setting_hit is not None:
+                        return FastPathIntent(
+                            action="open_setting",
+                            args={"setting": setting_hit},
+                            raw=raw,
+                            matched_rule="prefix:open_setting",
+                        )
+                    # Guard against greedy free-form utterances (e.g. "帮我打开微信给张三发消息"):
+                    # only launch via L0 when target is a registered alias or valid pkg / pkg/.Activity.
+                    if target.lower() in self._aliases or _VALID_APP_TARGET_RE.match(target):
+                        pkg = self.resolve_app_alias(target)
+                        return FastPathIntent(
+                            action="launch_app",
+                            args={"app": pkg, "alias": target},
+                            raw=raw,
+                            matched_rule="prefix:open",
+                        )
         return None
 
     def execute(
@@ -361,6 +483,14 @@ class FastPathRouter:
         elif intent.action == "swipe":
             res = self._controller.swipe(
                 direction=intent.args["direction"],
+                confirm_token=confirm_token,
+                cancel_token=cancel_token,
+            )
+        elif intent.action == "double_tap":
+            res = self._controller.double_tap(
+                x=intent.args["x"],
+                y=intent.args["y"],
+                normalized=bool(intent.args.get("normalized", True)),
                 confirm_token=confirm_token,
                 cancel_token=cancel_token,
             )

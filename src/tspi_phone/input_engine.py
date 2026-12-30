@@ -14,6 +14,7 @@ from typing import Any
 from .discovery import PhoneCapabilities
 from .exceptions import AdbTransportError, DeviceLockedError, PermissionMonitorError, TaskCancelledError
 from .state import ScreenState
+from .tasks import cancellable_sleep
 from .transport import AdbTransport, CancelLike, ShellResult
 
 # Safe single-token ASCII characters accepted directly by Android `input text` without IME/quoting hazards
@@ -720,10 +721,7 @@ def input_text(
             keyevent(transport, serial, "paste", cancel_token=cancel_token)
             # Allow target app's async ClipboardManager.getPrimaryClip() to complete before modifying clipboard
             if clear_clipboard_after or restore_clipboard:
-                if cancel_token is not None and hasattr(cancel_token, "sleep"):
-                    cancel_token.sleep(0.12)
-                else:
-                    time.sleep(0.12)
+                cancellable_sleep(cancel_token, 0.12)
         finally:
             # Always perform cleanup best-effort without cancel_token so cancellation never aborts cleanup or masks errors
             if clear_clipboard_after:

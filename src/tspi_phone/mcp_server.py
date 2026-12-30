@@ -22,7 +22,7 @@ from .config import (
 )
 from .controller import PhoneController
 from .exceptions import GuardBlockedError, PhoneError
-from .fastpath import FastPathRouter
+from .fastpath import FastPathRouter, is_interrupt_command
 from .guard import ActionGuard
 from .tasks import TaskController
 
@@ -38,7 +38,7 @@ MCP_INSTRUCTIONS = (
     "instead of paging across launcher screens to find apps or settings. "
     "2) Call phone_observe once for compact state, #ref-indexed pruned UI elements (fastui zero-idle accessibility by default), and a <=96KiB JPEG preview. "
     "Prefer phone_tap(ref=...) / phone_input(ref=..., text=...) over raw pixel coordinates; when using coordinates from a scaled image, pass normalized=true in [0,1]. "
-    "If ui.text_omitted=true (degraded fast dumpsys) or ui.sparse=true (Canvas/video/Flutter/WebView), call phone_observe(include_screenshot=true, ui_mode='none') to inspect visually via fastcap. "
+    "If ui.text_omitted=true (degraded fast dumpsys) or ui.sparse=true (Canvas/video/Flutter/WebView), call phone_observe(include_screenshot=true, ui_mode='none') or annotate_som=true to inspect visually via fastcap. "
     "3) Clients that offload MCP images to disk (e.g. agy) should pass return_image=false and read screenshot.path directly. "
     "4) Use phone_status(include_sysinfo=true) for fast screen/lock/app/FLAG_SECURE/battery/wifi/bt/volume reads, phone_tap(double_tap=true or long_press_ms>0), "
     "phone_swipe(drag=true for drag-and-drop), phone_key(keys=[...] for chords), phone_clipboard, and phone_wait(package/text). "
@@ -76,6 +76,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "max_nodes": {"type": "integer", "description": "Max pruned UI elements (default 60)."},
                 "max_chars": {"type": "integer", "description": "Max JSON chars for UI block (default 4500)."},
                 "force_refresh": {"type": "boolean", "description": "Bypass short UI TTL cache."},
+                "annotate_som": {"type": "boolean", "description": "Draw #ref Set-of-Mark boxes onto screenshot (default false)."},
             },
         },
     },
@@ -388,19 +389,28 @@ class MCPPhoneSession:
             self._closed = True
             self._close_ctrl_locked(remove_auto_temps=True)
 
+    @staticmethod
+    def _mcp_error(code: str, message: str) -> dict[str, Any]:
+        return {
+            "content": [{"type": "text", "text": _compact_json({"error": code, "message": message})}],
+            "isError": True,
+        }
+
+    @classmethod
+    def _mcp_exception(cls, exc: Exception) -> dict[str, Any]:
+        if isinstance(exc, GuardBlockedError):
+            return {"content": [{"type": "text", "text": _compact_json(exc.to_response_dict())}], "isError": True}
+        if isinstance(exc, ValueError):
+            return cls._mcp_error("invalid_argument", str(exc))
+        if isinstance(exc, PhoneError):
+            return {"content": [{"type": "text", "text": _compact_json(exc.to_dict())}], "isError": True}
+        return cls._mcp_error("internal_error", str(exc))
+
     def handle_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         # Fast lock-free path for L0 emergency stop so voice/agent barge-in never blocks on I/O!
         if name == "phone_fastpath":
             raw_cmd = args.get("command")
-            if isinstance(raw_cmd, str) and raw_cmd.strip().lower().strip(" 。，！？!.,;；") in (
-                "stop",
-                "cancel",
-                "abort",
-                "停",
-                "停止",
-                "别动",
-                "取消",
-            ):
+            if isinstance(raw_cmd, str) and is_interrupt_command(raw_cmd):
                 interrupted = self.tasks.interrupt("l0_fastpath_stop")
                 return {
                     "content": [
@@ -431,24 +441,15 @@ class MCPPhoneSession:
                 w_interval = _opt_num(args, "poll_interval_sec", 0.5)
                 assert w_timeout is not None and w_interval is not None
             except ValueError as exc:
-                return {
-                    "content": [{"type": "text", "text": _compact_json({"error": "invalid_argument", "message": str(exc)})}],
-                    "isError": True,
-                }
+                return self._mcp_exception(exc)
 
             with self._mu:
                 self._cancel_timer_locked()
                 try:
                     ctrl, _ = self._ensure_ctrl_locked()
-                except PhoneError as exc:
-                    self._arm_timer_locked()
-                    return {"content": [{"type": "text", "text": _compact_json(exc.to_dict())}], "isError": True}
                 except Exception as exc:
                     self._arm_timer_locked()
-                    return {
-                        "content": [{"type": "text", "text": _compact_json({"error": "internal_error", "message": str(exc)})}],
-                        "isError": True,
-                    }
+                    return self._mcp_exception(exc)
                 self._in_flight += 1
 
             try:
@@ -464,18 +465,8 @@ class MCPPhoneSession:
                         cancel_token=wtok,
                     )
                 return {"content": [{"type": "text", "text": _compact_json(res)}]}
-            except ValueError as exc:
-                return {
-                    "content": [{"type": "text", "text": _compact_json({"error": "invalid_argument", "message": str(exc)})}],
-                    "isError": True,
-                }
-            except PhoneError as exc:
-                return {"content": [{"type": "text", "text": _compact_json(exc.to_dict())}], "isError": True}
             except Exception as exc:
-                return {
-                    "content": [{"type": "text", "text": _compact_json({"error": "internal_error", "message": str(exc)})}],
-                    "isError": True,
-                }
+                return self._mcp_exception(exc)
             finally:
                 with self._mu:
                     self._in_flight = max(0, self._in_flight - 1)
@@ -487,26 +478,8 @@ class MCPPhoneSession:
             try:
                 ctrl, router = self._ensure_ctrl_locked()
                 return self._dispatch_locked(name, args, ctrl, router)
-            except GuardBlockedError as exc:
-                payload = {
-                    "ok": False,
-                    "error": exc.code,
-                    "message": str(exc),
-                    **exc.confirmation,
-                }
-                return {"content": [{"type": "text", "text": _compact_json(payload)}], "isError": True}
-            except ValueError as exc:
-                return {
-                    "content": [{"type": "text", "text": _compact_json({"error": "invalid_argument", "message": str(exc)})}],
-                    "isError": True,
-                }
-            except PhoneError as exc:
-                return {"content": [{"type": "text", "text": _compact_json(exc.to_dict())}], "isError": True}
             except Exception as exc:
-                return {
-                    "content": [{"type": "text", "text": _compact_json({"error": "internal_error", "message": str(exc)})}],
-                    "isError": True,
-                }
+                return self._mcp_exception(exc)
             finally:
                 self._in_flight = max(0, self._in_flight - 1)
                 self._arm_timer_locked()
@@ -545,6 +518,7 @@ class MCPPhoneSession:
             max_nodes = _opt_int(args, "max_nodes", DEFAULT_UI_MAX_NODES)
             max_chars = _opt_int(args, "max_chars", DEFAULT_UI_MAX_CHARS)
             force_refresh = _opt_bool(args, "force_refresh", False)
+            annotate_som = _opt_bool(args, "annotate_som", False)
             assert max_width is not None and max_inline_bytes is not None and max_nodes is not None and max_chars is not None
 
             obs = ctrl.observe(
@@ -557,6 +531,7 @@ class MCPPhoneSession:
                 max_nodes=max_nodes,
                 max_chars=max_chars,
                 force_refresh=force_refresh,
+                annotate_som=annotate_som,
             )
             meta = obs.to_compact_dict(max_ui_chars=max_chars, include_base64=False)
             content: list[dict[str, Any]] = [{"type": "text", "text": _compact_json(meta)}]

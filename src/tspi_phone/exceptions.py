@@ -77,6 +77,15 @@ class GuardBlockedError(PhoneError):
         super().__init__(message, details=confirmation)
         self.confirmation = confirmation
 
+    def to_response_dict(self) -> dict[str, Any]:
+        """Structured flat payload used by CLI and MCP when human confirmation is required."""
+        return {
+            "ok": False,
+            "error": self.code,
+            "message": str(self),
+            **self.confirmation,
+        }
+
 
 class TaskCancelledError(PhoneError):
     """Raised when an operation is preempted or cancelled via CancellationToken."""

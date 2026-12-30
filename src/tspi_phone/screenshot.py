@@ -22,9 +22,20 @@ from .exceptions import AdbTransportError, TaskCancelledError
 from .transport import AdbTransport, CancelLike
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageDraw, ImageFont
 except ImportError:  # pragma: no cover - optional on host; preinstalled on RK3576
     Image = None  # type: ignore[assignment]
+    ImageDraw = None  # type: ignore[assignment]
+    ImageFont = None  # type: ignore[assignment]
+
+_SOM_PALETTE: tuple[tuple[int, int, int], ...] = (
+    (220, 38, 38),   # red
+    (37, 99, 235),   # blue
+    (22, 163, 74),   # green
+    (217, 119, 6),   # amber
+    (147, 51, 234),  # purple
+    (8, 145, 178),   # cyan
+)
 
 _FASTCAP_MAGIC = b"FCAP"
 _FASTCAP_SOURCE = Path(__file__).resolve().parent / "native" / "fastcap.c"
@@ -48,6 +59,7 @@ class ScreenshotResult:
     inline_bytes: int | None = None
     inline_width: int | None = None
     inline_height: int | None = None
+    annotated_som: bool = False
 
     def as_dict(self, *, include_base64: bool = False) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -61,6 +73,8 @@ class ScreenshotResult:
             "method": self.method,
             "elapsed_ms": self.elapsed_ms,
         }
+        if self.annotated_som:
+            out["annotated_som"] = True
         if self.inline_bytes is not None:
             out["inline_bytes"] = self.inline_bytes
             out["inline_width"] = self.inline_width
@@ -286,32 +300,86 @@ def encode_inline_jpeg(
     return best, cur.width, cur.height
 
 
-def capture_screenshot(
+def render_som_overlay(
+    im: Any,
+    elements: Any,
+    orig_width: int,
+    orig_height: int,
+) -> tuple[Any, bool]:
+    """Draw Set-of-Mark `#ref` bounding boxes and badge pills onto a copy of `im` (<15 ms on RK3576).
+
+    Returns `(annotated_image, did_annotate)` without mutating `im`. Gracefully no-ops if Pillow
+    drawing is unavailable or no elements have positive bounds.
+    """
+    if Image is None or ImageDraw is None or im is None or not elements:
+        return im, False
+    if orig_width <= 0 or orig_height <= 0 or im.width <= 0 or im.height <= 0:
+        return im, False
+
+    work = im.copy() if getattr(im, "mode", None) == "RGB" else im.convert("RGB")
+    draw = ImageDraw.Draw(work)
+    font = ImageFont.load_default() if ImageFont is not None else None
+    sx = work.width / float(orig_width)
+    sy = work.height / float(orig_height)
+    max_x = work.width - 1
+    max_y = work.height - 1
+    drawn = False
+
+    for idx, el in enumerate(elements):
+        bounds = getattr(el, "bounds", None)
+        ref = getattr(el, "ref", None)
+        if not bounds or ref is None:
+            continue
+        l, t, r, b = bounds
+        if r <= l or b <= t:
+            continue
+        x1 = max(0, min(max_x, int(round(l * sx))))
+        y1 = max(0, min(max_y, int(round(t * sy))))
+        x2 = max(0, min(max_x, int(round(r * sx))))
+        y2 = max(0, min(max_y, int(round(b * sy))))
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        color = _SOM_PALETTE[idx % len(_SOM_PALETTE)]
+        draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
+
+        label = str(ref)
+        if hasattr(draw, "textbbox"):
+            tb = draw.textbbox((0, 0), label, font=font)
+            tw, th = max(1, tb[2] - tb[0]), max(1, tb[3] - tb[1])
+        else:
+            tw, th = 6 * len(label), 11
+        pad_x, pad_y = 3, 2
+        bw = tw + pad_x * 2
+        bh = th + pad_y * 2
+        bx1 = max(0, min(max_x - bw, x1))
+        by1 = max(0, min(max_y - bh, y1 - bh if y1 >= bh else y1))
+        bx2 = min(max_x, bx1 + bw)
+        by2 = min(max_y, by1 + bh)
+        draw.rectangle([bx1, by1, bx2, by2], fill=color)
+        draw.text((bx1 + pad_x, by1 + pad_y - 1), label, fill=(255, 255, 255), font=font)
+        drawn = True
+
+    return (work if drawn else im), drawn
+
+
+def capture_pil_image(
     transport: AdbTransport,
     serial: str,
     *,
-    output_path: str | None = None,
-    config: ScreenshotConfig | None = None,
+    config: ScreenshotConfig,
     capabilities: PhoneCapabilities | None = None,
     fastcap_session: FastcapSession | None = None,
-    include_base64: bool = False,
-    runtime_dir: str | None = None,
+    screen_size: tuple[int, int] | None = None,
     cancel_token: CancelLike | None = None,
-) -> ScreenshotResult:
-    """Capture a phone screenshot using fastest available path (`fastcap` -> raw RGBA -> PNG)."""
-    cfg = (config or ScreenshotConfig()).validated()
-    t0 = time.perf_counter()
-
-    ext = "png" if cfg.image_format == "png" else "jpg"
-    if output_path:
-        out_file = Path(output_path)
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        out_file = get_runtime_dir(runtime_dir) / f"screen_{int(time.time() * 1000)}_{secrets.token_hex(3)}.{ext}"
-
+) -> tuple[Any, bytes | None, int, int, str]:
+    """Capture an in-memory RGB PIL Image (or raw PNG bytes if PIL is missing) without encoding to disk yet."""
     hdr_bytes = capabilities.screencap_header_bytes if capabilities is not None else 16
-    orig_w = capabilities.width if capabilities is not None else 0
-    orig_h = capabilities.height if capabilities is not None else 0
+    if screen_size and screen_size[0] > 0 and screen_size[1] > 0:
+        orig_w, orig_h = screen_size
+    else:
+        orig_w = capabilities.width if capabilities is not None else 0
+        orig_h = capabilities.height if capabilities is not None else 0
 
     im: Any = None
     method = ""
@@ -319,17 +387,17 @@ def capture_screenshot(
 
     # Path 1: On-phone C box-filter downsampler (`fastcap`) when PIL + arm64 + downscaling
     if (
-        cfg.use_fastcap
+        config.use_fastcap
         and Image is not None
         and fastcap_session is not None
-        and (cfg.max_width > 0 or cfg.image_format == "jpeg")
+        and (config.max_width > 0 or config.image_format == "jpeg")
     ):
         for attempt in range(2):
             remote_bin = fastcap_session.ensure_ready(capabilities, cancel_token=cancel_token)
             if not remote_bin:
                 break
             try:
-                target_w = cfg.max_width if cfg.max_width > 0 else 0
+                target_w = config.max_width if config.max_width > 0 else 0
                 stream = transport.exec_bytes(
                     serial,
                     f"if [ -x {remote_bin} ]; then screencap | {remote_bin} {target_w} {hdr_bytes}; else echo TSPI_FASTCAP_MISSING; fi",
@@ -345,6 +413,9 @@ def capture_screenshot(
                 im, w_out, h_out = _decode_fastcap_rgb(stream)
                 if orig_w == 0 or orig_h == 0:
                     orig_w, orig_h = w_out, h_out
+                elif im.width != im.height and orig_w != orig_h and (im.width > im.height) != (orig_w > orig_h):
+                    # Align portrait capabilities with landscape framebuffer orientation
+                    orig_w, orig_h = orig_h, orig_w
                 method = "fastcap"
                 break
             except AdbTransportError:
@@ -355,7 +426,7 @@ def capture_screenshot(
                 break
 
     # Path 2: Direct-socket raw RGBA (`exec:screencap`) — ~2.8x faster than PNG on colorful screens
-    if im is None and cfg.prefer_raw_fallback and Image is not None:
+    if im is None and config.prefer_raw_fallback and Image is not None:
         try:
             raw = transport.exec_bytes(
                 serial,
@@ -364,9 +435,9 @@ def capture_screenshot(
                 cancel_token=cancel_token,
             )
             im, orig_w, orig_h = _decode_raw_rgba_image(raw, expected_hdr_bytes=hdr_bytes)
-            if cfg.max_width > 0 and im.width > cfg.max_width:
-                nh = max(1, int(round(im.height * cfg.max_width / im.width)))
-                im = im.resize((cfg.max_width, nh), Image.Resampling.BILINEAR)
+            if config.max_width > 0 and im.width > config.max_width:
+                nh = max(1, int(round(im.height * config.max_width / im.width)))
+                im = im.resize((config.max_width, nh), Image.Resampling.BILINEAR)
             method = "raw_rgba"
         except AdbTransportError as raw_err:
             if cancel_token is not None:
@@ -392,21 +463,52 @@ def capture_screenshot(
         if Image is not None:
             im = Image.open(io.BytesIO(raw_png))
             orig_w, orig_h = im.width, im.height
-            if cfg.max_width > 0 and im.width > cfg.max_width:
-                nh = max(1, int(round(im.height * cfg.max_width / im.width)))
-                im = im.resize((cfg.max_width, nh), Image.Resampling.BILINEAR)
+            if config.max_width > 0 and im.width > config.max_width:
+                nh = max(1, int(round(im.height * config.max_width / im.width)))
+                im = im.resize((config.max_width, nh), Image.Resampling.BILINEAR)
         else:
             raw_png_bytes = raw_png
 
-    # Write output file atomically
+    return im, raw_png_bytes, orig_w, orig_h, method
+
+
+def finalize_screenshot(
+    im: Any,
+    raw_png_bytes: bytes | None,
+    orig_w: int,
+    orig_h: int,
+    method: str,
+    started_at: float,
+    *,
+    output_path: str | None = None,
+    config: ScreenshotConfig,
+    include_base64: bool = False,
+    runtime_dir: str | None = None,
+    som_elements: Any = None,
+    capture_elapsed_sec: float | None = None,
+) -> ScreenshotResult:
+    """Optionally draw Set-of-Mark overlay, write screenshot atomically, and encode inline JPEG."""
+    encode_t0 = time.perf_counter()
+    ext = "png" if config.image_format == "png" else "jpg"
+    if output_path:
+        out_file = Path(output_path)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        out_file = get_runtime_dir(runtime_dir) / f"screen_{int(time.time() * 1000)}_{secrets.token_hex(3)}.{ext}"
+
+    did_som = False
+    if im is not None and som_elements:
+        im, did_som = render_som_overlay(im, som_elements, orig_w or im.width, orig_h or im.height)
+
+    # Write output file atomically (single lossy encode even when SoM is enabled)
     tmp_file = out_file.with_name(f".{out_file.name}.{os.getpid()}.tmp")
     try:
         if im is not None:
-            if cfg.image_format == "png":
+            if config.image_format == "png":
                 im.save(tmp_file, format="PNG", optimize=True)
                 actual_fmt = "png"
             else:
-                im.convert("RGB").save(tmp_file, format="JPEG", quality=cfg.jpeg_quality)
+                im.convert("RGB").save(tmp_file, format="JPEG", quality=config.jpeg_quality)
                 actual_fmt = "jpeg"
             out_w, out_h = im.width, im.height
         else:
@@ -434,20 +536,23 @@ def capture_screenshot(
         if im is not None:
             jpg_bytes, inline_w, inline_h = encode_inline_jpeg(
                 im,
-                max_inline_bytes=cfg.max_inline_bytes,
-                initial_quality=cfg.jpeg_quality,
-                max_width=cfg.max_width or 540,
+                max_inline_bytes=config.max_inline_bytes,
+                initial_quality=config.jpeg_quality,
+                max_width=config.max_width or 540,
             )
             inline_b64 = base64.b64encode(jpg_bytes).decode("ascii")
             inline_mime = "image/jpeg"
             inline_bytes = len(jpg_bytes)
-        elif raw_png_bytes is not None and len(raw_png_bytes) <= cfg.max_inline_bytes:
+        elif raw_png_bytes is not None and len(raw_png_bytes) <= config.max_inline_bytes:
             inline_b64 = base64.b64encode(raw_png_bytes).decode("ascii")
             inline_mime = "image/png"
             inline_bytes = len(raw_png_bytes)
             inline_w, inline_h = out_w, out_h
 
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    if capture_elapsed_sec is not None:
+        elapsed_ms = round((capture_elapsed_sec + (time.perf_counter() - encode_t0)) * 1000.0, 2)
+    else:
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
     return ScreenshotResult(
         path=str(out_file),
         width=out_w,
@@ -463,4 +568,46 @@ def capture_screenshot(
         inline_bytes=inline_bytes,
         inline_width=inline_w,
         inline_height=inline_h,
+        annotated_som=did_som,
+    )
+
+
+def capture_screenshot(
+    transport: AdbTransport,
+    serial: str,
+    *,
+    output_path: str | None = None,
+    config: ScreenshotConfig | None = None,
+    capabilities: PhoneCapabilities | None = None,
+    fastcap_session: FastcapSession | None = None,
+    include_base64: bool = False,
+    runtime_dir: str | None = None,
+    screen_size: tuple[int, int] | None = None,
+    som_elements: Any = None,
+    cancel_token: CancelLike | None = None,
+) -> ScreenshotResult:
+    """Capture a phone screenshot using fastest available path (`fastcap` -> raw RGBA -> PNG)."""
+    cfg = (config or ScreenshotConfig()).validated()
+    t0 = time.perf_counter()
+    im, raw_png_bytes, orig_w, orig_h, method = capture_pil_image(
+        transport,
+        serial,
+        config=cfg,
+        capabilities=capabilities,
+        fastcap_session=fastcap_session,
+        screen_size=screen_size,
+        cancel_token=cancel_token,
+    )
+    return finalize_screenshot(
+        im,
+        raw_png_bytes,
+        orig_w,
+        orig_h,
+        method,
+        t0,
+        output_path=output_path,
+        config=cfg,
+        include_base64=include_base64,
+        runtime_dir=runtime_dir,
+        som_elements=som_elements,
     )

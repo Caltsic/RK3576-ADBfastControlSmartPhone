@@ -16,7 +16,7 @@
      1. **Tier 1 — `fastui`（默认，零 APK、零常驻）**：由纯 Python（`fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖）按需生成的 ~2.1 KiB 只读 DEX，复用 Android 系统内置 `UiAutomationShellWrapper` + `AccessibilityNodeInfoDumper` 直出 `<hierarchy>` 至 `/proc/self/fd/1`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（彻底根治抖音/B站/淘宝/地图/全局搜索等持续动效页卡死 10 秒并报 `ERROR: could not get idle state.`），静态页实测提速 **~1.8x（冷）/ 2.06x（热）**，执行完毕在 `finally:` 断开连接并立即删除临时 DEX 及 `oat` 侧车文件（零残留）；
      2. **Tier 2 — 原生 `uiautomator dump --compressed /dev/tty`**：当系统签名或隐藏 API 变更导致 `fastui` 不可用时自动无缝回退；
      3. **Tier 3 — `dumpsys` 轻量视图回退（`mode="auto"`）**：仅当完整无障碍采集失败时回退，并在结果中**显式标注 `source="dumpsys"`、`degraded_from="full"`、`degraded_reason` 与 `text_omitted=true`**，防止 Agent 误把结构性缺文本的视图当作真实文本为空。
-   - **低上下文预算与短 TTL 缓存**：自动裁剪不可见/空容器节点、施加硬性 `max_nodes` / `max_chars` 预算，分配紧凑 `#ref` 索引支持 `tap_ref` / `type_ref`；连续查询自动复用短 TTL 缓存，变更动作立即失效。
+   - **低上下文预算、语义折叠与可选 Set-of-Mark（`annotate_som=True`）**：递归将无交互子文本无损折叠进可点击父容器（保留可交互/密码子节点与 `ActionGuard` 关键词）、省去 JSON 冗余 `center` 像素，压缩 ~35–50% 上下文 token；支持在 `observe()` 中并行拉取 `state` + `fastui` + `fastcap`（热态 `~1.18–1.24 s`，较串行立省 ~640 ms），并可选单遍绘制 `#ref` SoM 视觉标号（严格 `<= 96 KiB`）。
 3. **免 APK 中文输入多策略级联**
    - 针对 Android 16 原生 `input text "中文"` 直接触发 `NullPointerException` 崩溃的问题，内置多级无痛策略：
      1. 检测到 `ADBKeyboard` 时优先使用 `ADB_INPUT_B64` 广播；
@@ -24,7 +24,7 @@
      3. 纯安全 ASCII 短串直通 `input text` 快速路径。
 4. **支付与敏感页面强制人工确认护栏（`ActionGuard`）**
    - 所有变更动作执行前自动检测前台包名/Activity（支付宝/微信支付/云闪付/银行钱包/系统密码与生物识别/权限授权/安装卸载/恢复出厂）、聚焦窗口 `FLAG_SECURE`（`fl=... SECURE`）及敏感控件文案（确认支付、立即支付、转账、密码、卸载、恢复出厂等）。
-   - 命中风险时强制拦截并返回结构化 `ConfirmationRequired` 及 **单次有效、60s 过期、绑定动作与页面指纹的 `confirm_token`**；安全只读查询与逃生键（`back` / `home` / `sleep`）永不阻塞。
+   - 命中风险时强制拦截并抛出 `GuardBlockedError`（`code="confirmation_required"`，详情位于 `exc.confirmation` / `exc.details`，CLI/MCP 统一通过 `exc.to_response_dict()` 返回含 **单次有效、60s 过期、绑定动作与页面指纹的 `confirm_token`** 的结构化拦截结果）；安全只读查询与逃生键（`back` / `home` / `sleep`）永不阻塞。
 5. **第二阶段全双工 Live 语音就绪接口（核心与上层严格解耦）**
    - `TaskController` + `CancellationToken`：支持语音打断（barge-in）瞬间抢占当前任务，立即中断在途 ADB Socket/子进程并安全退出，并通过无依赖 `TaskEvent` 回调向外广播状态。
    - `FastPathRouter`（L0 快通道）：确定性低延迟（`<150 ms`）指令直通（返回、桌面、上下翻页、音量、暂停、打开常用 App、紧急停止），无需绕经 LLM 规划循环。
@@ -40,7 +40,7 @@
 | 亮屏彩色截图 + 缩略 JPEG | `screencap -p` + PIL：`3003 ms`（4.56 MB PNG） | 端侧 `fastcap` 盒式下采样 + RK3576 JPEG | **301–416 ms（MCP 热会话）/ 470–571 ms（冷启动含推送清理）**，提速 **6.4–10x**，体积 `<= 96 KiB` |
 | 无 C 工具回退截图 | `screencap -p` + PIL：`3003 ms` | 直连 Socket 原始 RGBA `exec:screencap` | **1079 ms** 端到端 JPEG（提速 **2.8x**） |
 | 设备/窗口/锁屏/`FLAG_SECURE` 状态 | 多次 `adb shell` 子进程 | 单次直连 Socket `shell,v2` 合并查询 | **~176–215 ms** |
-| 控件树（完整 / 自动降级 / 快速） | `uiautomator dump`：`2.2–3.4 s`（动效页卡死 10s 失败） | `fastui` 零空闲等待 DEX（默认）→ `uiautomator` → `dumpsys` 三级级联 + 显式降级元数据 + `ui.sparse` 提示 + 短 TTL 缓存 | 缓存 `<1 ms` / 快速 **71–180 ms** / `fastui` 热均值 **1.08–1.19 s**（提速 **2.06x**，动效页 5/5 完整中文零超时） |
+| 一站式低上下文感知（`observe` 含截屏 + 控件树） | 串行 `state + fastui + fastcap`：`~1885 ms` | 并发多 Socket `state + fastui + fastcap` + 语义折叠 + 可选单遍 `annotate_som` | 桌面热均值 **1.18–1.24 s**（立省 ~640 ms）；**抖音直播流 `1110 ms` / B 站 `1123 ms` / 淘宝 `1117 ms`** 均全量 `fastui/full` + SoM 零超时 |
 | 触控注入权限状态 | ColorOS「禁止权限监控」校验 | `INJECT_EVENTS` 非破坏性自检 | `RMX5090` 已验证派发至 `InputDispatcher`（**38 ms**） |
 | 中文与 Emoji 输入（零第三方 APK） | `input text "你好"` 触发 Android 16 NPE 崩溃 | `ADBKeyboard` → Android 14–16 `IClipboard` UTF-8 双向读写 + `PASTE` + 剪贴板恢复 | **295 ms** 实机上屏（含剪贴板原样恢复），免装 APK |
 | 系统快捷操作（直达设置 / 全局搜索） | 人工翻页截图寻找 | `open_setting` / `open_global_search` / L0 `fastpath` | 蓝牙设置直达 **255 ms** / 全局搜索直达 **122 ms** |
