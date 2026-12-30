@@ -124,8 +124,9 @@ def test_guard_blocks_sensitive_uris_settings_and_secure_clipboard_or_gestures()
     guard = ActionGuard()
     normal = _normal_state()
 
-    # Normal https URL and benign Wi-Fi setting are allowed on normal screen
+    # Normal https URL, IPv6 literal, and benign Wi-Fi setting are allowed on normal screen
     assert guard.check_or_raise(action_kind="open_url", action_target="https://example.com", state=normal).allowed is True
+    assert guard.check_or_raise(action_kind="open_url", action_target="http://[::1]:8080/status", state=normal).allowed is True
     assert guard.check_or_raise(action_kind="open_setting", action_target="android.settings.WIFI_SETTINGS", state=normal).allowed is True
 
     # Sensitive URI schemes, non-http(s) schemes, and payment universal links MUST block
@@ -146,6 +147,17 @@ def test_guard_blocks_sensitive_uris_settings_and_secure_clipboard_or_gestures()
         "https://qr.alipay.com/fkx12345",
         "https://qr.alipay.com./fkx12345",
         "https://QR.ALIPAY.COM..:443/fkx12345",
+        "https:qr.alipay.com/fkx12345",
+        "https:///qr.alipay.com/fkx12345",
+        "https://qr.alipay.com\\@evil.com/fkx",
+        "https://qr.alipay.com\\fkx12345",
+        "https://qr.alipay.com%5c@evil.com/fkx",
+        "https://%71%72.alipay.com/fkx12345",
+        "https://qr.alipay.com%2e/fkx12345",
+        "https://qr.alipay.com\u3002/fkx12345",
+        "https://qr\u3002alipay\u3002com/fkx12345",
+        "https://\uff51\uff52.alipay.com/fkx12345",
+        "https://qr.alipay.com%40evil.com/fkx",
         "https://wx.tenpay.com/cgi-bin/mmpayweb-bin/checkmweb",
         "https://wx.tenpay.com./cgi-bin/mmpayweb-bin/checkmweb",
         "https://payapp.weixin.qq.com/sjt/qr",

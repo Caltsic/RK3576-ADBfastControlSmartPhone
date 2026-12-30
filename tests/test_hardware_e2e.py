@@ -144,7 +144,10 @@ def test_e2e_unlocked_clipboard_roundtrip_and_guard() -> None:
             # Safe escape key MUST remain unblocked
             assert phone.key("home")["ok"] is True
         finally:
-            phone.clipboard_clear()
+            try:
+                phone.clipboard_clear()
+            except Exception:
+                pass
 
 
 def test_e2e_unlocked_shortcuts_chinese_input_and_zero_residue() -> None:
@@ -192,11 +195,11 @@ def test_e2e_unlocked_shortcuts_chinese_input_and_zero_residue() -> None:
             assert restored["ok"] is True
             assert restored["text"] == sentinel
 
-            # 3. Key combo & normalized gestures cleanup
+            # 3. Key combo & non-destructive normalized gestures cleanup
             assert phone.key_combo(["ctrl", "a"])["ok"] is True
             assert phone.key("del")["ok"] is True
             assert phone.swipe(direction="down", distance_ratio=0.3)["ok"] is True
-            assert phone.tap(x=0.5, y=0.5, normalized=True)["ok"] is True
+            assert phone.tap(x=0.0, y=0.0, normalized=True)["ok"] is True
         finally:
             try:
                 phone.clipboard_clear()
@@ -206,7 +209,10 @@ def test_e2e_unlocked_shortcuts_chinese_input_and_zero_residue() -> None:
                 phone.statusbar("collapse")
             except Exception:
                 pass
-            phone.key("home")
+            try:
+                phone.key("home")
+            except Exception:
+                pass
 
         serial = phone.serial
         tr = phone.transport

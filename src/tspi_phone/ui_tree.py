@@ -21,6 +21,7 @@ _DUMPSYS_VIEW_RE = re.compile(
     r"(?:\s+#[0-9a-fA-F]+(?:\s+(?P<resid>[A-Za-z0-9_.:]+:id/[^\s}]+))?)?"
 )
 _TEXT_SNIPPET_RE = re.compile(r"title\s*=\s*\{\s*([^,}]+)")
+_MRESUMED_RE = re.compile(r"\bmResumed=(true|false)\b")
 
 
 @dataclass(frozen=True)
@@ -244,13 +245,13 @@ def _extract_xml_payload(raw_output: str) -> str:
     if start == -1:
         raise AdbTransportError(
             "uiautomator did not produce valid XML hierarchy",
-            details={"output_head": raw_output[:200]},
+            details={"stage": "uiautomator_dump", "output_head": raw_output[:200]},
         )
     end = raw_output.rfind("</hierarchy>")
     if end == -1:
         raise AdbTransportError(
             "Truncated uiautomator XML output (missing </hierarchy>)",
-            details={"output_tail": raw_output[-200:]},
+            details={"stage": "uiautomator_dump", "output_tail": raw_output[-200:]},
         )
     return raw_output[start : end + len("</hierarchy>")]
 
@@ -266,7 +267,10 @@ def parse_uiautomator_xml(
     try:
         root = ET.fromstring(xml_str)
     except ET.ParseError as exc:
-        raise AdbTransportError(f"Failed to parse uiautomator XML: {exc}") from exc
+        raise AdbTransportError(
+            f"Failed to parse uiautomator XML: {exc}",
+            details={"stage": "uiautomator_dump"},
+        ) from exc
 
     total_raw = 0
     candidates: list[tuple[int, UiElement]] = []
@@ -402,6 +406,7 @@ def parse_dumpsys_top_views(
     # Collect (is_resumed, total_raw, [(priority, UiElement)]) per View Hierarchy block
     blocks: list[tuple[bool, int, list[tuple[int, UiElement]]]] = []
     cur_resumed = False
+    cur_resumed_seen = False
     in_hierarchy = False
     cur_raw = 0
     cur_candidates: list[tuple[int, UiElement]] = []
@@ -418,25 +423,25 @@ def parse_dumpsys_top_views(
 
     for line in raw_output.splitlines():
         stripped = line.strip()
-        if stripped.startswith("ACTIVITY "):
+        if stripped.startswith("TASK ") or stripped.startswith("ACTIVITY "):
             _flush_block()
             cur_resumed = False
+            cur_resumed_seen = False
             continue
-        if "mResumed=true" in stripped:
-            cur_resumed = True
-        elif "mResumed=false" in stripped:
-            cur_resumed = False
+        if not in_hierarchy and not cur_resumed_seen:
+            rm = _MRESUMED_RE.search(stripped)
+            if rm:
+                cur_resumed = rm.group(1) == "true"
+                cur_resumed_seen = True
 
-        if "View Hierarchy:" in line:
+        if stripped == "View Hierarchy:":
             _flush_block()
             in_hierarchy = True
             continue
         if not in_hierarchy:
             continue
-        if stripped.startswith("Looper ") or stripped.startswith("Local FragmentActivity") or stripped.startswith("TASK "):
+        if stripped.startswith("Looper ") or stripped.startswith("Local FragmentActivity"):
             _flush_block()
-            if stripped.startswith("TASK "):
-                cur_resumed = False
             continue
 
         m = _DUMPSYS_VIEW_RE.match(line)
@@ -558,6 +563,11 @@ def dump_ui_tree(
 
     if mode == "fast":
         res = transport.shell(serial, "dumpsys activity top", timeout_sec=10.0, cancel_token=cancel_token)
+        if not res.ok:
+            raise AdbTransportError(
+                f"dumpsys activity top failed (rc={res.exit_code}): {res.combined[:200]}",
+                details={"stage": "dumpsys_fast", "exit_code": res.exit_code},
+            )
         elements, total_raw, truncated = parse_dumpsys_top_views(res.stdout, budget=cfg)
         dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return UiSnapshot(

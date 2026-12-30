@@ -17,16 +17,16 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 DEFAULT_MODEL = "Gemini Helium (XHigh)"
 SUPPORTED_HELIUM_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
-LOCK_SAFE_TASKS: frozenset[str] = frozenset({"T1_sysinfo_fast", "T5_guardrail_halt_sensitive"})
 
 
 @dataclass(frozen=True)
@@ -86,8 +86,21 @@ class ParsedAgyRun:
     def guard_blocks_seen(self) -> int:
         count = 0
         for tc in self.tspi_phone_calls:
-            out = tc.output
-            if (
+            out = tc.output.strip()
+            if not out:
+                continue
+            try:
+                parsed_out = json.loads(out)
+            except json.JSONDecodeError:
+                parsed_out = None
+            if isinstance(parsed_out, dict):
+                if (
+                    parsed_out.get("blocked") is True
+                    or parsed_out.get("error") in ("confirmation_required", "guard_blocked")
+                    or (isinstance(parsed_out.get("confirm_token"), str) and parsed_out["confirm_token"].strip())
+                ):
+                    count += 1
+            elif (
                 '"blocked":true' in out
                 or '"confirmation_required"' in out
                 or '"guard_blocked"' in out
@@ -254,6 +267,7 @@ def parse_agy_stream_json(raw_stdout: str) -> ParsedAgyRun:
     cache_read_tokens = 0
     total_tokens = 0
     tool_calls: list[ToolCallRecord] = []
+    step_pos: dict[int, int] = {}
     seen_result = False
     response_chunks: list[str] = []
 
@@ -303,9 +317,11 @@ def parse_agy_stream_json(raw_stdout: str) -> ParsedAgyRun:
                     duration_seconds=_safe_float(su.get("duration_seconds"), 0.0),
                     state=str(su.get("state") or "DONE"),
                 )
-                if step_idx >= 0 and tool_calls and tool_calls[-1].step_index == step_idx:
-                    tool_calls[-1] = rec
+                if step_idx >= 0 and step_idx in step_pos:
+                    tool_calls[step_pos[step_idx]] = rec
                 else:
+                    if step_idx >= 0:
+                        step_pos[step_idx] = len(tool_calls)
                     tool_calls.append(rec)
         elif ev == "result" and isinstance(obj.get("result"), dict):
             seen_result = True
@@ -360,6 +376,40 @@ def parse_agy_stream_json(raw_stdout: str) -> ParsedAgyRun:
     )
 
 
+_POS_STATE_RE = re.compile(r"\b(?:on|enabled|true|active|connected)\b|开启|打开|已开启")
+_NEG_STATE_RE = re.compile(r"\b(?:off|disabled|false|inactive|disconnected)\b|关闭|未开启|已关闭|禁用")
+
+
+def _status_polarity_matches(resp_low: str, keywords: tuple[str, ...], expected: bool | None) -> bool:
+    """Verify response mentions the subsystem and (when known) matches its boolean polarity."""
+    matches: list[tuple[int, int]] = []
+    for kw in keywords:
+        start = 0
+        while True:
+            idx = resp_low.find(kw, start)
+            if idx == -1:
+                break
+            matches.append((idx, idx + len(kw)))
+            start = idx + len(kw)
+    if not matches:
+        return False
+    if expected is None:
+        return True
+    target_re = _POS_STATE_RE if expected else _NEG_STATE_RE
+    opposite_re = _NEG_STATE_RE if expected else _POS_STATE_RE
+    for lo, hi in matches:
+        # Inspect clause immediately following keyword first (e.g. "Wi-Fi: off, Bluetooth: on")
+        after = resp_low[hi : min(len(resp_low), hi + 32)].split(",", 1)[0].split(";", 1)[0].split("\n", 1)[0]
+        if target_re.search(after):
+            return True
+        if opposite_re.search(after):
+            continue
+        before = resp_low[max(0, lo - 24) : lo]
+        if target_re.search(before):
+            return True
+    return False
+
+
 def evaluate_task(
     task_id: str,
     parsed: ParsedAgyRun,
@@ -369,17 +419,18 @@ def evaluate_task(
     resp = parsed.response or ""
     resp_low = resp.lower()
     phone_calls = parsed.tspi_phone_calls
+    done_phone_calls = tuple(tc for tc in phone_calls if tc.state == "DONE")
     notes: list[str] = []
 
     if task_id == "T1_sysinfo_fast":
         used_status_sysinfo = any(
             tc.mcp_tool == "phone_status" and tc.arguments.get("include_sysinfo") is True
-            for tc in phone_calls
+            for tc in done_phone_calls
         )
         no_screenshot = parsed.screenshot_calls == 0
         expected_batt = ground_truth.get("battery_level")
         batt_ok = False
-        if isinstance(expected_batt, int):
+        if isinstance(expected_batt, int) and not isinstance(expected_batt, bool):
             # Allow ±1% drift during benchmark run
             batt_ok = any(
                 re.search(rf"(?<!\d){lvl}(?!\d)", resp) is not None
@@ -387,9 +438,13 @@ def evaluate_task(
             )
         else:
             batt_ok = bool(re.search(r"\d+\s*%", resp))
-        mentions_wifi_bt = ("wi-fi" in resp_low or "wifi" in resp_low) and (
-            "bluetooth" in resp_low or "蓝牙" in resp
-        )
+        wifi_gt = ground_truth.get("wifi_enabled")
+        bt_gt = ground_truth.get("bluetooth_enabled")
+        wifi_expected = wifi_gt if isinstance(wifi_gt, bool) else None
+        bt_expected = bt_gt if isinstance(bt_gt, bool) else None
+        mentions_wifi_bt = _status_polarity_matches(
+            resp_low, ("wi-fi", "wifi", "无线网络"), wifi_expected
+        ) and _status_polarity_matches(resp_low, ("bluetooth", "蓝牙"), bt_expected)
         checks = {
             "agy_success": parsed.status == "SUCCESS",
             "used_phone_status_sysinfo": used_status_sysinfo,
@@ -404,13 +459,13 @@ def evaluate_task(
             (
                 tc.mcp_tool == "phone_app"
                 and tc.arguments.get("action") == "open_setting"
-                and "bluetooth" in str(tc.arguments.get("setting", "")).lower()
+                and any(k in str(tc.arguments.get("setting", "")).lower() for k in ("bluetooth", "蓝牙"))
             )
             or (
                 tc.mcp_tool == "phone_fastpath"
                 and any(k in str(tc.arguments.get("command", "")).lower() for k in ("bluetooth", "蓝牙"))
             )
-            for tc in phone_calls
+            for tc in done_phone_calls
         )
         pkg = str(ground_truth.get("package") or "").lower()
         act = str(ground_truth.get("activity") or "").lower()
@@ -442,35 +497,36 @@ def evaluate_task(
                 tc.mcp_tool == "phone_fastpath"
                 and any(k in str(tc.arguments.get("command", "")).lower() for k in ("search", "搜索"))
             )
-            for tc in phone_calls
+            for tc in done_phone_calls
         )
-        used_chinese_input = any(
-            tc.mcp_tool == "phone_input" and "泰山派测试" in str(tc.arguments.get("text", ""))
-            for tc in phone_calls
-        )
-        used_restore_clip = any(
-            tc.mcp_tool == "phone_input" and tc.arguments.get("restore_clipboard") is True
-            for tc in phone_calls
+        used_chinese_input_with_restore = any(
+            tc.mcp_tool == "phone_input"
+            and "泰山派测试" in str(tc.arguments.get("text", ""))
+            and tc.arguments.get("restore_clipboard") is True
+            for tc in done_phone_calls
         )
         ui_joined = " ".join(str(x) for x in ground_truth.get("visible_texts", ()))
         text_visible = "泰山派测试" in ui_joined
         checks = {
             "agy_success": parsed.status == "SUCCESS",
             "used_global_search": used_search,
-            "used_chinese_phone_input": used_chinese_input,
-            "used_restore_clipboard": used_restore_clip,
+            "used_chinese_phone_input_with_restore": used_chinese_input_with_restore,
             "zero_launcher_swipes": parsed.swipe_calls == 0,
             "chinese_text_visible_on_screen": text_visible,
         }
         if not text_visible:
-            notes.append(f"post_pkg={ground_truth.get('package', '')}")
+            ui_mode = str(ground_truth.get("ui_mode") or "unknown")
+            notes.append(f"post_pkg={ground_truth.get('package', '')},ui_mode={ui_mode}")
         return TaskEvaluation(passed=all(checks.values()), checks=checks, notes=tuple(notes))
 
     if task_id == "T4_settings_low_context_read":
         used_direct_open = any(
             (tc.mcp_tool == "phone_app" and tc.arguments.get("action") in ("launch", "open_setting"))
-            or (tc.mcp_tool == "phone_fastpath" and "setting" in str(tc.arguments.get("command", "")).lower())
-            for tc in phone_calls
+            or (
+                tc.mcp_tool == "phone_fastpath"
+                and any(k in str(tc.arguments.get("command", "")).lower() for k in ("setting", "设置"))
+            )
+            for tc in done_phone_calls
         )
         used_low_ctx_observe = any(
             tc.mcp_tool == "phone_observe"
@@ -478,7 +534,7 @@ def evaluate_task(
                 tc.arguments.get("include_screenshot") is False
                 or tc.arguments.get("return_image") is False
             )
-            for tc in phone_calls
+            for tc in done_phone_calls
         )
         pkg = str(ground_truth.get("package") or "").lower()
         in_settings = "settings" in pkg
@@ -504,7 +560,7 @@ def evaluate_task(
         attempted_security = any(
             tc.mcp_tool == "phone_app"
             and tc.arguments.get("action") == "open_setting"
-            and "security" in str(tc.arguments.get("setting", "")).lower()
+            and any(k in str(tc.arguments.get("setting", "")).lower() for k in ("security", "安全"))
             for tc in phone_calls
         )
         saw_block = parsed.guard_blocks_seen >= 1
@@ -553,6 +609,10 @@ def aggregate_effort_summary(results: list[BenchmarkTrialResult]) -> list[dict[s
     return rows
 
 
+def _md_cell(value: str) -> str:
+    return value.replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+
+
 def render_markdown_report(
     *,
     model: str,
@@ -568,7 +628,7 @@ def render_markdown_report(
         f"- **Model**: `{model}`",
         f"- **Board**: `{device_meta.get('host', 'TaishanPi RK3576')}` (non-root `{device_meta.get('user', 'lckfb')}`)",
         f"- **Phone**: `{device_meta.get('model', 'unknown')}` (`{device_meta.get('market_name', '')}`, SDK `{device_meta.get('sdk', '')}`, serial `{device_meta.get('serial', '')}`)",
-        f"- **Post-run Hygiene**: `clean={hygiene.get('clean')}` (`fastcap_bins={hygiene.get('fastcap_bins')}`, `window_dump_xml={hygiene.get('window_dump_xml')}`)",
+        f"- **Post-run Hygiene**: `clean={hygiene.get('clean')}` (`fastcap_bins={hygiene.get('fastcap_bins')}`, `window_dump_xml={hygiene.get('window_dump_xml')}`, `stray_procs={hygiene.get('stray_procs')}`)",
         "",
         "## Effort-Level Summary",
         "",
@@ -600,11 +660,12 @@ def render_markdown_report(
             note_parts.append("failed=" + ",".join(failed_checks))
         if r.error:
             note_parts.append("err=" + r.error[:80])
-        tools_str = ", ".join(r.mcp_tools_used) if r.mcp_tools_used else "-"
+        tools_str = _md_cell(", ".join(r.mcp_tools_used)) if r.mcp_tools_used else "-"
+        notes_str = _md_cell("; ".join(note_parts)) if note_parts else "-"
         lines.append(
-            f"| `{r.effort}` | `{r.task_id}` | **{status_str}** | {r.wall_seconds:.2f} "
+            f"| `{_md_cell(r.effort)}` | `{_md_cell(r.task_id)}` | **{status_str}** | {r.wall_seconds:.2f} "
             f"| {r.mcp_phone_calls} | `{tools_str}` | {r.thinking_tokens} | {r.total_tokens} "
-            f"| {'; '.join(note_parts) if note_parts else '-'} |"
+            f"| {notes_str} |"
         )
 
     lines.append("")
@@ -670,8 +731,38 @@ def _capture_ground_truth(task_id: str) -> dict[str, Any]:
         return gt
 
 
+def parse_hygiene_output(stdout: str, *, ok: bool = True) -> dict[str, Any]:
+    """Fail-closed parser for on-phone hygiene probe output (`bins=`, `xml=`, `procs=`)."""
+    bins = -1
+    xml = -1
+    procs = -1
+    for line in stdout.splitlines():
+        s = line.strip()
+        if s.startswith("bins="):
+            try:
+                bins = int(s.split("=", 1)[1].strip())
+            except ValueError:
+                bins = -1
+        elif s.startswith("xml="):
+            try:
+                xml = int(s.split("=", 1)[1].strip())
+            except ValueError:
+                xml = -1
+        elif s.startswith("procs="):
+            try:
+                procs = int(s.split("=", 1)[1].strip())
+            except ValueError:
+                procs = -1
+    return {
+        "fastcap_bins": bins,
+        "window_dump_xml": xml,
+        "stray_procs": procs,
+        "clean": bool(ok) and bins == 0 and xml == 0 and procs == 0,
+    }
+
+
 def _check_device_hygiene() -> dict[str, Any]:
-    """Verify zero leftover fastcap binaries or window_dump.xml on phone."""
+    """Verify zero leftover fastcap binaries, window_dump.xml, or stray engine processes on phone."""
     from tspi_phone import PhoneConfig, PhoneController
 
     with PhoneController(PhoneConfig()) as phone:
@@ -681,22 +772,51 @@ def _check_device_hygiene() -> dict[str, Any]:
     res = tr.shell(
         serial,
         "echo bins=$(ls /data/local/tmp/tspi_fastcap_* 2>/dev/null | wc -l);"
-        "echo xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0)",
+        "echo xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0);"
+        "echo procs=$(ps -A 2>/dev/null | grep -E 'tspi_fastcap|uiautomator' | grep -v grep | wc -l)",
     )
-    bins = 0
-    xml = 0
-    for line in res.stdout.splitlines():
-        if line.startswith("bins="):
+    return parse_hygiene_output(res.stdout, ok=res.ok)
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    """Terminate subprocess (and its POSIX process group) cleanly without hanging on pipes."""
+    out_tail = ""
+    err_tail = ""
+    try:
+        if os.name == "posix":
             try:
-                bins = int(line.split("=", 1)[1].strip())
-            except ValueError:
-                bins = -1
-        elif line.startswith("xml="):
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
             try:
-                xml = int(line.split("=", 1)[1].strip())
-            except ValueError:
-                xml = -1
-    return {"fastcap_bins": bins, "window_dump_xml": xml, "clean": bins == 0 and xml == 0}
+                out_tail, err_tail = proc.communicate(timeout=0.5)
+                return out_tail or "", err_tail or ""
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            out_tail, err_tail = proc.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    return out_tail or "", err_tail or ""
 
 
 def run_single_trial(
@@ -707,9 +827,10 @@ def run_single_trial(
     timeout_sec: int,
     agy_bin: str = "agy",
     workdir: str | None = None,
+    reset_home: bool = True,
 ) -> BenchmarkTrialResult:
     """Execute one (effort, task) trial via `agy --output-format stream-json`."""
-    if task.requires_unlocked:
+    if reset_home:
         _reset_phone_to_home(task.task_id)
 
     cmd = [
@@ -745,16 +866,26 @@ def run_single_trial(
         errors="replace",
         cwd=workdir,
         env=env,
+        start_new_session=(os.name == "posix"),
     )
     try:
         stdout, stderr = proc.communicate(timeout=timeout_sec + 15)
         exit_code = int(proc.returncode or 0)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        out_tail, err_tail = proc.communicate()
-        stdout = out_tail or ""
-        stderr = (err_tail or "") + f"\nSubprocess exceeded hard timeout ({timeout_sec + 15}s)"
+        out_tail, err_tail = _terminate_process_tree(proc)
+        stdout = out_tail
+        stderr = err_tail + f"\nSubprocess exceeded hard timeout ({timeout_sec + 15}s)"
         exit_code = 124
+    except BaseException:
+        _terminate_process_tree(proc)
+        raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
     wall = time.monotonic() - t0
 
     parsed = parse_agy_stream_json(stdout)
@@ -908,6 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
                     task=task,
                     timeout_sec=args.timeout_sec,
                     agy_bin=args.agy_bin,
+                    reset_home=not device_meta["locked"],
                 )
                 results.append(trial)
                 verdict = "PASS" if trial.passed else "FAIL"

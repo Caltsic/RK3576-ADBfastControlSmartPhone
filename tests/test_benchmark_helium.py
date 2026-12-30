@@ -294,3 +294,171 @@ def test_parse_csv_arg_rejects_unsupported_effort() -> None:
     assert bh._parse_csv_arg("low,medium", bh.SUPPORTED_HELIUM_EFFORTS, "efforts") == ["low", "medium"]
     with pytest.raises(ValueError):
         bh._parse_csv_arg("none", bh.SUPPORTED_HELIUM_EFFORTS, "efforts")
+
+
+def test_parse_hygiene_output_fails_closed_on_empty_or_error() -> None:
+    bh = _load_bench_module()
+    assert bh.parse_hygiene_output("", ok=True)["clean"] is False
+    assert bh.parse_hygiene_output("bins=0\nxml=0\nprocs=0\n", ok=False)["clean"] is False
+    assert bh.parse_hygiene_output("bins=0\nxml=0\n", ok=True)["clean"] is False
+    assert bh.parse_hygiene_output("bins=0\nxml=0\nprocs=1\n", ok=True)["clean"] is False
+    assert bh.parse_hygiene_output("bins=0\nxml=0\nprocs=0\n", ok=True) == {
+        "fastcap_bins": 0,
+        "window_dump_xml": 0,
+        "stray_procs": 0,
+        "clean": True,
+    }
+
+
+def test_stream_json_dedup_out_of_order_and_evaluator_polarity_and_markdown_escape() -> None:
+    bh = _load_bench_module()
+    ndjson = "\n".join(
+        [
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 2,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "call_mcp_tool",
+                        "tool_info": {
+                            "name": "call_mcp_tool",
+                            "parameters": {
+                                "ServerName": "tspi_phone",
+                                "ToolName": "phone_status",
+                                "Arguments": {"include_sysinfo": True},
+                            },
+                            "output": '{"sysinfo":{"battery":{"level":80}}}',
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 3,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "read_file",
+                        "tool_info": {"name": "read_file", "parameters": {}, "output": "ok"},
+                    },
+                }
+            ),
+            # Out-of-order duplicate for step_index 2 must replace existing entry, not append
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 2,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "call_mcp_tool",
+                        "tool_info": {
+                            "name": "call_mcp_tool",
+                            "parameters": {
+                                "ServerName": "tspi_phone",
+                                "ToolName": "phone_status",
+                                "Arguments": {"include_sysinfo": True},
+                            },
+                            "output": '{"sysinfo":{"battery":{"level":81}}}',
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "c-pol",
+                        "status": "SUCCESS",
+                        "response": "Battery is 81%, Wi-Fi is disabled, Bluetooth is enabled.",
+                        "duration_seconds": 5.0,
+                        "num_turns": 1,
+                        "usage": {"input_tokens": 100, "output_tokens": 20, "thinking_tokens": 10, "total_tokens": 120},
+                    },
+                }
+            ),
+        ]
+    )
+    parsed = bh.parse_agy_stream_json(ndjson)
+    assert len(parsed.tool_calls) == 2
+    assert len(parsed.tspi_phone_calls) == 1
+    # Polarity must match ground-truth booleans
+    assert bh.evaluate_task(
+        "T1_sysinfo_fast",
+        parsed,
+        {"battery_level": 81, "wifi_enabled": False, "bluetooth_enabled": True},
+    ).passed is True
+    assert bh.evaluate_task(
+        "T1_sysinfo_fast",
+        parsed,
+        {"battery_level": 81, "wifi_enabled": True, "bluetooth_enabled": True},
+    ).passed is False
+
+    # T3 must require Chinese text and restore_clipboard=True on the SAME DONE phone_input call
+    split_calls = (
+        bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_app", {"action": "open_search"}, '{"ok":true}', 0.2, "DONE"),
+        bh.ToolCallRecord(2, "call_mcp_tool", "tspi_phone", "phone_input", {"text": "泰山派测试", "restore_clipboard": False}, '{"ok":true}', 0.2, "DONE"),
+        bh.ToolCallRecord(3, "call_mcp_tool", "tspi_phone", "phone_input", {"text": "other", "restore_clipboard": True}, '{"ok":true}', 0.2, "DONE"),
+    )
+    split_run = bh.ParsedAgyRun("c", "SUCCESS", "ok", "", 5.0, 1, 100, 10, 5, 0, 110, split_calls)
+    assert bh.evaluate_task("T3_global_search_chinese", split_run, {"visible_texts": ["泰山派测试"]}).passed is False
+
+    # Markdown report escapes pipes and newlines in error/notes cells
+    trial = bh.BenchmarkTrialResult(
+        model="Gemini Helium (XHigh)",
+        effort="low",
+        task_id="T1_sysinfo_fast",
+        title="t",
+        category="c",
+        exit_code=1,
+        wall_seconds=1.0,
+        agy_duration_seconds=1.0,
+        status="ERROR",
+        passed=False,
+        checks={"agy_success": False},
+        notes=("a|b\nc",),
+        num_turns=0,
+        total_tool_calls=0,
+        mcp_phone_calls=0,
+        mcp_tools_used=(),
+        screenshot_calls=0,
+        swipe_calls=0,
+        guard_blocks_seen=0,
+        confirm_token_retries=0,
+        input_tokens=0,
+        output_tokens=0,
+        thinking_tokens=0,
+        cache_read_tokens=0,
+        total_tokens=0,
+        conversation_id="",
+        response_excerpt="",
+        error="boom|line1\nline2",
+    )
+    md = bh.render_markdown_report(
+        model="Gemini Helium (XHigh)",
+        device_meta={},
+        results=[trial],
+        hygiene={"clean": False, "fastcap_bins": -1, "window_dump_xml": -1, "stray_procs": -1},
+    )
+    assert "a\\|b c" in md
+    assert "boom\\|line1 line2" in md
+
+
+def test_terminate_process_tree_cleans_up_hanging_subprocess() -> None:
+    import subprocess
+    import sys
+
+    bh = _load_bench_module()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=(bh.os.name == "posix"),
+    )
+    bh._terminate_process_tree(proc)
+    assert proc.poll() is not None
