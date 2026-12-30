@@ -133,6 +133,6 @@ Following an independent codebase elegance & architecture audit, PR #4 delivers 
      - **Douyin (`com.ss.android.ugc.aweme`, live video feed)**: **`1110 ms`**, `ui=fastui/full`, `nodes=32->25`, `2,340 chars`, `som=True`, `inline=37.5 KiB`, zero idle timeout;
      - **Bilibili (`tv.danmaku.bili`)**: **`1123 ms`**, `ui=fastui/full`, `nodes=5->4`, `485 chars`, `som=True`, `inline=52.6 KiB`;
      - **Taobao (`com.taobao.taobao` modal overlay)**: **`1117 ms`**, `ui=fastui/full`, `nodes=9->5`, `615 chars`, `som=True`, `inline=65.8 KiB`.
-   - Local unit tests: **50 passed, 6 skipped**; unlocked hardware E2E: **6/6 PASS**; `doctor`: `ok=true, hygiene.clean=true`.
+   - Local unit tests: **51 passed, 6 skipped**; unlocked hardware E2E: **6/6 PASS**; `doctor`: `ok=true, hygiene.clean=true`.
 5. **Deferred for Dedicated PR #5 (Requires Architectural Trade-Off Review)**:
    - Persistent `TspiFastUi --daemon` loop (`1236 ms -> ~50–80 ms`) is intentionally kept out of PR #4 so its Android global `UiAutomation` exclusivity, bidirectional `shell,v2` stdin framing, and short worker idle TTL (`5–8 s`) can be evaluated and soak-tested independently.

@@ -417,3 +417,151 @@ def test_transport_clean_eof_cancellation_cli_flags_and_launch_security_error(
     assert resp["ok"] is False
     assert resp["error"] == "confirmation_required"
     assert resp["confirm_token"] == "tok123"
+
+
+def test_r1_fixes_interrupt_parity_midframe_eof_desc_folding_guard_and_thread_start_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tspi_phone.fastpath import _EXACT_COMMAND_MAP
+    from tspi_phone.guard import ActionGuard
+    from tspi_phone.state import ScreenState
+    from tspi_phone.ui_tree import UiSnapshot
+
+    # B1: Every interrupt command in _EXACT_COMMAND_MAP (including "等一下") works in bare & polite-wrapped forms
+    for key, (act, _) in _EXACT_COMMAND_MAP.items():
+        if act != "interrupt":
+            continue
+        for variant in (key, f"请{key}", f"帮我{key}", f"{key}吧", f"请帮我{key}吧！"):
+            assert is_interrupt_command(variant) is True, f"is_interrupt_command failed for {variant!r}"
+
+    # M2: _SETTING_CMD_RE validates target so trailing polite fillers fall through to normalized form and unknown fails cleanly
+    class _DummyTr(AdbTransport):
+        def __init__(self) -> None:
+            super().__init__(auto_start_server=False)
+
+        def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
+            return "3B157Q00CAX00000 device usb:1-1\n"
+
+    cfg_d = PhoneConfig(serial="3B157Q00CAX00000", runtime_dir=str(tmp_path / "rd"), cache_dir=str(tmp_path / "cd"))
+    with PhoneController(cfg_d, transport=_DummyTr()) as ctrl_d:
+        router = FastPathRouter(ctrl_d)
+        hit_bt = router.match("setting:bluetooth please")
+        assert hit_bt is not None and hit_bt.action == "open_setting" and hit_bt.args["setting"] == "bluetooth"
+        hit_zh = router.match("setting:蓝牙一下")
+        assert hit_zh is not None and hit_zh.action == "open_setting" and hit_zh.args["setting"] == "蓝牙"
+        assert router.match("setting:unknown stuff") is None
+
+    # B3 + M1 + M3: Preserve child content-desc & unique resource-id, compute root_area across whole tree,
+    # and match folded "Confirm · Payment" in ActionGuard.
+    xml = (
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+        "<hierarchy rotation='0'>"
+        "  <node text='' content-desc='' class='android.widget.FrameLayout' bounds=''>"
+        "    <node text='' content-desc='' class='android.widget.FrameLayout' bounds='[0,0][1264,2780]' clickable='true'>"
+        "      <node text='' content-desc='' class='android.widget.FrameLayout' bounds='[20,80][160,200]' clickable='true'>"
+        "        <node text='' content-desc='搜索' resource-id='com.app:id/icon_search' class='android.widget.ImageView' bounds='[40,100][140,180]' clickable='false' />"
+        "      </node>"
+        "      <node text='' content-desc='' class='android.widget.LinearLayout' bounds='[100,400][800,520]' clickable='true'>"
+        "        <node text='Confirm' content-desc='' class='android.widget.TextView' bounds='[120,420][400,500]' clickable='false' />"
+        "        <node text='Payment' content-desc='' class='android.widget.TextView' bounds='[410,420][760,500]' clickable='false' />"
+        "      </node>"
+        "    </node>"
+        "  </node>"
+        "</hierarchy>"
+    )
+    els, _, _ = parse_uiautomator_xml(xml)
+    snap = UiSnapshot(
+        mode="full", elements=tuple(els), total_raw_nodes=6, pruned_nodes=0, truncated=False, elapsed_ms=1.0, timestamp=1.0
+    )
+    # M1: full-screen backdrop under empty-bounds wrapper did NOT absorb child buttons
+    assert all(el.bounds != (0, 0, 1264, 2780) or not el.text for el in els)
+    # B3: desc= and res_id= locators both work on folded ImageView icon
+    by_desc = snap.find_matches(desc="搜索")
+    by_rid = snap.find_matches(res_id="icon_search")
+    assert len(by_desc) == 1 and by_desc[0].clickable is True and by_desc[0].text == ""
+    assert len(by_rid) == 1 and by_rid[0].desc == "搜索"
+    # M3: split "Confirm" + "Payment" -> "Confirm · Payment" STILL blocks in ActionGuard
+    guard = ActionGuard()
+    st = ScreenState(package="com.shop.app", activity="com.shop.app/.Checkout", screen_on=True, locked=False)
+    pay_btn = snap.find_matches(text="Confirm")[0]
+    risk, _ = guard.assess_risk(action_kind="tap", action_target="ref", state=st, target_element=pay_btn, ui_snapshot=snap)
+    assert risk == "critical"
+
+    # B2: Mid-frame shell,v2 clean EOF after cancellation raises TaskCancelledError (not AdbTransportError)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    port = srv.getsockname()[1]
+
+    def _serve_midframe() -> None:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        try:
+            n1 = int(conn.recv(4).decode("ascii"), 16)
+            _ = conn.recv(n1)
+            conn.sendall(b"OKAY")
+            n2 = int(conn.recv(4).decode("ascii"), 16)
+            _ = conn.recv(n2)
+            conn.sendall(b"OKAY")
+            # Send stdout header claiming 4096 bytes, then only 10 bytes, then clean EOF after cancel
+            conn.sendall(bytes([1]) + struct.pack("<I", 4096) + b"0123456789")
+            time.sleep(0.08)
+            conn.close()
+        except OSError:
+            pass
+
+    th_s = threading.Thread(target=_serve_midframe, daemon=True)
+    th_s.start()
+    try:
+        tr_mf = AdbTransport(host="127.0.0.1", port=port, auto_start_server=False, default_timeout_sec=3.0)
+        tok_mf = CancellationToken()
+        threading.Timer(0.02, lambda: tok_mf.cancel("barge_in")).start()
+        with pytest.raises(TaskCancelledError):
+            tr_mf.shell("3B157Q00CAX00000", "big_xml", timeout_sec=3.0, cancel_token=tok_mf)
+    finally:
+        srv.close()
+        th_s.join(timeout=1.0)
+
+    # B4: Partial thread-startup failure in observe() propagates original error and unregisters parent_hook
+    class _ObsTr(AdbTransport):
+        def __init__(self) -> None:
+            super().__init__(auto_start_server=False)
+
+        def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
+            return "3B157Q00CAX00000 device usb:1-1\n"
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            tok = kwargs.get("cancel_token")
+            if "===WM===" in shell_cmd:
+                if tok is not None:
+                    tok.sleep(0.2)
+                return ShellResult("===WM===\nPhysical size: 1264x2780\n", "", 0, 1.0)
+            return ShellResult("ro.product.model=RMX5090\nro.build.version.sdk=36\nro.product.cpu.abi=arm64-v8a\n", "", 0, 1.0)
+
+    orig_start = threading.Thread.start
+    start_count = 0
+
+    def _fail_second_start(self_th: threading.Thread) -> None:
+        nonlocal start_count
+        if self_th.name.startswith("tspi-observe-"):
+            start_count += 1
+            if start_count == 2:
+                raise RuntimeError("simulated_thread_limit")
+        orig_start(self_th)
+
+    cfg_b4 = PhoneConfig(
+        serial="3B157Q00CAX00000",
+        runtime_dir=str(tmp_path / "rb4"),
+        cache_dir=str(tmp_path / "cb4"),
+        screenshot=ScreenshotConfig(use_fastcap=False),
+    )
+    parent_tok = CancellationToken(name="parent")
+    with PhoneController(cfg_b4, transport=_ObsTr()) as ctrl_b4:
+        ctrl_b4.capabilities()
+        monkeypatch.setattr(threading.Thread, "start", _fail_second_start)
+        with pytest.raises(RuntimeError, match="simulated_thread_limit"):
+            ctrl_b4.observe(include_screenshot=True, force_refresh=True, cancel_token=parent_tok)
+    assert len(parent_tok._hooks) == 0
+

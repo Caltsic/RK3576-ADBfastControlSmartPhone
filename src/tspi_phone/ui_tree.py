@@ -355,14 +355,22 @@ def _node_flags(node: ET.Element) -> tuple[bool, bool, bool, bool, bool, bool, b
     return clickable, long_clickable, scrollable, checkable, checked, enabled, focused, password, editable
 
 
-def _collect_foldable_child_labels(container: ET.Element) -> tuple[list[str], list[ET.Element], bool]:
-    """Collect lossless non-interactive descendant labels and independent interactive subtrees.
+def _collect_foldable_child_labels(
+    container: ET.Element,
+) -> tuple[list[str], list[str], list[str], list[ET.Element], bool]:
+    """Collect lossless non-interactive descendant labels, resource IDs, and interactive subtrees.
 
-    Returns `(labels, interactive_subtrees, lossless_ok)`. Stops descending into any interactive
-    or password child so inline buttons/switches/passwords always remain independent `#ref`s.
+    Returns `(text_labels, desc_labels, res_ids, interactive_subtrees, lossless_ok)`. Preserves
+    `text` vs `content-desc` separately so `find_matches(desc=...)` remains intact, inherits a
+    unique child `resource-id` when the container lacks one, and stops at any interactive or
+    password child so buttons/switches/passwords stay independent `#ref`s.
     """
-    labels: list[str] = []
-    seen: set[str] = set()
+    text_labels: list[str] = []
+    desc_labels: list[str] = []
+    res_ids: list[str] = []
+    seen_text: set[str] = set()
+    seen_desc: set[str] = set()
+    seen_res: set[str] = set()
     interactive_roots: list[ET.Element] = []
     lossless_ok = True
 
@@ -378,21 +386,35 @@ def _collect_foldable_child_labels(container: ET.Element) -> tuple[list[str], li
                 interactive_roots.append(child)
                 continue
             if bounds is not None:
-                for raw_attr in (child.attrib.get("text", ""), child.attrib.get("content-desc", "")):
-                    norm = " ".join(raw_attr.split())
-                    if not norm:
-                        continue
-                    if len(norm) > _MAX_LABEL_LEN:
+                raw_t = " ".join(child.attrib.get("text", "").split())
+                if raw_t:
+                    if len(raw_t) > _MAX_LABEL_LEN:
                         lossless_ok = False
-                    if norm not in seen:
-                        seen.add(norm)
-                        labels.append(norm)
+                    if raw_t not in seen_text:
+                        seen_text.add(raw_t)
+                        text_labels.append(raw_t)
+                raw_d = " ".join(child.attrib.get("content-desc", "").split())
+                if raw_d:
+                    if len(raw_d) > _MAX_LABEL_LEN:
+                        lossless_ok = False
+                    if raw_d not in seen_text and raw_d not in seen_desc:
+                        seen_desc.add(raw_d)
+                        desc_labels.append(raw_d)
+                rid = _short_res_id(child.attrib.get("resource-id", ""))
+                if rid and rid not in seen_res:
+                    seen_res.add(rid)
+                    res_ids.append(rid)
             _scan(child)
 
     _scan(container)
-    if len(labels) > _MAX_FOLD_LABELS or len(" · ".join(labels)) > _MAX_LABEL_LEN:
+    total_labels = len(text_labels) + len(desc_labels)
+    if (
+        total_labels > _MAX_FOLD_LABELS
+        or len(" · ".join(text_labels)) > _MAX_LABEL_LEN
+        or len(" · ".join(desc_labels)) > _MAX_LABEL_LEN
+    ):
         lossless_ok = False
-    return labels, interactive_roots, lossless_ok
+    return text_labels, desc_labels, res_ids, interactive_roots, lossless_ok
 
 
 def parse_uiautomator_xml(
@@ -411,14 +433,14 @@ def parse_uiautomator_xml(
             details={"stage": "uiautomator_dump"},
         ) from exc
 
-    total_raw = sum(1 for _ in root.iter("node"))
-    # Determine viewport/root area to avoid folding into full-screen clickable backdrops
+    total_raw = 0
+    # Compute max valid node area across the entire tree so empty-bounds root wrappers never disable the backdrop guard
     root_area = 0
-    for top in root:
-        if top.tag == "node":
-            tb = _node_bounds(top)
-            if tb is not None:
-                root_area = max(root_area, (tb[2] - tb[0]) * (tb[3] - tb[1]))
+    for nd in root.iter("node"):
+        total_raw += 1
+        nb = _node_bounds(nd)
+        if nb is not None:
+            root_area = max(root_area, (nb[2] - nb[0]) * (nb[3] - nb[1]))
 
     candidates: list[tuple[int, UiElement]] = []
     seen_keys: set[tuple[str, str, tuple[int, int, int, int]]] = set()
@@ -428,10 +450,12 @@ def parse_uiautomator_xml(
         *,
         bounds: tuple[int, int, int, int],
         text_override: str | None = None,
+        desc_override: str | None = None,
+        res_id_override: str | None = None,
     ) -> None:
         text = text_override if text_override is not None else _clean_text(node.attrib.get("text", ""))
-        desc = _clean_text(node.attrib.get("content-desc", ""))
-        res_id = _short_res_id(node.attrib.get("resource-id", ""))
+        desc = desc_override if desc_override is not None else _clean_text(node.attrib.get("content-desc", ""))
+        res_id = res_id_override if res_id_override is not None else _short_res_id(node.attrib.get("resource-id", ""))
         cls_full = node.attrib.get("class", "")
         cls = _short_class(cls_full)
         clickable, long_clickable, scrollable, checkable, checked, enabled, focused, password, editable = _node_flags(node)
@@ -501,9 +525,17 @@ def parse_uiautomator_xml(
                 and (root_area <= 0 or area < 0.6 * root_area)
             )
             if can_fold:
-                labels, interactive_subtrees, lossless_ok = _collect_foldable_child_labels(node)
-                if labels and lossless_ok:
-                    _emit_node(node, bounds=bounds, text_override=" · ".join(labels))
+                t_labels, d_labels, child_rids, interactive_subtrees, lossless_ok = _collect_foldable_child_labels(node)
+                if (t_labels or d_labels) and lossless_ok:
+                    parent_rid = _short_res_id(node.attrib.get("resource-id", ""))
+                    rid_override = child_rids[0] if (not parent_rid and len(child_rids) == 1) else None
+                    _emit_node(
+                        node,
+                        bounds=bounds,
+                        text_override=(" · ".join(t_labels) if t_labels else None),
+                        desc_override=(" · ".join(d_labels) if d_labels else None),
+                        res_id_override=rid_override,
+                    )
                     for sub in interactive_subtrees:
                         _walk(sub)
                     return

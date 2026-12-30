@@ -463,6 +463,7 @@ class PhoneController:
             st_res: ScreenState | None = None
             ui_snap: UiSnapshot | None = cached_ui
             raw_shot: tuple[Any, bytes | None, int, int, str] | None = None
+            shot_capture_sec: float = 0.0
             shot_t0 = time.perf_counter()
 
             if not need_ui and not need_shot:
@@ -494,8 +495,9 @@ class PhoneController:
                         _record_err(exc)
 
                 def _shot_worker() -> None:
-                    nonlocal raw_shot
+                    nonlocal raw_shot, shot_capture_sec
                     assert ss_cfg is not None
+                    t_cap = time.perf_counter()
                     try:
                         raw_shot = capture_pil_image(
                             self.transport,
@@ -507,6 +509,8 @@ class PhoneController:
                         )
                     except BaseException as exc:
                         _record_err(exc)
+                    finally:
+                        shot_capture_sec = time.perf_counter() - t_cap
 
                 threads: list[threading.Thread] = [
                     threading.Thread(target=_state_worker, name="tspi-observe-state", daemon=True)
@@ -516,9 +520,15 @@ class PhoneController:
                         threading.Thread(target=_shot_worker, name="tspi-observe-shot", daemon=True)
                     )
 
+                started: list[threading.Thread] = []
                 try:
-                    for th in threads:
-                        th.start()
+                    try:
+                        for th in threads:
+                            th.start()
+                            started.append(th)
+                    except BaseException:
+                        local_tok.cancel("observe_abort")
+                        raise
 
                     # Run primary branch on the caller thread to avoid redundant pool overhead
                     try:
@@ -533,21 +543,27 @@ class PhoneController:
                             )
                         elif need_shot:
                             assert ss_cfg is not None
-                            raw_shot = capture_pil_image(
-                                self.transport,
-                                serial,
-                                config=ss_cfg,
-                                capabilities=caps,
-                                fastcap_session=fastcap_sess,
-                                cancel_token=local_tok,
-                            )
+                            t_cap = time.perf_counter()
+                            try:
+                                raw_shot = capture_pil_image(
+                                    self.transport,
+                                    serial,
+                                    config=ss_cfg,
+                                    capabilities=caps,
+                                    fastcap_session=fastcap_sess,
+                                    cancel_token=local_tok,
+                                )
+                            finally:
+                                shot_capture_sec = time.perf_counter() - t_cap
                     except BaseException as exc:
                         _record_err(exc)
                 finally:
-                    for th in threads:
-                        th.join()
-                    if cancel_token is not None and parent_hook is not None:
-                        cancel_token.unregister_cancel_hook(parent_hook)
+                    try:
+                        for th in started:
+                            th.join()
+                    finally:
+                        if cancel_token is not None and parent_hook is not None:
+                            cancel_token.unregister_cancel_hook(parent_hook)
 
                 if cancel_token is not None:
                     cancel_token.check()
@@ -565,7 +581,7 @@ class PhoneController:
                 im, raw_png_bytes, orig_w, orig_h, method = raw_shot
                 if st_res.width > 0 and st_res.height > 0:
                     orig_w, orig_h = st_res.width, st_res.height
-                    if im is not None and (im.width > im.height) != (orig_w > orig_h):
+                    if im is not None and im.width != im.height and orig_w != orig_h and (im.width > im.height) != (orig_w > orig_h):
                         orig_w, orig_h = orig_h, orig_w
                 som_els = ui_snap.elements if (annotate_som and ui_snap is not None) else None
                 shot = finalize_screenshot(
@@ -580,6 +596,7 @@ class PhoneController:
                     include_base64=include_base64,
                     runtime_dir=self.config.runtime_dir,
                     som_elements=som_els,
+                    capture_elapsed_sec=shot_capture_sec,
                 )
                 if not output_path:
                     self._track_auto_temp(shot.path)
@@ -1156,6 +1173,7 @@ class PhoneController:
                 action_kind="launch_app",
                 action_target=resolved,
                 state=st,
+                ui_snapshot=self._fresh_cached_ui_for_guard(),
                 confirm_token=confirm_token,
             )
 

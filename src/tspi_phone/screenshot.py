@@ -316,7 +316,7 @@ def render_som_overlay(
     if orig_width <= 0 or orig_height <= 0 or im.width <= 0 or im.height <= 0:
         return im, False
 
-    work = im.convert("RGB").copy()
+    work = im.copy() if getattr(im, "mode", None) == "RGB" else im.convert("RGB")
     draw = ImageDraw.Draw(work)
     font = ImageFont.load_default() if ImageFont is not None else None
     sx = work.width / float(orig_width)
@@ -413,7 +413,7 @@ def capture_pil_image(
                 im, w_out, h_out = _decode_fastcap_rgb(stream)
                 if orig_w == 0 or orig_h == 0:
                     orig_w, orig_h = w_out, h_out
-                elif (im.width > im.height) != (orig_w > orig_h):
+                elif im.width != im.height and orig_w != orig_h and (im.width > im.height) != (orig_w > orig_h):
                     # Align portrait capabilities with landscape framebuffer orientation
                     orig_w, orig_h = orig_h, orig_w
                 method = "fastcap"
@@ -485,8 +485,10 @@ def finalize_screenshot(
     include_base64: bool = False,
     runtime_dir: str | None = None,
     som_elements: Any = None,
+    capture_elapsed_sec: float | None = None,
 ) -> ScreenshotResult:
     """Optionally draw Set-of-Mark overlay, write screenshot atomically, and encode inline JPEG."""
+    encode_t0 = time.perf_counter()
     ext = "png" if config.image_format == "png" else "jpg"
     if output_path:
         out_file = Path(output_path)
@@ -547,7 +549,10 @@ def finalize_screenshot(
             inline_bytes = len(raw_png_bytes)
             inline_w, inline_h = out_w, out_h
 
-    elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+    if capture_elapsed_sec is not None:
+        elapsed_ms = round((capture_elapsed_sec + (time.perf_counter() - encode_t0)) * 1000.0, 2)
+    else:
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
     return ScreenshotResult(
         path=str(out_file),
         width=out_w,

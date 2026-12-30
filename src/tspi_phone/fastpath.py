@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
-from .system_ops import SETTING_ACTIONS
+from .system_ops import SETTING_ACTIONS, resolve_setting_action
 from .tasks import CancellationToken, TaskController
 
 if TYPE_CHECKING:
@@ -226,21 +226,30 @@ _SPOKEN_SUFFIX_RE = re.compile(
 
 
 def normalize_spoken_command(command: str) -> str:
-    """Normalize ASR punctuation and strictly anchored polite prefixes/suffixes (never strips '把')."""
+    """Normalize ASR punctuation and strictly anchored polite prefixes/suffixes (never strips '把').
+
+    Short-circuits immediately whenever an exact command in `_EXACT_COMMAND_MAP` is reached so
+    phrases like `'等一下'` or `'请帮我等一下吧'` are never over-stripped into `'等'`.
+    """
     s = (command or "").strip().strip(" 。，！？!.,;；")
-    if not s:
-        return ""
-    # Strip up to 2 polite prefixes/suffixes while preserving non-empty core commands
+    if not s or s.lower() in _EXACT_COMMAND_MAP:
+        return s
+    # Strip up to 2 polite prefixes, stopping as soon as an exact command matches
     for _ in range(2):
         nxt = _SPOKEN_PREFIX_RE.sub("", s, count=1).strip(" 。，！？!.,;；")
         if nxt and nxt != s:
             s = nxt
+            if s.lower() in _EXACT_COMMAND_MAP:
+                return s
         else:
             break
+    # Strip up to 2 polite suffixes, stopping as soon as an exact command matches
     for _ in range(2):
         nxt = _SPOKEN_SUFFIX_RE.sub("", s, count=1).strip(" 。，！？!.,;；")
         if nxt and nxt != s:
             s = nxt
+            if s.lower() in _EXACT_COMMAND_MAP:
+                return s
         else:
             break
     return s
@@ -397,6 +406,11 @@ class FastPathRouter:
                 if setting_name:
                     if self._is_parameterized_setting(setting_name):
                         return None
+                    try:
+                        resolve_setting_action(setting_name)
+                    except ValueError:
+                        # Unrecognized target (or trailing polite filler on `bare`): try next candidate / fall through
+                        continue
                     return FastPathIntent(
                         action="open_setting",
                         args={"setting": setting_name},

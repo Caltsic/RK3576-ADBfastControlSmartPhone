@@ -417,7 +417,7 @@ class ActionGuard:
             if target_element is not None:
                 if target_element.password:
                     _escalate("critical", "target UI element is a password input field")
-                target_text = f"{target_element.text} {target_element.desc}".lower()
+                target_text = f"{target_element.text} {target_element.desc}".replace(" · ", " ").lower()
                 for kw in keywords:
                     if kw in target_text:
                         _escalate("critical", f"target element matches sensitive keyword {kw!r}")
@@ -426,7 +426,7 @@ class ActionGuard:
             if ui_snapshot is not None:
                 if ui_snapshot.has_password_field():
                     _escalate("high", "password input field visible on screen")
-                all_text = " ".join(ui_snapshot.visible_texts()).lower()
+                all_text = " ".join(ui_snapshot.visible_texts()).replace(" · ", " ").lower()
                 for kw in keywords:
                     if kw in all_text:
                         _escalate("critical", f"sensitive screen text detected: {kw!r}")

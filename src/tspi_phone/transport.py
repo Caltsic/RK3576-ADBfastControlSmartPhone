@@ -294,6 +294,10 @@ class AdbTransport:
             if cancel_token is not None:
                 cancel_token.check()
             return b"".join(chunks)
+        except AdbTransportError:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                cancel_token.check()
+            raise
         except socket.timeout as exc:
             if cancel_token is not None and cancel_token.is_cancelled:
                 raise TaskCancelledError("ADB exec cancelled") from exc
@@ -360,6 +364,10 @@ class AdbTransport:
                     if payload:
                         exit_code = payload[0]
                     break
+        except AdbTransportError:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                cancel_token.check()
+            raise
         except socket.timeout as exc:
             if cancel_token is not None and cancel_token.is_cancelled:
                 raise TaskCancelledError("ADB shell cancelled") from exc
