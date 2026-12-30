@@ -291,6 +291,8 @@ class AdbTransport:
                         f"exec stream exceeded max_bytes={max_bytes}",
                         details={"serial": clean_serial, "bytes": total},
                     )
+            if cancel_token is not None:
+                cancel_token.check()
             return b"".join(chunks)
         except socket.timeout as exc:
             if cancel_token is not None and cancel_token.is_cancelled:
@@ -376,6 +378,8 @@ class AdbTransport:
             except OSError:
                 pass
 
+        if cancel_token is not None:
+            cancel_token.check()
         dt_ms = (time.perf_counter() - t0) * 1000.0
         return ShellResult(
             stdout=b"".join(out_chunks).decode("utf-8", errors="replace"),

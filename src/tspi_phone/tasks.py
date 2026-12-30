@@ -247,3 +247,14 @@ class TaskController:
             kind = "guard_blocked" if getattr(exc, "code", "") == "confirmation_required" else "failed"
             self.finish_task(token, status=kind, detail={"error": str(exc)})
             raise
+
+
+def cancellable_sleep(cancel_token: Any | None, seconds: float) -> None:
+    """Sleep up to `seconds`, waking immediately if `cancel_token` is cancelled."""
+    if cancel_token is not None and hasattr(cancel_token, "sleep"):
+        cancel_token.sleep(seconds)
+    else:
+        if cancel_token is not None and hasattr(cancel_token, "check"):
+            cancel_token.check()
+        if seconds > 0.0:
+            time.sleep(seconds)

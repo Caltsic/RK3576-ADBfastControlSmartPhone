@@ -54,6 +54,7 @@ _AM_START_ERROR_TOKENS: tuple[str, ...] = (
     "SecurityException",
     "Permission Denial",
     "unable to resolve Intent",
+    "No activities found",
     "Exception occurred",
 )
 _STATUSBAR_SUBCOMMANDS: dict[str, tuple[str, str]] = {
@@ -161,10 +162,15 @@ def normalize_statusbar_panel(panel: str) -> tuple[str, str]:
     return _STATUSBAR_SUBCOMMANDS[p]
 
 
-def _check_am_start_failed(res_ok: bool, combined: str) -> bool:
+def is_am_start_failed(res_ok: bool, combined: str) -> bool:
+    """Return True if an `am start` / `monkey` launch failed (even when Android exits 0)."""
     if not res_ok:
         return True
     return any(tok in combined for tok in _AM_START_ERROR_TOKENS)
+
+
+def _check_am_start_failed(res_ok: bool, combined: str) -> bool:
+    return is_am_start_failed(res_ok, combined)
 
 
 def open_url(

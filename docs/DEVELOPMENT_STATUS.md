@@ -4,7 +4,7 @@ This document candidly records what is verified and solid today, what real-world
 
 ---
 
-## 1. Current Verified Baseline (`main @ ecd4516`)
+## 1. Current Verified Baseline (`main @ 2ef3e2e`)
 
 Tested on **LCSC TaishanPi 3M (RK3576, Debian 12 arm64, non-root `lckfb`)** + USB-attached **realme GT7 Pro Racing Edition (`RMX5090`, SM8750, Android 16 / SDK 36, ColorOS V16.1.0, `1264x2780`)**:
 
@@ -116,6 +116,23 @@ Once `RMX5090` was unlocked, all unlocked real-device gates passed cleanly as no
 
 ---
 
-## 5. Remaining Gate Before PR #3 Merge
+## 5. PR #4 Base Optimization & Real Third-Party App Stress Test (`feat/base-optimization-fast-observe-som`)
 
-All local unit tests (`46 passed, 6 skipped`) and unlocked real-device hardware gates are now verified; only the mandatory **Dual-Thread Gemini 4 Neon PR Audit** (`Reviewer 1` -> `Reviewer 2` -> `Reviewer 1` Squash merge) remains for PR #3.
+Following an independent codebase elegance & architecture audit, PR #4 delivers surgical performance, compression, spoken-L0, visual-grounding, and bug-fix hardening while keeping core complexity minimal:
+
+1. **Parallel `observe()` (`state` + `fastui` + `fastcap` on concurrent ADB sockets)**:
+   - Warm `observe()` on unlocked `RMX5090` dropped from `~1885 ms` (serial) to **`1180–1244 ms`** (`min 1160.2 ms`, saving **~640 ms** per call) with unlocked workers (no `RLock` deadlock), linked child `CancellationToken` aborting sibling sockets immediately on barge-in/fast error, and a clean-EOF cancellation race fix in `transport.py`.
+2. **UI Tree Semantic Folding + Omitting Redundant `center` JSON Field**:
+   - Recursive parent-child folding merges lossless non-interactive descendant labels (`<= 4` labels, `<= 96` chars) into unlabeled clickable containers (excluding scrollables, editables, passwords, and `>= 60%` viewport backdrops; preserving inline interactive/password children and `ActionGuard` keywords), while omitting redundant `"center"` from JSON (keeping `UiElement.center` intact in Python).
+   - Launcher `observe()` compressed to `raw=87 -> kept=35` in **`3,316 chars`** (down from `5,219 chars`, **~36.5% reduction**).
+3. **Spoken Chinese & Short-Video `FastPathRouter` + Anti-Greedy Fix**:
+   - Fixed `_OPEN_CMD_RE` greedy trap (only matching registered aliases or valid `pkg` / `pkg/.Activity`), added strictly anchored polite filler stripping (preserving `"把"`), added short-video/volume/navigation/stop phrases (`下一个视频`, `刷下一个`, `双击点赞`, `音量调大一点`, `声音大点`, `帮我打开微信`, `返回桌面`, `停一下`), and unified `is_interrupt_command()` for lock-free MCP barge-in.
+4. **Optional Set-of-Mark (`annotate_som=True`) & Real High-Dynamic Third-Party App Stress Test**:
+   - Single-pass Pillow `#ref` box/badge overlay drawn in-memory before JPEG save & `encode_inline_jpeg()` (`<= 96 KiB`), plus landscape orientation fix in `fastcap`.
+   - Live read-only stress tests on unlocked `RMX5090` (non-root `lckfb`):
+     - **Douyin (`com.ss.android.ugc.aweme`, live video feed)**: **`1110 ms`**, `ui=fastui/full`, `nodes=32->25`, `2,340 chars`, `som=True`, `inline=37.5 KiB`, zero idle timeout;
+     - **Bilibili (`tv.danmaku.bili`)**: **`1123 ms`**, `ui=fastui/full`, `nodes=5->4`, `485 chars`, `som=True`, `inline=52.6 KiB`;
+     - **Taobao (`com.taobao.taobao` modal overlay)**: **`1117 ms`**, `ui=fastui/full`, `nodes=9->5`, `615 chars`, `som=True`, `inline=65.8 KiB`.
+   - Local unit tests: **50 passed, 6 skipped**; unlocked hardware E2E: **6/6 PASS**; `doctor`: `ok=true, hygiene.clean=true`.
+5. **Deferred for Dedicated PR #5 (Requires Architectural Trade-Off Review)**:
+   - Persistent `TspiFastUi --daemon` loop (`1236 ms -> ~50–80 ms`) is intentionally kept out of PR #4 so its Android global `UiAutomation` exclusivity, bidirectional `shell,v2` stdin framing, and short worker idle TTL (`5–8 s`) can be evaluated and soak-tested independently.

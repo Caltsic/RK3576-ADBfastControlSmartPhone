@@ -1,0 +1,419 @@
+"""Unit tests for PR #4 optimizations: parallel observe, UI folding, spoken FastPath, SoM, and bug fixes."""
+
+from __future__ import annotations
+
+import json
+import socket
+import struct
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from tspi_phone.cli import build_parser, main as cli_main
+from tspi_phone.config import PhoneConfig, ScreenshotConfig, UiBudgetConfig
+from tspi_phone.controller import PhoneController
+from tspi_phone.exceptions import AdbTransportError, GuardBlockedError, TaskCancelledError
+from tspi_phone.fastpath import FastPathRouter, is_interrupt_command, normalize_spoken_command
+from tspi_phone.mcp_server import MCPPhoneSession
+from tspi_phone.screenshot import Image, capture_pil_image, render_som_overlay
+from tspi_phone.tasks import CancellationToken, TaskController
+from tspi_phone.transport import AdbTransport, ShellResult
+from tspi_phone.ui_tree import UiElement, parse_uiautomator_xml
+
+
+# ---------------------------------------------------------------------------
+# 1. UI Tree semantic folding & center omission
+# ---------------------------------------------------------------------------
+
+
+def test_ui_tree_semantic_folding_and_center_omission() -> None:
+    xml = (
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+        "<hierarchy rotation='0'>"
+        "  <node text='' content-desc='' class='android.widget.FrameLayout' bounds='[0,0][1264,2780]' clickable='true'>"
+        "    <node text='' content-desc='' resource-id='app:id/todo_card' class='android.widget.RelativeLayout' "
+        "          bounds='[40,200][1220,380]' clickable='true'>"
+        "      <node text='实习报告' content-desc='' class='android.widget.TextView' bounds='[80,230][500,300]' clickable='false' />"
+        "      <node text='今天截止' content-desc='' class='android.widget.TextView' bounds='[80,310][400,360]' clickable='false' />"
+        "      <node text='删除' content-desc='' class='android.widget.Button' bounds='[1020,240][1180,340]' clickable='true' />"
+        "    </node>"
+        "    <node text='' content-desc='' resource-id='app:id/pay_card' class='android.widget.LinearLayout' "
+        "          bounds='[40,420][1220,620]' clickable='true'>"
+        f"      <node text='{'超长商品标题' * 16}' content-desc='' class='android.widget.TextView' bounds='[60,440][1180,520]' clickable='false' />"
+        "      <node text='立即支付' content-desc='' class='android.widget.TextView' bounds='[60,540][300,600]' clickable='false' />"
+        "    </node>"
+        "    <node text='' content-desc='' resource-id='app:id/pw_row' class='android.widget.LinearLayout' "
+        "          bounds='[40,660][1220,800]' clickable='true'>"
+        "      <node text='支付密码' content-desc='' class='android.widget.TextView' bounds='[60,680][300,740]' clickable='false' />"
+        "      <node text='' content-desc='' class='android.widget.EditText' bounds='[320,680][1180,780]' clickable='true' password='true' />"
+        "    </node>"
+        "  </node>"
+        "</hierarchy>"
+    )
+    elements, raw_nodes, truncated = parse_uiautomator_xml(xml)
+    assert raw_nodes == 11
+    assert truncated is False
+
+    # Guardrail #1: full-screen clickable backdrop [0,0][1264,2780] did NOT absorb screen content
+    assert all(el.bounds != (0, 0, 1264, 2780) or el.text == "" for el in elements)
+
+    # Todo card folded its two non-interactive labels into one clickable parent and kept inline "删除" button separate
+    todo_cards = [el for el in elements if el.res_id == "todo_card"]
+    assert len(todo_cards) == 1
+    assert todo_cards[0].text == "实习报告 · 今天截止"
+    assert todo_cards[0].clickable is True
+    assert todo_cards[0].center == (630, 290)  # Python property intact
+    compact_card = todo_cards[0].compact_dict()
+    assert "center" not in compact_card  # Redundant center omitted from JSON
+    assert "bounds" in compact_card
+    # Suppressed child TextViews must not appear separately
+    assert not any(el.text == "实习报告" and not el.clickable for el in elements)
+    assert not any(el.text == "今天截止" and not el.clickable for el in elements)
+    # Guardrail #2: inline clickable Button stays its own independent #ref
+    assert any(el.text == "删除" and el.clickable for el in elements)
+
+    # Guardrail #3: pay_card exceeded 96-char lossless cap -> unfolded so "立即支付" is NEVER lost for ActionGuard
+    assert any(el.text == "立即支付" for el in elements)
+
+    # Guardrail #2 (password): password EditText inside clickable row stays independent
+    assert any(el.password and el.editable for el in elements)
+
+
+# ---------------------------------------------------------------------------
+# 2. Spoken Chinese & Short-Video FastPathRouter + Greedy Trap + Lock-Free MCP
+# ---------------------------------------------------------------------------
+
+
+def test_fastpath_spoken_normalization_short_video_and_anti_greedy(tmp_path: Path) -> None:
+    class _FpTransport(AdbTransport):
+        def __init__(self) -> None:
+            super().__init__(auto_start_server=False)
+            self.secure = False
+            self.cmds: list[str] = []
+
+        def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
+            return "3B157Q00CAX00000 device usb:1-1\n"
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            self.cmds.append(shell_cmd)
+            if "===WM===" in shell_cmd:
+                fl = "fl=SECURE" if self.secure else "fl=HARDWARE_ACCELERATED"
+                return ShellResult(
+                    f"===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
+                    f"===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{{1 u0 com.ss.android.ugc.aweme/.Main}}\n"
+                    f"===WIN===\n  Window #1 Window{{1 u0 com.ss.android.ugc.aweme/Main}}:\n    {fl}\n    isOnScreen=true\n"
+                    f"  mCurrentFocus=Window{{1 u0 com.ss.android.ugc.aweme/Main}}\n",
+                    "",
+                    0,
+                    2.0,
+                )
+            return ShellResult("Status: ok\n", "", 0, 2.0)
+
+    tr = _FpTransport()
+    cfg = PhoneConfig(serial="3B157Q00CAX00000", runtime_dir=str(tmp_path / "run"), cache_dir=str(tmp_path / "cache"))
+    tc = TaskController()
+    with PhoneController(cfg, transport=tr) as ctrl:
+        router = FastPathRouter(ctrl, task_controller=tc)
+
+        # Normalization helper
+        assert normalize_spoken_command("请帮我停一下吧！") == "停"
+        assert is_interrupt_command("停一下") is True
+        assert is_interrupt_command("帮我停一下") is True
+
+        # User-reported spoken hits
+        for cmd, exp_action in [
+            ("下一个视频", "swipe"),
+            ("刷下一个", "swipe"),
+            ("下一个", "swipe"),
+            ("双击点赞", "double_tap"),
+            ("音量调大一点", "key"),
+            ("声音大点", "key"),
+            ("帮我打开微信", "launch_app"),
+            ("返回桌面", "key"),
+            ("停一下", "interrupt"),
+            ("请帮我返回一下", "key"),
+        ]:
+            hit = router.match(cmd)
+            assert hit is not None, f"Expected L0 hit for {cmd!r}"
+            assert hit.action == exp_action, f"{cmd!r} matched {hit.action}, expected {exp_action}"
+
+        # Short-video direction check: next video -> swipe(direction="down") -> finger swipes upward (y1 > y2)
+        res_next = router.execute("下一个视频")
+        assert res_next.executed is True
+        assert res_next.result["from"][1] > res_next.result["to"][1]
+
+        # Double-tap like executes double_tap(0.5, 0.5, normalized=True) and respects ActionGuard
+        res_dt = router.execute("双击点赞")
+        assert res_dt.executed is True
+        assert res_dt.result["action"] == "double_tap"
+
+        tr.secure = True
+        with pytest.raises(GuardBlockedError):
+            router.execute("双击点赞")
+        tr.secure = False
+
+        # Anti-greedy & safety misses (MUST return None to slow brain)
+        for non_l0 in (
+            "点个赞",
+            "点赞",
+            "帮我打开微信给张三发消息",
+            "打开微信发消息",
+            "把蓝牙关掉",
+            "帮我给张三发微信",
+            "打开不存在的随便什么东西",
+        ):
+            assert router.match(non_l0) is None, f"Expected None (slow brain) for {non_l0!r}"
+
+    # MCP lock-free interrupt recognizes spoken "停一下" without touching controller
+    sess = MCPPhoneSession(cfg)
+    try:
+        tok = sess.tasks.begin_task("active_voice_task")
+        resp = sess.handle_tool("phone_fastpath", {"command": "帮我停一下！"})
+        body = json.loads(resp["content"][0]["text"])
+        assert body["result"]["interrupted"] is True
+        assert tok.is_cancelled is True
+    finally:
+        sess.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. Parallel observe(), sibling cancellation, and Set-of-Mark (SoM) overlay
+# ---------------------------------------------------------------------------
+
+
+def test_parallel_observe_concurrency_sibling_cancel_and_som_overlay(tmp_path: Path) -> None:
+    class _ParallelTransport(AdbTransport):
+        def __init__(self) -> None:
+            super().__init__(auto_start_server=False)
+            self.delay_state = 0.12
+            self.delay_ui = 0.14
+            self.delay_shot = 0.12
+            self.fail_shot_fast = False
+            self.ui_cancelled = threading.Event()
+
+        def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
+            return "3B157Q00CAX00000 device usb:1-1\n"
+
+        def push(self, serial: str, local_path: str, remote_path: str, **kwargs) -> None:  # type: ignore[override]
+            return
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            tok = kwargs.get("cancel_token")
+            if "===WM===" in shell_cmd:
+                if tok is not None:
+                    tok.sleep(self.delay_state)
+                else:
+                    time.sleep(self.delay_state)
+                return ShellResult(
+                    "===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
+                    "===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{1 u0 com.demo/.Main}\n"
+                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.demo/Main}\n",
+                    "",
+                    0,
+                    10.0,
+                )
+            if "TspiFastUi" in shell_cmd:
+                try:
+                    if tok is not None:
+                        tok.sleep(self.delay_ui)
+                    else:
+                        time.sleep(self.delay_ui)
+                except TaskCancelledError:
+                    self.ui_cancelled.set()
+                    raise
+                return ShellResult(
+                    "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+                    "<hierarchy rotation='0'>"
+                    "<node text='搜索' resource-id='app:id/s' class='android.widget.Button' bounds='[100,200][600,360]' clickable='true' />"
+                    "<node text='设置' resource-id='app:id/g' class='android.widget.Button' bounds='[640,200][1160,360]' clickable='true' />"
+                    "</hierarchy>",
+                    "",
+                    0,
+                    10.0,
+                )
+            return ShellResult("ro.product.model=RMX5090\nro.build.version.sdk=36\nro.product.cpu.abi=arm64-v8a\nPhysical size: 1264x2780\n", "", 0, 2.0)
+
+        def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+            tok = kwargs.get("cancel_token")
+            if self.fail_shot_fast:
+                time.sleep(0.02)
+                raise AdbTransportError("FLAG_SECURE empty screen", details={"flag_secure_suspected": True})
+            if tok is not None:
+                tok.sleep(self.delay_shot)
+            else:
+                time.sleep(self.delay_shot)
+            # Valid 120x260 RGBA raw screencap so scaled SoM boxes have positive height
+            return struct.pack("<IIII", 120, 260, 1, 0) + (b"\x30\x50\x70\xff" * (120 * 260))
+
+    tr = _ParallelTransport()
+    cfg = PhoneConfig(
+        serial="3B157Q00CAX00000",
+        runtime_dir=str(tmp_path / "run"),
+        cache_dir=str(tmp_path / "cache"),
+        screenshot=ScreenshotConfig(use_fastcap=False, prefer_raw_fallback=True, max_width=540),
+    )
+    with PhoneController(cfg, transport=tr) as ctrl:
+        # Warm capabilities first so observe measures pure concurrent state + ui + screenshot
+        ctrl.capabilities()
+        t0 = time.perf_counter()
+        obs = ctrl.observe(include_screenshot=True, include_base64=True, annotate_som=True, force_refresh=True)
+        elapsed = time.perf_counter() - t0
+        # Sequential would take >= 0.38s (0.12 + 0.14 + 0.12); concurrent finishes near max (~0.14s)
+        assert elapsed < 0.32, f"Expected parallel observe < 0.32s, took {elapsed:.3f}s"
+        assert obs.ui is not None and len(obs.ui.elements) == 2
+        assert obs.screenshot is not None
+        assert obs.screenshot.inline_bytes is not None and obs.screenshot.inline_bytes <= 98_304
+        if Image is not None:
+            assert obs.screenshot.annotated_som is True
+            assert obs.screenshot.as_dict()["annotated_som"] is True
+
+        # Sibling failure aborts slow UI worker immediately and writes ZERO auto-temp files
+        tr.fail_shot_fast = True
+        tr.delay_ui = 2.0
+        tr.ui_cancelled.clear()
+        t_fail = time.perf_counter()
+        with pytest.raises(AdbTransportError, match="FLAG_SECURE"):
+            ctrl.observe(include_screenshot=True, force_refresh=True)
+        assert (time.perf_counter() - t_fail) < 0.5
+        assert tr.ui_cancelled.is_set()
+
+    # Landscape orientation parity + standalone render_som_overlay check
+    if Image is not None:
+        base_img = Image.new("RGB", (540, 240), color=(240, 240, 240))
+        el = UiElement(ref=1, text="Play", desc="", res_id="", cls="Button", bounds=(100, 100, 500, 300), clickable=True)
+        out_img, drew = render_som_overlay(base_img, [el], 2780, 1264)
+        assert drew is True
+        assert out_img.tobytes() != base_img.tobytes()
+
+        # fastcap landscape swap check: portrait capabilities (1264x2780) vs landscape frame (540x245)
+        class _LandFastcapTr(AdbTransport):
+            def __init__(self) -> None:
+                super().__init__(auto_start_server=False)
+
+            def push(self, serial: str, local_path: str, remote_path: str, **kwargs) -> None:  # type: ignore[override]
+                return
+
+            def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+                return ShellResult("", "", 0, 1.0)
+
+            def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+                return b"FCAP" + struct.pack("<III", 10, 4, 3) + (b"\x11\x22\x33" * 40)
+
+        from tspi_phone.discovery import PhoneCapabilities
+        from tspi_phone.screenshot import FastcapSession
+
+        fake_bin = tmp_path / "fastcap-land"
+        fake_bin.write_bytes(b"ELF")
+        ltr = _LandFastcapTr()
+        lsess = FastcapSession(ltr, "3B157Q00CAX00000", cache_dir=str(tmp_path))
+        lsess._remote_path = "/data/local/tmp/tspi_fastcap_test"
+        caps = PhoneCapabilities(serial="3B157Q00CAX00000", abi="arm64-v8a", width=1264, height=2780)
+        im, _, ow, oh, method = capture_pil_image(
+            ltr,
+            "3B157Q00CAX00000",
+            config=ScreenshotConfig(use_fastcap=True),
+            capabilities=caps,
+            fastcap_session=lsess,
+        )
+        assert method == "fastcap" and im is not None
+        assert (ow, oh) == (2780, 1264)
+
+
+# ---------------------------------------------------------------------------
+# 4. Bug fixes: transport clean-EOF cancel, CLI --json & devices error, launch_app SecurityException
+# ---------------------------------------------------------------------------
+
+
+def test_transport_clean_eof_cancellation_cli_flags_and_launch_security_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1) Transport clean-EOF cancellation: server closes socket cleanly right after cancel
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    def _serve() -> None:
+        for _ in range(2):
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            try:
+                n1 = int(conn.recv(4).decode("ascii"), 16)
+                _ = conn.recv(n1)
+                conn.sendall(b"OKAY")
+                n2 = int(conn.recv(4).decode("ascii"), 16)
+                _ = conn.recv(n2)
+                conn.sendall(b"OKAY")
+                time.sleep(0.08)
+                conn.close()  # Clean EOF (no error!)
+            except OSError:
+                pass
+
+    th = threading.Thread(target=_serve, daemon=True)
+    th.start()
+    try:
+        tr = AdbTransport(host="127.0.0.1", port=port, auto_start_server=False, default_timeout_sec=3.0)
+        tok1 = CancellationToken()
+        threading.Timer(0.02, lambda: tok1.cancel("barge_in")).start()
+        with pytest.raises(TaskCancelledError):
+            tr.exec_bytes("3B157Q00CAX00000", "slow", timeout_sec=3.0, cancel_token=tok1)
+
+        tok2 = CancellationToken()
+        threading.Timer(0.02, lambda: tok2.cancel("barge_in")).start()
+        with pytest.raises(TaskCancelledError):
+            tr.shell("3B157Q00CAX00000", "slow", timeout_sec=3.0, cancel_token=tok2)
+    finally:
+        srv.close()
+        th.join(timeout=1.0)
+
+    # 2) CLI root --json is NOT clobbered by subparser and `ui --mode auto` + `observe --som` parse cleanly
+    parser = build_parser()
+    ns1 = parser.parse_args(["--json", "devices"])
+    assert ns1.as_json is True
+    ns2 = parser.parse_args(["observe", "--som", "--json"])
+    assert ns2.annotate_som is True and ns2.as_json is True
+    ns3 = parser.parse_args(["ui", "--mode", "auto"])
+    assert ns3.mode == "auto"
+
+    # CLI `devices` handles PhoneError gracefully (JSON + exit code 1, no traceback)
+    monkeypatch.setattr("tspi_phone.cli.list_devices", lambda *a, **kw: (_ for _ in ()).throw(AdbTransportError("adb down")))
+    rc = cli_main(["--json", "devices"])
+    assert rc == 1
+    err_json = json.loads(capsys.readouterr().out)
+    assert err_json["ok"] is False and err_json["error"] == "adb_transport_error"
+
+    # 3) launch_app detects SecurityException even when exit_code == 0
+    class _SecLaunchTransport(AdbTransport):
+        def __init__(self) -> None:
+            super().__init__(auto_start_server=False)
+
+        def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
+            return "3B157Q00CAX00000 device usb:1-1\n"
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            if "===WM===" in shell_cmd:
+                return ShellResult(
+                    "===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
+                    "===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{1 u0 com.android.launcher/.Launcher}\n"
+                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.android.launcher/Launcher}\n",
+                    "",
+                    0,
+                    1.0,
+                )
+            return ShellResult("java.lang.SecurityException: Permission Denial: starting Intent\n", "", 0, 2.0)
+
+    cfg = PhoneConfig(serial="3B157Q00CAX00000", runtime_dir=str(tmp_path / "r_sec"), cache_dir=str(tmp_path / "c_sec"))
+    with PhoneController(cfg, transport=_SecLaunchTransport()) as ctrl:
+        with pytest.raises(AdbTransportError, match="Failed to launch app"):
+            ctrl.launch_app("com.example.private/.HiddenActivity")
+
+    # 4) GuardBlockedError.to_response_dict() consistent flat payload
+    gerr = GuardBlockedError("blocked", confirmation={"confirm_token": "tok123", "reasons": ["payment"]})
+    resp = gerr.to_response_dict()
+    assert resp["ok"] is False
+    assert resp["error"] == "confirmation_required"
+    assert resp["confirm_token"] == "tok123"

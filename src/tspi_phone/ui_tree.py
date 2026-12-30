@@ -6,7 +6,7 @@ import json
 import re
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .config import UiBudgetConfig
@@ -78,11 +78,10 @@ class UiElement:
         return l <= x <= r and t <= y <= b
 
     def compact_dict(self) -> dict[str, Any]:
-        """Minimal JSON dict omitting False/empty attributes to save agent context tokens."""
+        """Minimal JSON dict omitting False/empty attributes and redundant `center` to save tokens."""
         d: dict[str, Any] = {
             "ref": self.ref,
             "bounds": list(self.bounds),
-            "center": list(self.center),
         }
         if self.text:
             d["text"] = self.text
@@ -216,30 +215,35 @@ class UiSnapshot:
         labeled_or_editable = sum(1 for el in self.elements if el.text or el.desc or el.editable)
         return labeled_or_editable == 0 and len(self.elements) <= 2
 
-    def to_compact_dict(self, *, max_chars: int = 4500) -> dict[str, Any]:
-        """Serialize snapshot within a strict `max_chars` JSON character budget."""
-        reason_str = (self.degraded_reason or "uiautomator_dump_failed")[:48] if self.degraded_from is not None else None
-        meta_skeleton: dict[str, Any] = {
+    def _base_meta_dict(self, *, count: int, elements: list[dict[str, Any]]) -> dict[str, Any]:
+        reason_str = (
+            (self.degraded_reason or "uiautomator_dump_failed")[:48]
+            if self.degraded_from is not None
+            else None
+        )
+        out: dict[str, Any] = {
             "mode": self.mode,
-            "count": len(self.elements),
+            "count": count,
             "raw_nodes": self.total_raw_nodes,
             "elapsed_ms": self.elapsed_ms,
-            "elements": [],
+            "elements": elements,
         }
         if self.source:
-            meta_skeleton["source"] = self.source
+            out["source"] = self.source
         if self.cached:
-            meta_skeleton["cached"] = True
+            out["cached"] = True
         if self.degraded_from is not None and reason_str is not None:
-            meta_skeleton["degraded_from"] = self.degraded_from
-            meta_skeleton["degraded_reason"] = reason_str
+            out["degraded_from"] = self.degraded_from
+            out["degraded_reason"] = reason_str
         if self.text_omitted:
-            meta_skeleton["text_omitted"] = True
+            out["text_omitted"] = True
         if self.is_sparse:
-            meta_skeleton["sparse"] = True
+            out["sparse"] = True
+        return out
 
-        # Account for worst-case truncation fields so serialized JSON strictly stays <= max_chars
-        meta_with_trunc = dict(meta_skeleton)
+    def to_compact_dict(self, *, max_chars: int = 4500) -> dict[str, Any]:
+        """Serialize snapshot within a strict `max_chars` JSON character budget."""
+        meta_with_trunc = self._base_meta_dict(count=len(self.elements), elements=[])
         meta_with_trunc["truncated"] = True
         meta_with_trunc["omitted"] = len(self.elements)
         base_overhead = len(json.dumps(meta_with_trunc, ensure_ascii=False, separators=(",", ":")))
@@ -257,24 +261,7 @@ class UiSnapshot:
             kept.append(item)
             used += chunk_len
 
-        out: dict[str, Any] = {
-            "mode": self.mode,
-            "count": len(kept),
-            "raw_nodes": self.total_raw_nodes,
-            "elapsed_ms": self.elapsed_ms,
-            "elements": kept,
-        }
-        if self.source:
-            out["source"] = self.source
-        if self.cached:
-            out["cached"] = True
-        if self.degraded_from is not None and reason_str is not None:
-            out["degraded_from"] = self.degraded_from
-            out["degraded_reason"] = reason_str
-        if self.text_omitted:
-            out["text_omitted"] = True
-        if self.is_sparse:
-            out["sparse"] = True
+        out = self._base_meta_dict(count=len(kept), elements=kept)
         if truncated:
             out["truncated"] = True
             out["omitted"] = max(0, len(self.elements) - len(kept))
@@ -320,12 +307,100 @@ def _extract_xml_payload(raw_output: str) -> str:
     return raw_output[start : end + len("</hierarchy>")]
 
 
+_GENERIC_CONTAINERS: frozenset[str] = frozenset(
+    ("View", "ViewGroup", "FrameLayout", "LinearLayout", "RelativeLayout", "ConstraintLayout")
+)
+_MAX_FOLD_LABELS = 4
+_MAX_LABEL_LEN = 96
+
+
+def _finalize_ui_candidates(
+    candidates: list[tuple[int, UiElement]],
+    total_raw: int,
+    cfg: UiBudgetConfig,
+) -> tuple[list[UiElement], int, bool]:
+    """Enforce `max_nodes` by priority, restore reading order, and assign 1-based `#ref`s."""
+    truncated = len(candidates) > cfg.max_nodes
+    if truncated:
+        candidates.sort(key=lambda pair: (pair[0], pair[1].bounds[1], pair[1].bounds[0]))
+        kept_raw = [el for _, el in candidates[: cfg.max_nodes]]
+        kept_raw.sort(key=lambda el: (el.bounds[1], el.bounds[0]))
+    else:
+        kept_raw = [el for _, el in candidates]
+    indexed = [replace(el, ref=idx) for idx, el in enumerate(kept_raw, start=1)]
+    return indexed, total_raw, truncated
+
+
+def _node_bounds(node: ET.Element) -> tuple[int, int, int, int] | None:
+    m = _BOUNDS_RE.match(node.attrib.get("bounds", ""))
+    if not m:
+        return None
+    l, t, r, b = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    if r <= l or b <= t:
+        return None
+    return (l, t, r, b)
+
+
+def _node_flags(node: ET.Element) -> tuple[bool, bool, bool, bool, bool, bool, bool, bool, bool]:
+    cls_full = node.attrib.get("class", "")
+    clickable = node.attrib.get("clickable") == "true"
+    long_clickable = node.attrib.get("long-clickable") == "true"
+    scrollable = node.attrib.get("scrollable") == "true"
+    checkable = node.attrib.get("checkable") == "true"
+    checked = node.attrib.get("checked") == "true"
+    enabled = node.attrib.get("enabled", "true") != "false"
+    focused = node.attrib.get("focused") == "true"
+    password = node.attrib.get("password") == "true"
+    editable = "EditText" in cls_full or "AutoComplete" in cls_full or password
+    return clickable, long_clickable, scrollable, checkable, checked, enabled, focused, password, editable
+
+
+def _collect_foldable_child_labels(container: ET.Element) -> tuple[list[str], list[ET.Element], bool]:
+    """Collect lossless non-interactive descendant labels and independent interactive subtrees.
+
+    Returns `(labels, interactive_subtrees, lossless_ok)`. Stops descending into any interactive
+    or password child so inline buttons/switches/passwords always remain independent `#ref`s.
+    """
+    labels: list[str] = []
+    seen: set[str] = set()
+    interactive_roots: list[ET.Element] = []
+    lossless_ok = True
+
+    def _scan(parent: ET.Element) -> None:
+        nonlocal lossless_ok
+        for child in parent:
+            if child.tag != "node":
+                continue
+            bounds = _node_bounds(child)
+            clickable, long_clickable, scrollable, checkable, _, _, _, password, editable = _node_flags(child)
+            is_interactive = clickable or long_clickable or editable or checkable or scrollable or password
+            if is_interactive:
+                interactive_roots.append(child)
+                continue
+            if bounds is not None:
+                for raw_attr in (child.attrib.get("text", ""), child.attrib.get("content-desc", "")):
+                    norm = " ".join(raw_attr.split())
+                    if not norm:
+                        continue
+                    if len(norm) > _MAX_LABEL_LEN:
+                        lossless_ok = False
+                    if norm not in seen:
+                        seen.add(norm)
+                        labels.append(norm)
+            _scan(child)
+
+    _scan(container)
+    if len(labels) > _MAX_FOLD_LABELS or len(" · ".join(labels)) > _MAX_LABEL_LEN:
+        lossless_ok = False
+    return labels, interactive_roots, lossless_ok
+
+
 def parse_uiautomator_xml(
     raw_output: str,
     *,
     budget: UiBudgetConfig | None = None,
 ) -> tuple[list[UiElement], int, bool]:
-    """Parse `uiautomator dump` XML into pruned, `#ref`-indexed `UiElement` list."""
+    """Parse `uiautomator dump` XML into pruned, semantically folded `#ref` `UiElement` list."""
     cfg = (budget or UiBudgetConfig()).validated()
     xml_str = _extract_xml_payload(raw_output)
     try:
@@ -336,56 +411,43 @@ def parse_uiautomator_xml(
             details={"stage": "uiautomator_dump"},
         ) from exc
 
-    total_raw = 0
+    total_raw = sum(1 for _ in root.iter("node"))
+    # Determine viewport/root area to avoid folding into full-screen clickable backdrops
+    root_area = 0
+    for top in root:
+        if top.tag == "node":
+            tb = _node_bounds(top)
+            if tb is not None:
+                root_area = max(root_area, (tb[2] - tb[0]) * (tb[3] - tb[1]))
+
     candidates: list[tuple[int, UiElement]] = []
     seen_keys: set[tuple[str, str, tuple[int, int, int, int]]] = set()
 
-    for node in root.iter("node"):
-        total_raw += 1
-        b_str = node.attrib.get("bounds", "")
-        m = _BOUNDS_RE.match(b_str)
-        if not m:
-            continue
-        l, t, r, b = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
-        if r <= l or b <= t:
-            continue
-
-        text = _clean_text(node.attrib.get("text", ""))
+    def _emit_node(
+        node: ET.Element,
+        *,
+        bounds: tuple[int, int, int, int],
+        text_override: str | None = None,
+    ) -> None:
+        text = text_override if text_override is not None else _clean_text(node.attrib.get("text", ""))
         desc = _clean_text(node.attrib.get("content-desc", ""))
         res_id = _short_res_id(node.attrib.get("resource-id", ""))
         cls_full = node.attrib.get("class", "")
         cls = _short_class(cls_full)
-
-        clickable = node.attrib.get("clickable") == "true"
-        long_clickable = node.attrib.get("long-clickable") == "true"
-        scrollable = node.attrib.get("scrollable") == "true"
-        checkable = node.attrib.get("checkable") == "true"
-        checked = node.attrib.get("checked") == "true"
-        enabled = node.attrib.get("enabled", "true") != "false"
-        focused = node.attrib.get("focused") == "true"
-        password = node.attrib.get("password") == "true"
-        editable = "EditText" in cls_full or "AutoComplete" in cls_full or password
+        clickable, long_clickable, scrollable, checkable, checked, enabled, focused, password, editable = _node_flags(node)
 
         interactive = clickable or long_clickable or editable or checkable or scrollable
         has_label = bool(text or desc)
 
         if not interactive and not (cfg.include_non_interactive_text and has_label):
-            continue
-        # Drop huge nameless container layouts unless scrollable/editable
-        if not has_label and not editable and not checkable and not res_id and cls in (
-            "View",
-            "ViewGroup",
-            "FrameLayout",
-            "LinearLayout",
-            "RelativeLayout",
-            "ConstraintLayout",
-        ):
+            return
+        if not has_label and not editable and not checkable and not res_id and cls in _GENERIC_CONTAINERS:
             if not scrollable:
-                continue
+                return
 
-        dedup_key = (text, desc, (l, t, r, b))
+        dedup_key = (text, desc, bounds)
         if dedup_key in seen_keys:
-            continue
+            return
         seen_keys.add(dedup_key)
 
         # Priority: 0 = editable/password, 1 = interactive with label, 2 = labeled text, 3 = interactive unlabeled
@@ -407,7 +469,7 @@ def parse_uiautomator_xml(
                     desc=desc,
                     res_id=res_id,
                     cls=cls,
-                    bounds=(l, t, r, b),
+                    bounds=bounds,
                     clickable=clickable,
                     long_clickable=long_clickable,
                     editable=editable,
@@ -421,36 +483,42 @@ def parse_uiautomator_xml(
             )
         )
 
-    truncated = len(candidates) > cfg.max_nodes
-    if truncated:
-        # Keep highest-priority elements first, then restore natural reading order (top-to-bottom, left-to-right)
-        candidates.sort(key=lambda pair: (pair[0], pair[1].bounds[1], pair[1].bounds[0]))
-        kept_raw = [el for _, el in candidates[: cfg.max_nodes]]
-        kept_raw.sort(key=lambda el: (el.bounds[1], el.bounds[0]))
-    else:
-        kept_raw = [el for _, el in candidates]
+    def _walk(node: ET.Element) -> None:
+        bounds = _node_bounds(node)
+        if bounds is not None:
+            text = _clean_text(node.attrib.get("text", ""))
+            desc = _clean_text(node.attrib.get("content-desc", ""))
+            clickable, long_clickable, scrollable, checkable, _, _, _, password, editable = _node_flags(node)
+            area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1])
 
-    indexed = [
-        UiElement(
-            ref=idx,
-            text=el.text,
-            desc=el.desc,
-            res_id=el.res_id,
-            cls=el.cls,
-            bounds=el.bounds,
-            clickable=el.clickable,
-            long_clickable=el.long_clickable,
-            editable=el.editable,
-            scrollable=el.scrollable,
-            checkable=el.checkable,
-            checked=el.checked,
-            enabled=el.enabled,
-            focused=el.focused,
-            password=el.password,
-        )
-        for idx, el in enumerate(kept_raw, start=1)
-    ]
-    return indexed, total_raw, truncated
+            # Fold lossless non-interactive descendant labels up into unlabeled clickable containers
+            can_fold = (
+                (clickable or long_clickable or checkable)
+                and not (text or desc)
+                and not editable
+                and not scrollable
+                and not password
+                and (root_area <= 0 or area < 0.6 * root_area)
+            )
+            if can_fold:
+                labels, interactive_subtrees, lossless_ok = _collect_foldable_child_labels(node)
+                if labels and lossless_ok:
+                    _emit_node(node, bounds=bounds, text_override=" · ".join(labels))
+                    for sub in interactive_subtrees:
+                        _walk(sub)
+                    return
+
+            _emit_node(node, bounds=bounds)
+
+        for child in node:
+            if child.tag == "node":
+                _walk(child)
+
+    for top in root:
+        if top.tag == "node":
+            _walk(top)
+
+    return _finalize_ui_candidates(candidates, total_raw, cfg)
 
 
 def parse_dumpsys_top_views(
@@ -585,32 +653,7 @@ def parse_dumpsys_top_views(
 
     resumed_blocks = [blk for blk in blocks if blk[0]]
     _, total_raw, candidates = resumed_blocks[-1] if resumed_blocks else blocks[-1]
-
-    truncated = len(candidates) > cfg.max_nodes
-    if truncated:
-        candidates.sort(key=lambda pair: (pair[0], pair[1].bounds[1], pair[1].bounds[0]))
-        kept_raw = [el for _, el in candidates[: cfg.max_nodes]]
-        kept_raw.sort(key=lambda el: (el.bounds[1], el.bounds[0]))
-    else:
-        kept_raw = [el for _, el in candidates]
-
-    indexed = [
-        UiElement(
-            ref=idx,
-            text=el.text,
-            desc=el.desc,
-            res_id=el.res_id,
-            cls=el.cls,
-            bounds=el.bounds,
-            clickable=el.clickable,
-            long_clickable=el.long_clickable,
-            editable=el.editable,
-            enabled=el.enabled,
-            focused=el.focused,
-        )
-        for idx, el in enumerate(kept_raw, start=1)
-    ]
-    return indexed, total_raw, truncated
+    return _finalize_ui_candidates(candidates, total_raw, cfg)
 
 
 def _has_fastui_fatal_error(output: str) -> bool:

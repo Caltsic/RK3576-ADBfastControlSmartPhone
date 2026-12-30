@@ -31,6 +31,7 @@ from .fastpath import DEFAULT_APP_ALIASES
 from .fastui_dex import FastUiSession, ensure_local_fastui_dex
 from .guard import ActionGuard, HumanConfirmCallback
 from .input_engine import (
+    _require_int,
     check_touch_injection,
     clear_clipboard as _clear_clipboard,
     compute_direction_swipe,
@@ -49,13 +50,16 @@ from .input_engine import (
 from .screenshot import (
     FastcapSession,
     ScreenshotResult,
+    capture_pil_image,
     capture_screenshot,
     ensure_local_fastcap_binary,
+    finalize_screenshot,
 )
 from .state import ScreenState, query_screen_state
 from .system_ops import (
     SystemInfo,
     control_statusbar as _control_statusbar,
+    is_am_start_failed,
     normalize_statusbar_panel,
     open_global_search as _open_global_search,
     open_setting as _open_setting,
@@ -65,6 +69,7 @@ from .system_ops import (
     validate_package_name,
     validate_url_uri,
 )
+from .tasks import CancellationToken, cancellable_sleep
 from .transport import AdbTransport, CancelLike
 from .ui_tree import UiElement, UiSnapshot, dump_ui_tree
 
@@ -293,6 +298,76 @@ class PhoneController:
                 self._track_auto_temp(res.path)
             return res
 
+    def _cached_ui_if_valid(self, mode: str, *, force_refresh: bool) -> UiSnapshot | None:
+        if force_refresh or self._ui_cache is None:
+            return None
+        base = self.config.ui
+        c = self._ui_cache
+        cache_mode_ok = (
+            (mode == "auto" and (c.mode == "full" or self._ui_cache_request_mode == "auto"))
+            or (mode != "auto" and c.mode == mode)
+        )
+        if not cache_mode_ok or (time.monotonic() - c.timestamp) > base.cache_ttl_sec:
+            return None
+        degraded_from = None if mode == "fast" else c.degraded_from
+        degraded_reason = None if mode == "fast" else c.degraded_reason
+        return UiSnapshot(
+            mode=c.mode,
+            elements=c.elements,
+            total_raw_nodes=c.total_raw_nodes,
+            pruned_nodes=c.pruned_nodes,
+            truncated=c.truncated,
+            elapsed_ms=0.0,
+            timestamp=c.timestamp,
+            cached=True,
+            source=c.source,
+            degraded_from=degraded_from,
+            degraded_reason=degraded_reason,
+            text_omitted=c.text_omitted,
+        )
+
+    def _dump_ui_unlocked(
+        self,
+        serial: str,
+        *,
+        mode: str,
+        budget: UiBudgetConfig,
+        fastui: FastUiSession | None,
+        cancel_token: CancelLike | None,
+    ) -> UiSnapshot:
+        """Execute UI tree capture without holding `self._mu` (safe for parallel `observe()` workers)."""
+        eff_mode = "full" if mode == "auto" else mode
+        try:
+            return dump_ui_tree(
+                self.transport,
+                serial,
+                mode=eff_mode,
+                budget=budget,
+                fastui=(fastui if budget.use_fastui else None),
+                cancel_token=cancel_token,
+            )
+        except AdbTransportError as exc:
+            if cancel_token is not None:
+                cancel_token.check()
+            if mode != "auto" or exc.details.get("stage") != "uiautomator_dump":
+                raise
+            reason = str(exc.details.get("reason") or "uiautomator_dump_failed")
+            fast_snap = dump_ui_tree(self.transport, serial, mode="fast", budget=budget, cancel_token=cancel_token)
+            return UiSnapshot(
+                mode=fast_snap.mode,
+                elements=fast_snap.elements,
+                total_raw_nodes=fast_snap.total_raw_nodes,
+                pruned_nodes=fast_snap.pruned_nodes,
+                truncated=fast_snap.truncated,
+                elapsed_ms=fast_snap.elapsed_ms,
+                timestamp=fast_snap.timestamp,
+                cached=False,
+                source=fast_snap.source,
+                degraded_from="full",
+                degraded_reason=reason,
+                text_omitted=True,
+            )
+
     def ui_tree(
         self,
         *,
@@ -307,39 +382,10 @@ class PhoneController:
             base = self.config.ui
             if mode not in ("auto", "full", "fast"):
                 raise ValueError(f"ui_tree mode must be 'auto', 'full', or 'fast', got {mode!r}")
-            eff_mode = "full" if mode == "auto" else mode
 
-            now = time.monotonic()
-            cache_mode_ok = (
-                self._ui_cache is not None
-                and (
-                    (mode == "auto" and (self._ui_cache.mode == "full" or self._ui_cache_request_mode == "auto"))
-                    or (mode != "auto" and self._ui_cache.mode == mode)
-                )
-            )
-            if (
-                not force_refresh
-                and cache_mode_ok
-                and self._ui_cache is not None
-                and (now - self._ui_cache.timestamp) <= base.cache_ttl_sec
-            ):
-                c = self._ui_cache
-                degraded_from = None if mode == "fast" else c.degraded_from
-                degraded_reason = None if mode == "fast" else c.degraded_reason
-                return UiSnapshot(
-                    mode=c.mode,
-                    elements=c.elements,
-                    total_raw_nodes=c.total_raw_nodes,
-                    pruned_nodes=c.pruned_nodes,
-                    truncated=c.truncated,
-                    elapsed_ms=0.0,
-                    timestamp=c.timestamp,
-                    cached=True,
-                    source=c.source,
-                    degraded_from=degraded_from,
-                    degraded_reason=degraded_reason,
-                    text_omitted=c.text_omitted,
-                )
+            cached = self._cached_ui_if_valid(mode, force_refresh=force_refresh)
+            if cached is not None:
+                return cached
 
             budget = UiBudgetConfig(
                 max_nodes=base.max_nodes if max_nodes is None else int(max_nodes),
@@ -349,38 +395,13 @@ class PhoneController:
                 default_mode=base.default_mode,
                 use_fastui=base.use_fastui,
             ).validated()
-            try:
-                snap = dump_ui_tree(
-                    self.transport,
-                    serial,
-                    mode=eff_mode,
-                    budget=budget,
-                    fastui=(self._fastui if budget.use_fastui else None),
-                    cancel_token=cancel_token,
-                )
-            except AdbTransportError as exc:
-                if cancel_token is not None:
-                    cancel_token.check()
-                if mode != "auto" or exc.details.get("stage") != "uiautomator_dump":
-                    raise
-                # Animated / live-updating screens can fail full accessibility dump;
-                # gracefully degrade `mode='auto'` to fast dumpsys with explicit metadata.
-                reason = str(exc.details.get("reason") or "uiautomator_dump_failed")
-                fast_snap = dump_ui_tree(self.transport, serial, mode="fast", budget=budget, cancel_token=cancel_token)
-                snap = UiSnapshot(
-                    mode=fast_snap.mode,
-                    elements=fast_snap.elements,
-                    total_raw_nodes=fast_snap.total_raw_nodes,
-                    pruned_nodes=fast_snap.pruned_nodes,
-                    truncated=fast_snap.truncated,
-                    elapsed_ms=fast_snap.elapsed_ms,
-                    timestamp=fast_snap.timestamp,
-                    cached=False,
-                    source=fast_snap.source,
-                    degraded_from="full",
-                    degraded_reason=reason,
-                    text_omitted=True,
-                )
+            snap = self._dump_ui_unlocked(
+                serial,
+                mode=mode,
+                budget=budget,
+                fastui=self._fastui,
+                cancel_token=cancel_token,
+            )
             self._ui_cache = snap
             self._ui_cache_request_mode = mode
             return snap
@@ -397,35 +418,174 @@ class PhoneController:
         max_nodes: int | None = None,
         max_chars: int | None = None,
         force_refresh: bool = False,
+        annotate_som: bool = False,
         cancel_token: CancelLike | None = None,
     ) -> ObservationResult:
-        """Unified low-context perception: state + pruned UI tree + optional fast screenshot."""
+        """Unified low-context perception running `state`, `ui_tree`, and `screenshot` concurrently."""
+        if ui_mode not in ("auto", "full", "fast", "none"):
+            raise ValueError(f"ui_mode must be 'auto', 'full', 'fast', or 'none', got {ui_mode!r}")
         t0 = time.perf_counter()
         with self._mu:
-            st = self.state(cancel_token=cancel_token)
-            ui_snap: UiSnapshot | None = None
-            shot: ScreenshotResult | None = None
+            serial = self.serial
+            caps = self.capabilities(cancel_token=cancel_token) if include_screenshot else None
 
+            ui_budget: UiBudgetConfig | None = None
+            cached_ui: UiSnapshot | None = None
             if ui_mode != "none":
-                ui_snap = self.ui_tree(
-                    mode=ui_mode,
-                    max_nodes=max_nodes,
-                    max_chars=max_chars,
-                    force_refresh=force_refresh,
-                    cancel_token=cancel_token,
-                )
+                base_ui = self.config.ui
+                ui_budget = UiBudgetConfig(
+                    max_nodes=base_ui.max_nodes if max_nodes is None else int(max_nodes),
+                    max_chars=base_ui.max_chars if max_chars is None else int(max_chars),
+                    cache_ttl_sec=base_ui.cache_ttl_sec,
+                    include_non_interactive_text=base_ui.include_non_interactive_text,
+                    default_mode=base_ui.default_mode,
+                    use_fastui=base_ui.use_fastui,
+                ).validated()
+                cached_ui = self._cached_ui_if_valid(ui_mode, force_refresh=force_refresh)
 
+            ss_cfg: ScreenshotConfig | None = None
             if include_screenshot:
-                shot = self.screenshot(
+                base_ss = self.config.screenshot
+                ss_cfg = ScreenshotConfig(
+                    max_width=base_ss.max_width if max_width is None else int(max_width),
+                    image_format=base_ss.image_format,
+                    jpeg_quality=base_ss.jpeg_quality,
+                    max_inline_bytes=base_ss.max_inline_bytes if max_inline_bytes is None else int(max_inline_bytes),
+                    use_fastcap=base_ss.use_fastcap,
+                    prefer_raw_fallback=base_ss.prefer_raw_fallback,
+                ).validated()
+
+            need_ui = ui_mode != "none" and cached_ui is None
+            need_shot = bool(include_screenshot)
+            fastui_sess = self._fastui
+            fastcap_sess = self._fastcap
+
+            st_res: ScreenState | None = None
+            ui_snap: UiSnapshot | None = cached_ui
+            raw_shot: tuple[Any, bytes | None, int, int, str] | None = None
+            shot_t0 = time.perf_counter()
+
+            if not need_ui and not need_shot:
+                st_res = query_screen_state(self.transport, serial, cancel_token=cancel_token)
+            else:
+                # Run independent ADB socket operations concurrently while keeping workers unlocked
+                # (no re-entry into `self._mu`) and aborting siblings immediately on barge-in or error.
+                local_tok = CancellationToken(name="observe")
+                parent_hook: int | None = None
+                if cancel_token is not None:
+                    cancel_token.check()
+                    parent_hook = cancel_token.register_cancel_hook(
+                        lambda: local_tok.cancel("parent_cancelled")
+                    )
+
+                errors: list[BaseException] = []
+                err_lock = threading.Lock()
+
+                def _record_err(exc: BaseException) -> None:
+                    with err_lock:
+                        errors.append(exc)
+                    local_tok.cancel("sibling_failed")
+
+                def _state_worker() -> None:
+                    nonlocal st_res
+                    try:
+                        st_res = query_screen_state(self.transport, serial, cancel_token=local_tok)
+                    except BaseException as exc:
+                        _record_err(exc)
+
+                def _shot_worker() -> None:
+                    nonlocal raw_shot
+                    assert ss_cfg is not None
+                    try:
+                        raw_shot = capture_pil_image(
+                            self.transport,
+                            serial,
+                            config=ss_cfg,
+                            capabilities=caps,
+                            fastcap_session=fastcap_sess,
+                            cancel_token=local_tok,
+                        )
+                    except BaseException as exc:
+                        _record_err(exc)
+
+                threads: list[threading.Thread] = [
+                    threading.Thread(target=_state_worker, name="tspi-observe-state", daemon=True)
+                ]
+                if need_ui and need_shot:
+                    threads.append(
+                        threading.Thread(target=_shot_worker, name="tspi-observe-shot", daemon=True)
+                    )
+
+                try:
+                    for th in threads:
+                        th.start()
+
+                    # Run primary branch on the caller thread to avoid redundant pool overhead
+                    try:
+                        if need_ui:
+                            assert ui_budget is not None
+                            ui_snap = self._dump_ui_unlocked(
+                                serial,
+                                mode=ui_mode,
+                                budget=ui_budget,
+                                fastui=fastui_sess,
+                                cancel_token=local_tok,
+                            )
+                        elif need_shot:
+                            assert ss_cfg is not None
+                            raw_shot = capture_pil_image(
+                                self.transport,
+                                serial,
+                                config=ss_cfg,
+                                capabilities=caps,
+                                fastcap_session=fastcap_sess,
+                                cancel_token=local_tok,
+                            )
+                    except BaseException as exc:
+                        _record_err(exc)
+                finally:
+                    for th in threads:
+                        th.join()
+                    if cancel_token is not None and parent_hook is not None:
+                        cancel_token.unregister_cancel_hook(parent_hook)
+
+                if cancel_token is not None:
+                    cancel_token.check()
+                if errors:
+                    raise errors[0]
+
+                if need_ui and ui_snap is not None:
+                    self._ui_cache = ui_snap
+                    self._ui_cache_request_mode = ui_mode
+
+            assert st_res is not None
+            shot: ScreenshotResult | None = None
+            if need_shot and raw_shot is not None:
+                assert ss_cfg is not None
+                im, raw_png_bytes, orig_w, orig_h, method = raw_shot
+                if st_res.width > 0 and st_res.height > 0:
+                    orig_w, orig_h = st_res.width, st_res.height
+                    if im is not None and (im.width > im.height) != (orig_w > orig_h):
+                        orig_w, orig_h = orig_h, orig_w
+                som_els = ui_snap.elements if (annotate_som and ui_snap is not None) else None
+                shot = finalize_screenshot(
+                    im,
+                    raw_png_bytes,
+                    orig_w,
+                    orig_h,
+                    method,
+                    shot_t0,
                     output_path=output_path,
-                    max_width=max_width,
+                    config=ss_cfg,
                     include_base64=include_base64,
-                    max_inline_bytes=max_inline_bytes,
-                    cancel_token=cancel_token,
+                    runtime_dir=self.config.runtime_dir,
+                    som_elements=som_els,
                 )
+                if not output_path:
+                    self._track_auto_temp(shot.path)
 
             return ObservationResult(
-                state=st,
+                state=st_res,
                 ui=ui_snap,
                 screenshot=shot,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
@@ -477,11 +637,41 @@ class PhoneController:
 
     @staticmethod
     def _require_non_neg_int(val: Any, name: str) -> int:
-        if isinstance(val, bool) or not isinstance(val, int):
-            raise ValueError(f"{name} must be an integer, got {val!r}")
-        if val < 0:
-            raise ValueError(f"{name} must be >= 0, got {val}")
-        return val
+        return _require_int(val, name, min_val=0)
+
+    def _resolve_tap_target(
+        self,
+        *,
+        action_name: str,
+        x: float | None,
+        y: float | None,
+        ref: int | None,
+        text: str | None,
+        desc: str | None,
+        res_id: str | None,
+        exact: bool,
+        normalized: bool,
+        state: ScreenState,
+        cancel_token: CancelLike | None,
+    ) -> tuple[int, int, str, UiElement | None]:
+        """Resolve tap/double_tap target coordinates, guard label, and optional matched element."""
+        if ref is not None or text is not None or desc is not None or res_id is not None:
+            target_el = self._resolve_target_element(
+                ref=ref,
+                text=text,
+                desc=desc,
+                res_id=res_id,
+                exact=exact,
+                cancel_token=cancel_token,
+            )
+            px, py = target_el.center
+            return px, py, f"ref:{target_el.ref}:{target_el.label}", target_el
+        if x is not None and y is not None:
+            px, py = self._resolve_pixel_point(x, y, normalized=normalized, state=state, cancel_token=cancel_token)
+            cached_ui = self._fresh_cached_ui_for_guard()
+            target_el = cached_ui.element_at(px, py) if cached_ui is not None else None
+            return px, py, f"{px},{py}", target_el
+        raise ValueError(f"{action_name} requires either (x, y), ref, or text/desc/res_id locator")
 
     def _resolve_pixel_point(
         self,
@@ -531,27 +721,19 @@ class PhoneController:
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
-            target_el: UiElement | None = None
-
-            if ref is not None or text is not None or desc is not None or res_id is not None:
-                target_el = self._resolve_target_element(
-                    ref=ref,
-                    text=text,
-                    desc=desc,
-                    res_id=res_id,
-                    exact=exact,
-                    cancel_token=cancel_token,
-                )
-                px, py = target_el.center
-                target_str = f"ref:{target_el.ref}:{target_el.label}"
-            elif x is not None and y is not None:
-                px, py = self._resolve_pixel_point(x, y, normalized=normalized, state=st, cancel_token=cancel_token)
-                cached_ui = self._fresh_cached_ui_for_guard()
-                if cached_ui is not None:
-                    target_el = cached_ui.element_at(px, py)
-                target_str = f"{px},{py}"
-            else:
-                raise ValueError("tap requires either (x, y), ref, or text/desc/res_id locator")
+            px, py, target_str, target_el = self._resolve_tap_target(
+                action_name="tap",
+                x=x,
+                y=y,
+                ref=ref,
+                text=text,
+                desc=desc,
+                res_id=res_id,
+                exact=exact,
+                normalized=normalized,
+                state=st,
+                cancel_token=cancel_token,
+            )
 
             self.guard.check_or_raise(
                 action_kind="long_press" if eff_lp > 0 else "tap",
@@ -598,27 +780,19 @@ class PhoneController:
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
-            target_el: UiElement | None = None
-
-            if ref is not None or text is not None or desc is not None or res_id is not None:
-                target_el = self._resolve_target_element(
-                    ref=ref,
-                    text=text,
-                    desc=desc,
-                    res_id=res_id,
-                    exact=exact,
-                    cancel_token=cancel_token,
-                )
-                px, py = target_el.center
-                target_str = f"ref:{target_el.ref}:{target_el.label}"
-            elif x is not None and y is not None:
-                px, py = self._resolve_pixel_point(x, y, normalized=normalized, state=st, cancel_token=cancel_token)
-                cached_ui = self._fresh_cached_ui_for_guard()
-                if cached_ui is not None:
-                    target_el = cached_ui.element_at(px, py)
-                target_str = f"{px},{py}"
-            else:
-                raise ValueError("double_tap requires either (x, y), ref, or text/desc/res_id locator")
+            px, py, target_str, target_el = self._resolve_tap_target(
+                action_name="double_tap",
+                x=x,
+                y=y,
+                ref=ref,
+                text=text,
+                desc=desc,
+                res_id=res_id,
+                exact=exact,
+                normalized=normalized,
+                state=st,
+                cancel_token=cancel_token,
+            )
 
             self.guard.check_or_raise(
                 action_kind="double_tap",
@@ -940,7 +1114,7 @@ class PhoneController:
             if target_el is not None:
                 px, py = target_el.center
                 _tap(self.transport, serial, px, py, cancel_token=cancel_token)
-                time.sleep(0.15)
+                cancellable_sleep(cancel_token, 0.15)
 
             res = _input_text(
                 self.transport,
@@ -1015,7 +1189,7 @@ class PhoneController:
                         cancel_token=cancel_token,
                     )
 
-            if not res.ok or "Error type" in res.combined or "No activities found" in res.combined:
+            if is_am_start_failed(res.ok, res.combined):
                 raise AdbTransportError(
                     f"Failed to launch app {resolved!r}: {res.combined[:260]}",
                     details={"target": resolved},
@@ -1048,6 +1222,7 @@ class PhoneController:
                 action_kind="stop_app",
                 action_target=pkg,
                 state=st,
+                ui_snapshot=self._fresh_cached_ui_for_guard(),
                 confirm_token=confirm_token,
             )
             res = self.transport.shell(serial, f"am force-stop {shlex.quote(pkg)}", timeout_sec=8.0, cancel_token=cancel_token)
@@ -1278,10 +1453,7 @@ class PhoneController:
             if remaining <= 0.0:
                 return {"found": False, "attempts": attempts, "timeout_sec": t_sec}
             wait_s = min(max(0.05, p_sec), remaining)
-            if cancel_token is not None and hasattr(cancel_token, "sleep"):
-                cancel_token.sleep(wait_s)
-            else:
-                time.sleep(wait_s)
+            cancellable_sleep(cancel_token, wait_s)
 
     def wait_for_ui(
         self,
@@ -1370,37 +1542,27 @@ class PhoneController:
                 cancel_token=cancel_token,
             )
 
-        leftover_bins = -1
-        leftover_dex = -1
-        leftover_xml = -1
-        stray_procs = -1
-        ext_screenrecord = -1
+        counts: dict[str, int] = {
+            "tmp_bins": -1,
+            "tmp_dex": -1,
+            "win_xml": -1,
+            "stray_procs": -1,
+            "ext_sr": -1,
+        }
         for line in hygiene_res.stdout.splitlines():
-            if line.startswith("tmp_bins="):
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k in counts:
                 try:
-                    leftover_bins = int(line.split("=", 1)[1].strip())
+                    counts[k] = int(v.strip())
                 except ValueError:
-                    leftover_bins = -1
-            elif line.startswith("tmp_dex="):
-                try:
-                    leftover_dex = int(line.split("=", 1)[1].strip())
-                except ValueError:
-                    leftover_dex = -1
-            elif line.startswith("win_xml="):
-                try:
-                    leftover_xml = int(line.split("=", 1)[1].strip())
-                except ValueError:
-                    leftover_xml = -1
-            elif line.startswith("stray_procs="):
-                try:
-                    stray_procs = int(line.split("=", 1)[1].strip())
-                except ValueError:
-                    stray_procs = -1
-            elif line.startswith("ext_sr="):
-                try:
-                    ext_screenrecord = int(line.split("=", 1)[1].strip())
-                except ValueError:
-                    ext_screenrecord = -1
+                    counts[k] = -1
+        leftover_bins = counts["tmp_bins"]
+        leftover_dex = counts["tmp_dex"]
+        leftover_xml = counts["win_xml"]
+        stray_procs = counts["stray_procs"]
+        ext_screenrecord = counts["ext_sr"]
 
         hygiene_clean = (
             hygiene_res.ok
