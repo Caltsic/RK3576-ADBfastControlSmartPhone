@@ -134,5 +134,25 @@ Following an independent codebase elegance & architecture audit, PR #4 delivers 
      - **Bilibili (`tv.danmaku.bili`)**: **`1123 ms`**, `ui=fastui/full`, `nodes=5->4`, `485 chars`, `som=True`, `inline=52.6 KiB`;
      - **Taobao (`com.taobao.taobao` modal overlay)**: **`1117 ms`**, `ui=fastui/full`, `nodes=9->5`, `615 chars`, `som=True`, `inline=65.8 KiB`.
    - Local unit tests: **51 passed, 6 skipped**; unlocked hardware E2E: **6/6 PASS**; `doctor`: `ok=true, hygiene.clean=true`.
-5. **Deferred for Dedicated PR #5 (Requires Architectural Trade-Off Review)**:
-   - Persistent `TspiFastUi --daemon` loop (`1236 ms -> ~50–80 ms`) is intentionally kept out of PR #4 so its Android global `UiAutomation` exclusivity, bidirectional `shell,v2` stdin framing, and short worker idle TTL (`5–8 s`) can be evaluated and soak-tested independently.
+5. **Deferred for Dedicated PR #5 (Now Implemented Below)**:
+   - Persistent `TspiFastUi --daemon` loop (`1236 ms -> ~83–127 ms`) was split into PR #5 so its Android global `UiAutomation` exclusivity, bidirectional `shell,v2` stdin framing, and short worker idle TTL (`8.0 s`) could be evaluated and soak-tested independently.
+
+---
+
+## 6. PR #5 Short-Lived Burst-Daemon `TspiFastUi --daemon` (`feat/fastui-daemon-burst-loop`)
+
+PR #5 upgrades `TspiFastUi` and `AdbTransport` with a zero-APK, short-lived burst daemon architecture while preserving full one-shot fallback and zero-residue guarantees:
+
+1. **Bidirectional `ShellV2Stream` (`src/tspi_phone/transport.py`)**:
+   - Adds persistent `shell,v2,raw:` streaming (`ID_STDIN=0`, `ID_STDOUT=1`, `ID_STDERR=2`, `ID_EXIT=3`, `ID_CLOSE_STDIN=4`) with linear `O(N)` line-anchored unspoofable marker scanning, total wall-clock deadlines, 4 MiB frame cap, 32 KiB rolling stderr cap, and clean `CancellationToken` mid-frame EOF handling.
+   - `AdbTransport.supports_shell_v2_stream` keeps mocked `shell()` test doubles on the one-shot path without touching live TCP sockets.
+2. **Dual-Method Pure-Python DEX 035 (`src/tspi_phone/fastui_dex.py`)**:
+   - Splits `TspiFastUi` into `dumpOnce` + `main` with 3 disjoint DEX `try_item` ranges, `--daemon <nonce>` protocol (`TSPI_READY_<nonce> <pid>`, `DUMP_C`/`DUMP_U`/`QUIT`, `TSPI_END_<nonce>`, `TSPI_NULL_<nonce>`, `TSPI_ERR_<nonce>`), and fast `System.exit(0)` right after synchronous `wrapper.disconnect()` + dual-stream `flush()` (eliminating the `~800 ms` Android 16 ART `HandlerThread` teardown stall for both daemon `QUIT` and one-shot runs).
+3. **Burst-Idle Lifecycle & Zero-Leak Safety (`FastUiSession`, `UiBudgetConfig`)**:
+   - Configurable via `UiBudgetConfig(fastui_daemon=True, fastui_daemon_idle_sec=8.0)` (bounded `0.5..60.0 s`).
+   - Generation-guarded idle timer automatically sends `QUIT` and awaits confirmed `ID_EXIT` (`exit_code is not None`) to release Android's exclusive `UiAutomation` handle whenever idle, while abrupt TCP drops (host `SIGKILL` / USB unplug) trigger remote stdin EOF exit automatically, and mid-dump or cold-startup cancellations/timeouts/interrupts tear down cleanly with nonce-scoped NUL-safe `tr '\0' ' '` cmdline verification (`TspiFastUi --daemon <nonce>`) + `kill -TERM`.
+4. **Verified Real-Hardware Measurements on RK3576 (non-root `lckfb`) + Unlocked `RMX5090`**:
+   - **Daemon cold start + first dump**: **`294.4 ms`**; **warm burst dumps**: **`83.0 ms` min, `89.9–127.0 ms` avg** (10–15× faster than PR #3's `1,236 ms`).
+   - **Warm parallel `observe()`**: plain **`341.2 ms` avg (min `309.5 ms`)**, `annotate_som=True` **`370.4 ms` avg (min `339.8 ms`, `<= 96 KiB`)**, UI-only (`include_screenshot=False`) **`187.5 ms` avg (min `173.7 ms`)** — **5.5–10× faster** than pre-PR #4 serial `~1,885 ms`.
+   - **Graceful `stop_daemon()`**: **`46.3 ms`** (`phone_procs=0`), **idle TTL auto-disconnect**: `phone_procs=0`, **abrupt TCP drop (no `QUIT`)**: `app_process` exits `< 358 ms`, full shell pipeline `0` procs `< 1.1 s` with transparent auto-recovery on next dump; **20-dump soak**: 20/20 PASS on single PID; **one-shot `fastui_daemon=False`**: **`403.1–468.9 ms`** (2.7–3× faster via `System.exit(0)`).
+   - **Unlocked E2E & `doctor`**: `6/6 PASS`, `ok=true, hygiene.clean=true` (`bins=0, dex=0, xml=0, stray_engine_processes=0`).

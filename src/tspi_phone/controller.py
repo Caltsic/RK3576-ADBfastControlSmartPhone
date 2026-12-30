@@ -8,7 +8,7 @@ import os
 import shlex
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -183,6 +183,8 @@ class PhoneController:
                 self.transport,
                 dev.serial,
                 cache_dir=self.config.cache_dir,
+                use_daemon=self.config.ui.fastui_daemon,
+                daemon_idle_sec=self.config.ui.fastui_daemon_idle_sec,
             )
             self._caps = None
             self._ui_cache = None
@@ -387,13 +389,10 @@ class PhoneController:
             if cached is not None:
                 return cached
 
-            budget = UiBudgetConfig(
+            budget = replace(
+                base,
                 max_nodes=base.max_nodes if max_nodes is None else int(max_nodes),
                 max_chars=base.max_chars if max_chars is None else int(max_chars),
-                cache_ttl_sec=base.cache_ttl_sec,
-                include_non_interactive_text=base.include_non_interactive_text,
-                default_mode=base.default_mode,
-                use_fastui=base.use_fastui,
             ).validated()
             snap = self._dump_ui_unlocked(
                 serial,
@@ -433,13 +432,10 @@ class PhoneController:
             cached_ui: UiSnapshot | None = None
             if ui_mode != "none":
                 base_ui = self.config.ui
-                ui_budget = UiBudgetConfig(
+                ui_budget = replace(
+                    base_ui,
                     max_nodes=base_ui.max_nodes if max_nodes is None else int(max_nodes),
                     max_chars=base_ui.max_chars if max_chars is None else int(max_chars),
-                    cache_ttl_sec=base_ui.cache_ttl_sec,
-                    include_non_interactive_text=base_ui.include_non_interactive_text,
-                    default_mode=base_ui.default_mode,
-                    use_fastui=base_ui.use_fastui,
                 ).validated()
                 cached_ui = self._cached_ui_if_valid(ui_mode, force_refresh=force_refresh)
 

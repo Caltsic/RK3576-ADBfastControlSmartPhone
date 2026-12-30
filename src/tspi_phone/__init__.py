@@ -29,7 +29,7 @@ from .screenshot import ScreenshotResult
 from .state import ScreenState
 from .system_ops import SETTING_ACTIONS, SystemInfo, resolve_setting_action
 from .tasks import CancellationToken, TaskController, TaskEvent
-from .transport import AdbTransport, ShellResult
+from .transport import AdbTransport, ShellResult, ShellV2Stream
 from .ui_tree import UiElement, UiSnapshot
 
 __version__ = PACKAGE_VERSION
@@ -45,6 +45,7 @@ __all__ = [
     "ObservationResult",
     "AdbTransport",
     "ShellResult",
+    "ShellV2Stream",
     "DeviceInfo",
     "DeviceLock",
     "PhoneCapabilities",

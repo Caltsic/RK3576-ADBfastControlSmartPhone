@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ DEFAULT_MAX_INLINE_BYTES = 98_304  # 96 KiB cap for low-context MCP image blocks
 DEFAULT_UI_MAX_NODES = 60
 DEFAULT_UI_MAX_CHARS = 4500
 DEFAULT_UI_CACHE_TTL_SEC = 1.5
+DEFAULT_FASTUI_DAEMON_IDLE_SEC = 8.0
 
 DEFAULT_GUARD_CONFIRM_TTL_SEC = 60.0
 DEFAULT_MCP_IDLE_TIMEOUT_SEC = 20.0
@@ -93,6 +95,8 @@ class UiBudgetConfig:
     include_non_interactive_text: bool = True
     default_mode: Literal["auto", "full", "fast", "none"] = "auto"
     use_fastui: bool = True
+    fastui_daemon: bool = True
+    fastui_daemon_idle_sec: float = DEFAULT_FASTUI_DAEMON_IDLE_SEC
 
     def validated(self) -> "UiBudgetConfig":
         if not (1 <= self.max_nodes <= 500):
@@ -105,6 +109,17 @@ class UiBudgetConfig:
             raise ValueError(f"invalid default_mode: {self.default_mode!r}")
         if not isinstance(self.use_fastui, bool):
             raise ValueError(f"use_fastui must be a bool, got {self.use_fastui!r}")
+        if not isinstance(self.fastui_daemon, bool):
+            raise ValueError(f"fastui_daemon must be a bool, got {self.fastui_daemon!r}")
+        if (
+            isinstance(self.fastui_daemon_idle_sec, bool)
+            or not isinstance(self.fastui_daemon_idle_sec, (int, float))
+            or not math.isfinite(self.fastui_daemon_idle_sec)
+            or not (0.5 <= self.fastui_daemon_idle_sec <= 60.0)
+        ):
+            raise ValueError(
+                f"fastui_daemon_idle_sec must be a number in 0.5..60.0, got {self.fastui_daemon_idle_sec!r}"
+            )
         return self
 
 
