@@ -376,8 +376,23 @@ def parse_agy_stream_json(raw_stdout: str) -> ParsedAgyRun:
     )
 
 
-_POS_STATE_RE = re.compile(r"\b(?:on|enabled|true|active|connected)\b|开启|打开|已开启")
-_NEG_STATE_RE = re.compile(r"\b(?:off|disabled|false|inactive|disconnected)\b|关闭|未开启|已关闭|禁用")
+_CLAUSE_SPLIT_RE = re.compile(r"[,;.\n，；。、]")
+_NEG_STATE_RE = re.compile(
+    r"\b(?:not\s+(?:on|enabled|active|connected|turned\s+on)|turned\s+off|off|disabled|false|inactive|disconnected)\b"
+    r"|未开启|未打开|未连接|没有开启|没开启|没打开|已关闭|关闭|禁用"
+)
+_POS_STATE_RE = re.compile(
+    r"\b(?:turned\s+on|on|enabled|true|active|connected)\b|已开启|已打开|已连接|开启|打开"
+)
+
+
+def _clause_polarity(clause: str) -> bool | None:
+    """Return False/True/None for a single clause, evaluating negated forms before positive ones."""
+    if _NEG_STATE_RE.search(clause):
+        return False
+    if _POS_STATE_RE.search(clause):
+        return True
+    return None
 
 
 def _status_polarity_matches(resp_low: str, keywords: tuple[str, ...], expected: bool | None) -> bool:
@@ -395,17 +410,19 @@ def _status_polarity_matches(resp_low: str, keywords: tuple[str, ...], expected:
         return False
     if expected is None:
         return True
-    target_re = _POS_STATE_RE if expected else _NEG_STATE_RE
-    opposite_re = _NEG_STATE_RE if expected else _POS_STATE_RE
     for lo, hi in matches:
         # Inspect clause immediately following keyword first (e.g. "Wi-Fi: off, Bluetooth: on")
-        after = resp_low[hi : min(len(resp_low), hi + 32)].split(",", 1)[0].split(";", 1)[0].split("\n", 1)[0]
-        if target_re.search(after):
-            return True
-        if opposite_re.search(after):
+        after_raw = resp_low[hi : min(len(resp_low), hi + 40)]
+        after = _CLAUSE_SPLIT_RE.split(after_raw, maxsplit=1)[0]
+        after_pol = _clause_polarity(after)
+        if after_pol is not None:
+            if after_pol is expected:
+                return True
             continue
-        before = resp_low[max(0, lo - 24) : lo]
-        if target_re.search(before):
+        before_raw = resp_low[max(0, lo - 32) : lo]
+        before = _CLAUSE_SPLIT_RE.split(before_raw)[-1]
+        before_pol = _clause_polarity(before)
+        if before_pol is expected:
             return True
     return False
 
@@ -768,12 +785,14 @@ def _check_device_hygiene() -> dict[str, Any]:
     with PhoneController(PhoneConfig()) as phone:
         tr = phone.transport
         serial = phone.serial
-    # Check after PhoneController.close() so fastcap cleanup is also audited
+    # Check after PhoneController.close() so fastcap cleanup is also audited.
+    # Use glob `[t]spi_fastcap_*` and `$( ( ... ) )` (space avoids POSIX `$((` arithmetic)
+    # so the shell command line itself never self-matches `grep -E '[t]spi_fastcap|...'`.
     res = tr.shell(
         serial,
-        "echo bins=$(ls /data/local/tmp/tspi_fastcap_* 2>/dev/null | wc -l);"
+        "echo bins=$(ls /data/local/tmp/[t]spi_fastcap_* 2>/dev/null | wc -l);"
         "echo xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0);"
-        "echo procs=$(ps -A 2>/dev/null | grep -E 'tspi_fastcap|uiautomator' | grep -v grep | wc -l)",
+        "echo procs=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[t]spi_fastcap|[u]iautomator|[s]creenrecord' | wc -l )",
     )
     return parse_hygiene_output(res.stdout, ok=res.ok)
 

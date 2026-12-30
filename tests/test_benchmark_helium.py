@@ -397,6 +397,25 @@ def test_stream_json_dedup_out_of_order_and_evaluator_polarity_and_markdown_esca
         {"battery_level": 81, "wifi_enabled": True, "bluetooth_enabled": True},
     ).passed is False
 
+    # Regression: negated phrases ("未开启", "not enabled") and Chinese/sentence punctuation ("，", "。")
+    for text, wifi_exp, bt_exp, want in (
+        ("Wi-Fi 未开启，蓝牙已开启", True, True, False),
+        ("Wi-Fi 未开启，蓝牙已开启", False, True, True),
+        ("Wi-Fi is not enabled, Bluetooth is on", True, True, False),
+        ("Wi-Fi is not enabled, Bluetooth is on", False, True, True),
+        ("Wi-Fi 已关闭，蓝牙已开启。", True, True, False),
+        ("Wi-Fi 已关闭，蓝牙已开启。", False, True, True),
+        ("Wi-Fi 已开启，蓝牙已关闭。", False, False, False),
+        ("Wi-Fi 已开启，蓝牙已关闭。", True, False, True),
+        ("已开启蓝牙，未开启Wi-Fi。", False, True, True),
+        ("已开启蓝牙，未开启Wi-Fi。", True, True, False),
+    ):
+        low_txt = text.lower()
+        got = bh._status_polarity_matches(low_txt, ("wi-fi", "wifi", "无线网络"), wifi_exp) and (
+            bh._status_polarity_matches(low_txt, ("bluetooth", "蓝牙"), bt_exp)
+        )
+        assert got is want, f"Polarity mismatch for {text!r} (wifi={wifi_exp}, bt={bt_exp}): got {got}, want {want}"
+
     # T3 must require Chinese text and restore_clipboard=True on the SAME DONE phone_input call
     split_calls = (
         bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_app", {"action": "open_search"}, '{"ok":true}', 0.2, "DONE"),
