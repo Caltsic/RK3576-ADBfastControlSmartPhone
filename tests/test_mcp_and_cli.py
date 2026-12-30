@@ -10,7 +10,7 @@ from pathlib import Path
 from PIL import Image
 
 from tspi_phone.cli import main as cli_main
-from tspi_phone.config import PhoneConfig, ScreenshotConfig
+from tspi_phone.config import PhoneConfig, ScreenshotConfig, UiBudgetConfig
 from tspi_phone.controller import PhoneController
 from tspi_phone.mcp_server import MCPPhoneSession, TOOL_DEFINITIONS, handle_jsonrpc_message
 from tspi_phone.transport import AdbTransport, ShellResult
@@ -74,6 +74,7 @@ def test_mcp_initialize_observe_and_guard_confirm_roundtrip(tmp_path: Path, monk
         serial="3B157Q00CAX00000",
         runtime_dir=str(tmp_path),
         screenshot=ScreenshotConfig(use_fastcap=False, prefer_raw_fallback=False, max_inline_bytes=32_768),
+        ui=UiBudgetConfig(use_fastui=False),
     )
     session = MCPPhoneSession(
         cfg,

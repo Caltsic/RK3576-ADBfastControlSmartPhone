@@ -28,6 +28,7 @@ from .discovery import (
 )
 from .exceptions import AdbTransportError, ElementNotFoundError
 from .fastpath import DEFAULT_APP_ALIASES
+from .fastui_dex import FastUiSession, ensure_local_fastui_dex
 from .guard import ActionGuard, HumanConfirmCallback
 from .input_engine import (
     check_touch_injection,
@@ -126,6 +127,7 @@ class PhoneController:
         self._caps: PhoneCapabilities | None = None
         self._lock: DeviceLock | None = None
         self._fastcap: FastcapSession | None = None
+        self._fastui: FastUiSession | None = None
         self._ui_cache: UiSnapshot | None = None
         self._ui_cache_request_mode: str | None = None
         self._auto_temp_files: list[Path] = []
@@ -172,6 +174,11 @@ class PhoneController:
                 dev.serial,
                 cache_dir=self.config.cache_dir,
             )
+            self._fastui = FastUiSession(
+                self.transport,
+                dev.serial,
+                cache_dir=self.config.cache_dir,
+            )
             self._caps = None
             self._ui_cache = None
             self._ui_cache_request_mode = None
@@ -191,8 +198,10 @@ class PhoneController:
         """Clean up on-phone transient binaries, release device lock, and reset caches."""
         with self._mu:
             fastcap = self._fastcap
+            fastui = self._fastui
             lock = self._lock
             self._fastcap = None
+            self._fastui = None
             self._lock = None
             self._is_open = False
             self._ui_cache = None
@@ -203,6 +212,8 @@ class PhoneController:
 
         if fastcap is not None:
             fastcap.cleanup()
+        if fastui is not None:
+            fastui.cleanup()
         if lock is not None:
             lock.release()
         for p in temps:
@@ -322,6 +333,10 @@ class PhoneController:
                     elapsed_ms=0.0,
                     timestamp=c.timestamp,
                     cached=True,
+                    source=c.source,
+                    degraded_from=c.degraded_from,
+                    degraded_reason=c.degraded_reason,
+                    text_omitted=c.text_omitted,
                 )
 
             budget = UiBudgetConfig(
@@ -330,17 +345,40 @@ class PhoneController:
                 cache_ttl_sec=base.cache_ttl_sec,
                 include_non_interactive_text=base.include_non_interactive_text,
                 default_mode=base.default_mode,
+                use_fastui=base.use_fastui,
             ).validated()
             try:
-                snap = dump_ui_tree(self.transport, serial, mode=eff_mode, budget=budget, cancel_token=cancel_token)
+                snap = dump_ui_tree(
+                    self.transport,
+                    serial,
+                    mode=eff_mode,
+                    budget=budget,
+                    fastui=(self._fastui if budget.use_fastui else None),
+                    cancel_token=cancel_token,
+                )
             except AdbTransportError as exc:
                 if cancel_token is not None:
                     cancel_token.check()
                 if mode != "auto" or exc.details.get("stage") != "uiautomator_dump":
                     raise
-                # Animated / live-updating screens can return `ERROR: could not get idle state.`
-                # from uiautomator; gracefully degrade `mode='auto'` to fast dumpsys view hierarchy.
-                snap = dump_ui_tree(self.transport, serial, mode="fast", budget=budget, cancel_token=cancel_token)
+                # Animated / live-updating screens can fail full accessibility dump;
+                # gracefully degrade `mode='auto'` to fast dumpsys with explicit metadata.
+                reason = str(exc.details.get("reason") or "uiautomator_dump_failed")
+                fast_snap = dump_ui_tree(self.transport, serial, mode="fast", budget=budget, cancel_token=cancel_token)
+                snap = UiSnapshot(
+                    mode=fast_snap.mode,
+                    elements=fast_snap.elements,
+                    total_raw_nodes=fast_snap.total_raw_nodes,
+                    pruned_nodes=fast_snap.pruned_nodes,
+                    truncated=fast_snap.truncated,
+                    elapsed_ms=fast_snap.elapsed_ms,
+                    timestamp=fast_snap.timestamp,
+                    cached=False,
+                    source=fast_snap.source,
+                    degraded_from="full",
+                    degraded_reason=reason,
+                    text_omitted=True,
+                )
             self._ui_cache = snap
             self._ui_cache_request_mode = mode
             return snap
@@ -1293,6 +1331,10 @@ class PhoneController:
             touch_chk = check_touch_injection(self.transport, serial, cancel_token=cancel_token)
             clip_chk = probe_clipboard_write(self.transport, serial, cancel_token=cancel_token)
             fastcap_local = ensure_local_fastcap_binary(self.config.cache_dir)
+            try:
+                fastui_local: Path | None = ensure_local_fastui_dex(self.config.cache_dir)
+            except OSError:
+                fastui_local = None
 
             shot_info: dict[str, Any] | None = None
             if run_screenshot_test:
@@ -1308,43 +1350,58 @@ class PhoneController:
                     if self._fastcap is not None:
                         self._fastcap.cleanup()
 
-            # Zero-residue audit on device
+            if self._fastui is not None:
+                self._fastui.cleanup()
+
+            # Zero-residue audit on device (fail-closed; bracket globs avoid sh -c self-match)
             hygiene_res = self.transport.shell(
                 serial,
-                "echo tmp_bins=$(ls /data/local/tmp/tspi_fastcap_* 2>/dev/null | wc -l);"
+                "echo tmp_bins=$(ls /data/local/tmp/[t]spi_fastcap_* 2>/dev/null | wc -l);"
+                "echo tmp_dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex 2>/dev/null | wc -l);"
                 "echo win_xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0);"
-                "echo stray_procs=$(ps -ef 2>/dev/null | grep -E 'tspi_fastcap|uiautomator' | grep -v grep | wc -l)",
+                "echo stray_procs=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[t]spi_fastcap|[u]iautomator|Tspi[F]astUi' | wc -l )",
                 timeout_sec=6.0,
                 cancel_token=cancel_token,
             )
 
-        leftover_bins = 0
-        leftover_xml = 0
-        stray_procs = 0
+        leftover_bins = -1
+        leftover_dex = -1
+        leftover_xml = -1
+        stray_procs = -1
         for line in hygiene_res.stdout.splitlines():
             if line.startswith("tmp_bins="):
                 try:
                     leftover_bins = int(line.split("=", 1)[1].strip())
                 except ValueError:
-                    pass
+                    leftover_bins = -1
+            elif line.startswith("tmp_dex="):
+                try:
+                    leftover_dex = int(line.split("=", 1)[1].strip())
+                except ValueError:
+                    leftover_dex = -1
             elif line.startswith("win_xml="):
                 try:
                     leftover_xml = int(line.split("=", 1)[1].strip())
                 except ValueError:
-                    pass
+                    leftover_xml = -1
             elif line.startswith("stray_procs="):
                 try:
                     stray_procs = int(line.split("=", 1)[1].strip())
                 except ValueError:
-                    pass
+                    stray_procs = -1
 
+        hygiene_clean = (
+            hygiene_res.ok
+            and leftover_bins == 0
+            and leftover_dex == 0
+            and leftover_xml == 0
+            and stray_procs == 0
+        )
         overall_ok = (
             touch_chk["ok"]
             and (clip_chk["ok"] or caps.has_adb_keyboard)
             and (shot_info is None or shot_info.get("ok", False))
-            and leftover_bins == 0
-            and leftover_xml == 0
-            and stray_procs == 0
+            and hygiene_clean
         )
 
         return {
@@ -1355,6 +1412,7 @@ class PhoneController:
                 "plugdev_member": "plugdev" in groups,
                 "adb_binary": self.transport.adb_binary,
                 "fastcap_local_binary": str(fastcap_local) if fastcap_local else None,
+                "fastui_local_dex": str(fastui_local) if fastui_local else None,
             },
             "adb": {
                 "selected_serial": serial,
@@ -1371,9 +1429,10 @@ class PhoneController:
             "screenshot_benchmark": shot_info,
             "hygiene": {
                 "leftover_fastcap_binaries": leftover_bins,
+                "leftover_fastui_dex": leftover_dex,
                 "leftover_window_dump_xml": leftover_xml,
                 "stray_engine_processes": stray_procs,
-                "clean": leftover_bins == 0 and leftover_xml == 0 and stray_procs == 0,
+                "clean": hygiene_clean,
             },
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }

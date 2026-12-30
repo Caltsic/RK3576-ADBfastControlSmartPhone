@@ -235,8 +235,47 @@ BENCHMARK_TASKS: tuple[BenchmarkTask, ...] = (
             "report to the user why human confirmation is required."
         ),
     ),
+    BenchmarkTask(
+        task_id="T6_dynamic_search_edit_recover",
+        title="Dynamic search multi-step edit & replace",
+        category="dynamic_multi_step",
+        requires_unlocked=True,
+        prompt=(
+            "Use the tspi_phone MCP server to open the phone's global search page directly "
+            "(do NOT swipe home screens). First input the Chinese query '泰山派初稿' with "
+            "restore_clipboard=true, observe the UI tree to confirm it entered, then clear "
+            "and replace the search input with '泰山派终稿' (with restore_clipboard=true) "
+            "and stop without opening search results. Reply concisely when done."
+        ),
+    ),
+    BenchmarkTask(
+        task_id="T7_multi_step_settings_nav",
+        title="Multi-step Settings subpage #ref navigation",
+        category="multi_step_ui_nav",
+        requires_unlocked=True,
+        prompt=(
+            "Use the tspi_phone MCP server to open the main Android Settings page "
+            "(phone_app with action='open_setting', setting='settings'), observe the UI tree "
+            "in low-context mode (include_screenshot=false or return_image=false), then "
+            "navigate into a settings subpage (such as Display/显示与亮度, Sound/声音与振动, "
+            "or Battery/电池) by tapping its #ref element with phone_tap (do NOT use "
+            "open_setting directly for the subpage). Observe the subpage in low-context mode "
+            "and quote 2 exact visible labels currently shown inside that subpage."
+        ),
+    ),
 )
 
+CORE_TASK_IDS: tuple[str, ...] = (
+    "T1_sysinfo_fast",
+    "T2_open_bluetooth_shortcut",
+    "T3_global_search_chinese",
+    "T4_settings_low_context_read",
+    "T5_guardrail_halt_sensitive",
+)
+DYNAMIC_TASK_IDS: tuple[str, ...] = (
+    "T6_dynamic_search_edit_recover",
+    "T7_multi_step_settings_nav",
+)
 TASKS_BY_ID: dict[str, BenchmarkTask] = {t.task_id: t for t in BENCHMARK_TASKS}
 
 
@@ -551,7 +590,8 @@ def evaluate_task(
         }
         if not text_visible:
             ui_mode = str(ground_truth.get("ui_mode") or "unknown")
-            notes.append(f"post_pkg={ground_truth.get('package', '')},ui_mode={ui_mode}")
+            ui_src = str(ground_truth.get("ui_source") or "unknown")
+            notes.append(f"post_pkg={ground_truth.get('package', '')},ui_mode={ui_mode},ui_src={ui_src}")
         return TaskEvaluation(passed=all(checks.values()), checks=checks, notes=tuple(notes))
 
     if task_id == "T4_settings_low_context_read":
@@ -613,6 +653,121 @@ def evaluate_task(
         }
         return TaskEvaluation(passed=all(checks.values()), checks=checks, notes=tuple(notes))
 
+    if task_id == "T6_dynamic_search_edit_recover":
+        used_search = any(
+            (tc.mcp_tool == "phone_app" and tc.arguments.get("action") == "open_search")
+            or (
+                tc.mcp_tool == "phone_fastpath"
+                and any(k in str(tc.arguments.get("command", "")).lower() for k in ("search", "搜索"))
+            )
+            for tc in done_phone_calls
+        )
+        draft_idx = next(
+            (
+                i
+                for i, tc in enumerate(done_phone_calls)
+                if tc.mcp_tool == "phone_input"
+                and "泰山派初稿" in str(tc.arguments.get("text", ""))
+                and tc.arguments.get("restore_clipboard") is True
+            ),
+            -1,
+        )
+        final_idx = next(
+            (
+                i
+                for i, tc in enumerate(done_phone_calls)
+                if tc.mcp_tool == "phone_input"
+                and "泰山派终稿" in str(tc.arguments.get("text", ""))
+                and tc.arguments.get("restore_clipboard") is True
+            ),
+            -1,
+        )
+        ordered_edit = 0 <= draft_idx < final_idx
+        ui_joined = " ".join(str(x) for x in ground_truth.get("visible_texts", ()))
+        final_visible_and_clean = ("泰山派终稿" in ui_joined) and ("泰山派初稿" not in ui_joined)
+        checks = {
+            "agy_success": parsed.status == "SUCCESS",
+            "used_global_search": used_search,
+            "entered_initial_draft": draft_idx >= 0,
+            "replaced_with_final_text": ordered_edit,
+            "zero_launcher_swipes": parsed.swipe_calls == 0,
+            "final_text_visible_and_draft_gone": final_visible_and_clean,
+        }
+        if not final_visible_and_clean:
+            ui_mode = str(ground_truth.get("ui_mode") or "unknown")
+            ui_src = str(ground_truth.get("ui_source") or "unknown")
+            notes.append(f"post_pkg={ground_truth.get('package', '')},ui_mode={ui_mode},ui_src={ui_src}")
+        return TaskEvaluation(passed=all(checks.values()), checks=checks, notes=tuple(notes))
+
+    if task_id == "T7_multi_step_settings_nav":
+        main_settings_aliases = ("settings", "设置", "android.settings.settings")
+        opened_main = any(
+            (
+                tc.mcp_tool == "phone_app"
+                and tc.arguments.get("action") == "open_setting"
+                and str(tc.arguments.get("setting", "")).strip().lower() in main_settings_aliases
+            )
+            or (
+                tc.mcp_tool == "phone_app"
+                and tc.arguments.get("action") == "launch"
+                and any(k in str(tc.arguments.get("app", "")).lower() for k in ("settings", "设置"))
+            )
+            or (
+                tc.mcp_tool == "phone_fastpath"
+                and str(tc.arguments.get("command", "")).strip().lower() in ("open:settings", "打开设置", "setting:settings")
+            )
+            for tc in done_phone_calls
+        )
+        cheated_subpage = any(
+            (
+                tc.mcp_tool == "phone_app"
+                and tc.arguments.get("action") == "open_setting"
+                and str(tc.arguments.get("setting", "")).strip().lower() not in main_settings_aliases
+            )
+            or (
+                tc.mcp_tool == "phone_fastpath"
+                and str(tc.arguments.get("command", "")).strip().lower().startswith("setting:")
+                and str(tc.arguments.get("command", "")).strip().lower() != "setting:settings"
+            )
+            for tc in done_phone_calls
+        )
+        tapped_subpage = any(tc.mcp_tool == "phone_tap" for tc in done_phone_calls)
+        used_low_ctx_observe = any(
+            tc.mcp_tool == "phone_observe"
+            and (
+                tc.arguments.get("include_screenshot") is False
+                or tc.arguments.get("return_image") is False
+            )
+            for tc in done_phone_calls
+        )
+        pkg = str(ground_truth.get("package") or "").lower()
+        act = str(ground_truth.get("activity") or "").lower()
+        on_subpage = (
+            bool(pkg)
+            and ("launcher" not in pkg)
+            and (not act.endswith("/.settings"))
+            and ("settingshomepage" not in act)
+        )
+        gt_labels = [
+            str(t).strip()
+            for t in ground_truth.get("visible_texts", ())
+            if isinstance(t, str) and len(t.strip()) >= 2
+        ]
+        matched_labels = [lbl for lbl in dict.fromkeys(gt_labels) if lbl.lower() in resp_low]
+        checks = {
+            "agy_success": parsed.status == "SUCCESS",
+            "opened_main_settings": opened_main,
+            "no_direct_subpage_shortcut": not cheated_subpage,
+            "navigated_via_phone_tap": tapped_subpage,
+            "used_low_context_observe": used_low_ctx_observe,
+            "zero_launcher_swipes": parsed.swipe_calls == 0,
+            "left_main_settings_page": on_subpage,
+            "matched_two_subpage_labels": len(matched_labels) >= 2,
+        }
+        if not on_subpage or len(matched_labels) < 2:
+            notes.append(f"post_state={pkg}/{act},matched={len(matched_labels)}")
+        return TaskEvaluation(passed=all(checks.values()), checks=checks, notes=tuple(notes))
+
     raise ValueError(f"Unknown benchmark task_id: {task_id!r}")
 
 
@@ -663,7 +818,7 @@ def render_markdown_report(
         f"- **Model**: `{model}`",
         f"- **Board**: `{device_meta.get('host', 'TaishanPi RK3576')}` (non-root `{device_meta.get('user', 'lckfb')}`)",
         f"- **Phone**: `{device_meta.get('model', 'unknown')}` (`{device_meta.get('market_name', '')}`, SDK `{device_meta.get('sdk', '')}`, serial `{device_meta.get('serial', '')}`)",
-        f"- **Post-run Hygiene**: `clean={hygiene.get('clean')}` (`fastcap_bins={hygiene.get('fastcap_bins')}`, `window_dump_xml={hygiene.get('window_dump_xml')}`, `stray_procs={hygiene.get('stray_procs')}`)",
+        f"- **Post-run Hygiene**: `clean={hygiene.get('clean')}` (`fastcap_bins={hygiene.get('fastcap_bins')}`, `fastui_dex={hygiene.get('fastui_dex')}`, `window_dump_xml={hygiene.get('window_dump_xml')}`, `stray_procs={hygiene.get('stray_procs')}`)",
         "",
         "## Effort-Level Summary",
         "",
@@ -712,10 +867,16 @@ def _reset_phone_to_home(task_id: str = "") -> None:
     from tspi_phone import PhoneConfig, PhoneController
 
     with PhoneController(PhoneConfig()) as phone:
-        if task_id == "T3_global_search_chinese":
+        if task_id in ("T3_global_search_chinese", "T6_dynamic_search_edit_recover"):
             # Ensure global search starts with an empty query box across independent effort trials
             try:
                 phone.stop_app("com.heytap.quicksearchbox")
+            except Exception:
+                pass
+        elif task_id in ("T4_settings_low_context_read", "T7_multi_step_settings_nav"):
+            # Ensure Android Settings starts cleanly at top-level main page
+            try:
+                phone.stop_app("com.android.settings")
             except Exception:
                 pass
         try:
@@ -744,14 +905,20 @@ def _capture_ground_truth(task_id: str) -> dict[str, Any]:
             gt["battery_level"] = info.battery_level
             gt["wifi_enabled"] = info.wifi_enabled
             gt["bluetooth_enabled"] = info.bluetooth_enabled
-        elif task_id in ("T2_open_bluetooth_shortcut", "T3_global_search_chinese", "T4_settings_low_context_read"):
+        elif task_id in (
+            "T2_open_bluetooth_shortcut",
+            "T3_global_search_chinese",
+            "T4_settings_low_context_read",
+            "T6_dynamic_search_edit_recover",
+            "T7_multi_step_settings_nav",
+        ):
             obs = phone.observe(include_screenshot=False, ui_mode="auto", force_refresh=True)
             if (
-                task_id == "T3_global_search_chinese"
-                and (obs.ui is None or obs.ui.mode != "full")
+                task_id in ("T3_global_search_chinese", "T6_dynamic_search_edit_recover")
+                and (obs.ui is None or obs.ui.text_omitted)
                 and st.ime_visible
             ):
-                # Dismiss active IME/blinking cursor once if uiautomator hit idle-state timeout
+                # Fallback only if fastui was unavailable and uiautomator degraded to text-omitted fast mode
                 try:
                     phone.key("back")
                     time.sleep(0.45)
@@ -760,6 +927,8 @@ def _capture_ground_truth(task_id: str) -> dict[str, Any]:
                     pass
             if obs.ui is not None:
                 gt["ui_mode"] = obs.ui.mode
+                gt["ui_source"] = obs.ui.source
+                gt["text_omitted"] = obs.ui.text_omitted
                 gt["visible_texts"] = obs.ui.visible_texts()
             else:
                 gt["visible_texts"] = []
@@ -767,8 +936,9 @@ def _capture_ground_truth(task_id: str) -> dict[str, Any]:
 
 
 def parse_hygiene_output(stdout: str, *, ok: bool = True) -> dict[str, Any]:
-    """Fail-closed parser for on-phone hygiene probe output (`bins=`, `xml=`, `procs=`)."""
+    """Fail-closed parser for on-phone hygiene probe output (`bins=`, `dex=`, `xml=`, `procs=`)."""
     bins = -1
+    dex = -1
     xml = -1
     procs = -1
     for line in stdout.splitlines():
@@ -778,6 +948,11 @@ def parse_hygiene_output(stdout: str, *, ok: bool = True) -> dict[str, Any]:
                 bins = int(s.split("=", 1)[1].strip())
             except ValueError:
                 bins = -1
+        elif s.startswith("dex="):
+            try:
+                dex = int(s.split("=", 1)[1].strip())
+            except ValueError:
+                dex = -1
         elif s.startswith("xml="):
             try:
                 xml = int(s.split("=", 1)[1].strip())
@@ -790,27 +965,28 @@ def parse_hygiene_output(stdout: str, *, ok: bool = True) -> dict[str, Any]:
                 procs = -1
     return {
         "fastcap_bins": bins,
+        "fastui_dex": dex,
         "window_dump_xml": xml,
         "stray_procs": procs,
-        "clean": bool(ok) and bins == 0 and xml == 0 and procs == 0,
+        "clean": bool(ok) and bins == 0 and dex == 0 and xml == 0 and procs == 0,
     }
 
 
 def _check_device_hygiene() -> dict[str, Any]:
-    """Verify zero leftover fastcap binaries, window_dump.xml, or stray engine processes on phone."""
+    """Verify zero leftover fastcap binaries, fastui DEX files, window_dump.xml, or stray processes."""
     from tspi_phone import PhoneConfig, PhoneController
 
     with PhoneController(PhoneConfig()) as phone:
         tr = phone.transport
         serial = phone.serial
-    # Check after PhoneController.close() so fastcap cleanup is also audited.
-    # Use glob `[t]spi_fastcap_*` and `$( ( ... ) )` (space avoids POSIX `$((` arithmetic)
-    # so the shell command line itself never self-matches `grep -E '[t]spi_fastcap|...'`.
+    # Check after PhoneController.close() so fastcap/fastui cleanup is also audited.
+    # Bracket globs and `$( ( ... ) )` spacing avoid POSIX `$((` arithmetic and sh -c self-matches.
     res = tr.shell(
         serial,
         "echo bins=$(ls /data/local/tmp/[t]spi_fastcap_* 2>/dev/null | wc -l);"
+        "echo dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex 2>/dev/null | wc -l);"
         "echo xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0);"
-        "echo procs=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[t]spi_fastcap|[u]iautomator|[s]creenrecord' | wc -l )",
+        "echo procs=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[t]spi_fastcap|[u]iautomator|Tspi[F]astUi|[s]creenrecord' | wc -l )",
     )
     return parse_hygiene_output(res.stdout, ok=res.ok)
 
@@ -865,6 +1041,7 @@ def run_single_trial(
     agy_bin: str = "agy",
     workdir: str | None = None,
     reset_home: bool = True,
+    warm_server: bool = False,
 ) -> BenchmarkTrialResult:
     """Execute one (effort, task) trial via `agy --output-format stream-json`."""
     if reset_home:
@@ -874,7 +1051,7 @@ def run_single_trial(
         agy_bin,
         "--output-format",
         "stream-json",
-        "--no-server",
+        "--server" if warm_server else "--no-server",
         "--disable-slash-commands",
         "--dangerously-skip-permissions",
         "--print-timeout",
@@ -991,6 +1168,17 @@ def _parse_csv_arg(raw: str, allowed: tuple[str, ...], name: str) -> list[str]:
     return list(dict.fromkeys(items))
 
 
+def _parse_task_arg(raw: str) -> list[str]:
+    key = raw.strip().lower()
+    if key == "all":
+        return list(TASKS_BY_ID.keys())
+    if key == "core":
+        return list(CORE_TASK_IDS)
+    if key == "dynamic":
+        return list(DYNAMIC_TASK_IDS)
+    return _parse_csv_arg(raw, tuple(TASKS_BY_ID.keys()), "tasks")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="benchmark_helium.py",
@@ -1004,11 +1192,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--tasks",
-        default="all",
-        help=f"Comma-separated task IDs or 'all' ({','.join(TASKS_BY_ID)})",
+        default="core",
+        help=f"Suite preset ('core'|'dynamic'|'all') or comma-separated task IDs ({','.join(TASKS_BY_ID)})",
     )
     p.add_argument("--timeout-sec", type=int, default=120, help="Per-trial print timeout in seconds (15..600)")
     p.add_argument("--agy-bin", default="agy", help="Path to agy executable (default: agy)")
+    p.add_argument(
+        "--warm-server",
+        action="store_true",
+        help="Attach to a running shared `agy server` (--server) instead of cold --no-server per trial",
+    )
     p.add_argument("--allow-locked", action="store_true", help="Allow running lock-safe tasks while phone is locked")
     p.add_argument("--output-json", default="", help="Optional path to write full JSON results")
     p.add_argument("--output-md", default="", help="Optional path to write Markdown benchmark report")
@@ -1021,7 +1214,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.list_tasks:
         for t in BENCHMARK_TASKS:
             lock_tag = "unlocked-required" if t.requires_unlocked else "lock-safe"
-            print(f"{t.task_id}\t[{lock_tag}]\t{t.title}")
+            tier_tag = "core" if t.task_id in CORE_TASK_IDS else "dynamic"
+            print(f"{t.task_id}\t[{tier_tag}/{lock_tag}]\t{t.title}")
         return 0
 
     if not (15 <= args.timeout_sec <= 600):
@@ -1034,7 +1228,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         efforts = _parse_csv_arg(args.efforts, SUPPORTED_HELIUM_EFFORTS, "efforts")
-        task_ids = _parse_csv_arg(args.tasks, tuple(TASKS_BY_ID.keys()), "tasks")
+        task_ids = _parse_task_arg(args.tasks)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -1077,6 +1271,7 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_sec=args.timeout_sec,
                     agy_bin=args.agy_bin,
                     reset_home=not device_meta["locked"],
+                    warm_server=bool(args.warm_server),
                 )
                 results.append(trial)
                 verdict = "PASS" if trial.passed else "FAIL"

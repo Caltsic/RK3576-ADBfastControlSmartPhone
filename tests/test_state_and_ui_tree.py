@@ -209,10 +209,17 @@ def test_ui_tree_auto_mode_falls_back_to_fast_on_idle_state_error() -> None:
             return ShellResult("", "", 0, 1.0)
 
     tr = _BusyUiTransport()
-    ctrl = PhoneController(PhoneConfig(serial="3B157Q00CAX00000"), transport=tr)
+    ctrl = PhoneController(
+        PhoneConfig(serial="3B157Q00CAX00000", ui=UiBudgetConfig(use_fastui=False)),
+        transport=tr,
+    )
     # 1) `mode="auto"` skips redundant second uiautomator retry on idle-state error and degrades to fast dumpsys
     snap = ctrl.ui_tree(mode="auto", force_refresh=True)
     assert snap.mode == "fast"
+    assert snap.source == "dumpsys"
+    assert snap.degraded_from == "full"
+    assert snap.degraded_reason == "uiautomator_idle_timeout"
+    assert snap.text_omitted is True
     assert len(tr.exec_calls) == 1
     assert any(e.res_id == "search_box" for e in snap.elements)
 

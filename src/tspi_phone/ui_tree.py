@@ -11,7 +11,22 @@ from typing import Any
 
 from .config import UiBudgetConfig
 from .exceptions import AdbTransportError
+from .fastui_dex import FastUiSession
 from .transport import AdbTransport, CancelLike
+
+_FASTUI_FATAL_TOKENS: tuple[str, ...] = (
+    "ClassNotFoundException",
+    "NoSuchMethodError",
+    "NoSuchFieldError",
+    "LinkageError",
+    "VerifyError",
+    "UnsatisfiedLinkError",
+    "SecurityException",
+    "Permission denied",
+    "Unable to open",
+    "Could not find class",
+    "Writable dex file",
+)
 
 _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 _DUMPSYS_VIEW_RE = re.compile(
@@ -112,6 +127,10 @@ class UiSnapshot:
     elapsed_ms: float
     timestamp: float
     cached: bool = False
+    source: str = ""
+    degraded_from: str | None = None
+    degraded_reason: str | None = None
+    text_omitted: bool = False
 
     def find_by_ref(self, ref: int) -> UiElement | None:
         for el in self.elements:
@@ -187,10 +206,41 @@ class UiSnapshot:
                 texts.append(el.desc)
         return texts
 
+    @property
+    def is_sparse(self) -> bool:
+        """True when the UI tree lacks actionable text/labels (e.g. Canvas, video, Flutter, WebView)."""
+        if not self.elements:
+            return True
+        if self.text_omitted:
+            return False
+        labeled_or_editable = sum(1 for el in self.elements if el.text or el.desc or el.editable)
+        return labeled_or_editable == 0 and len(self.elements) <= 2
+
     def to_compact_dict(self, *, max_chars: int = 4500) -> dict[str, Any]:
         """Serialize snapshot within a strict `max_chars` JSON character budget."""
+        meta_skeleton: dict[str, Any] = {
+            "mode": self.mode,
+            "count": len(self.elements),
+            "raw_nodes": self.total_raw_nodes,
+            "elapsed_ms": self.elapsed_ms,
+            "elements": [],
+        }
+        if self.source:
+            meta_skeleton["source"] = self.source
+        if self.cached:
+            meta_skeleton["cached"] = True
+        if self.degraded_from is not None:
+            meta_skeleton["degraded_from"] = self.degraded_from
+            meta_skeleton["degraded_reason"] = self.degraded_reason or "uiautomator_dump_failed"
+        if self.text_omitted:
+            meta_skeleton["text_omitted"] = True
+        if self.is_sparse:
+            meta_skeleton["sparse"] = True
+
+        # Reserve exact wrapper size plus truncation suffix overhead so total JSON never overflows max_chars
+        base_overhead = len(json.dumps(meta_skeleton, ensure_ascii=False, separators=(",", ":"))) + 36
         kept: list[dict[str, Any]] = []
-        used = 120  # overhead for wrapper fields
+        used = base_overhead
         truncated = self.truncated
 
         for el in self.elements:
@@ -209,8 +259,17 @@ class UiSnapshot:
             "elapsed_ms": self.elapsed_ms,
             "elements": kept,
         }
+        if self.source:
+            out["source"] = self.source
         if self.cached:
             out["cached"] = True
+        if self.degraded_from is not None:
+            out["degraded_from"] = self.degraded_from
+            out["degraded_reason"] = self.degraded_reason or "uiautomator_dump_failed"
+        if self.text_omitted:
+            out["text_omitted"] = True
+        if self.is_sparse:
+            out["sparse"] = True
         if truncated:
             out["truncated"] = True
             out["omitted"] = max(0, len(self.elements) - len(kept))
@@ -549,15 +608,27 @@ def parse_dumpsys_top_views(
     return indexed, total_raw, truncated
 
 
+def _has_fastui_fatal_error(output: str) -> bool:
+    return any(tok in output for tok in _FASTUI_FATAL_TOKENS)
+
+
 def dump_ui_tree(
     transport: AdbTransport,
     serial: str,
     *,
     mode: str = "full",
     budget: UiBudgetConfig | None = None,
+    fastui: FastUiSession | None = None,
     cancel_token: CancelLike | None = None,
 ) -> UiSnapshot:
-    """Capture and prune the UI hierarchy with zero temp files left on the phone."""
+    """Capture and prune the UI hierarchy with zero temp files left on the phone.
+
+    For `mode="full"`:
+    1. When `budget.use_fastui` is enabled and `fastui` is provided, uses zero-APK transient
+       `TspiFastUi` (skips `waitForIdle(1000, 10000)` so animated/video apps never stall 10s).
+    2. Falls back transparently to stock `uiautomator dump --compressed /dev/tty` if `fastui`
+       is unavailable or incompatible with a vendor ROM.
+    """
     cfg = (budget or UiBudgetConfig()).validated()
     t0 = time.perf_counter()
 
@@ -578,9 +649,67 @@ def dump_ui_tree(
             truncated=truncated,
             elapsed_ms=dt_ms,
             timestamp=time.monotonic(),
+            source="dumpsys",
+            text_omitted=True,
         )
 
-    # Full accessibility mode: stream via /dev/tty (never creates /sdcard/window_dump.xml)
+    # Tier 1: zero-waitForIdle transient TspiFastUi DEX via app_process
+    if cfg.use_fastui and fastui is not None:
+        try:
+            fast_xml = fastui.dump_xml(compressed=True, timeout_sec=10.0, cancel_token=cancel_token)
+        except AdbTransportError as exc:
+            if cancel_token is not None:
+                cancel_token.check()
+            if exc.details.get("stage") == "fastui_unavailable":
+                fast_xml = ""
+            elif "timed out" in str(exc).lower():
+                raise AdbTransportError(
+                    str(exc),
+                    details={"stage": "uiautomator_dump", "reason": "fastui_timeout"},
+                ) from exc
+            else:
+                raise
+        else:
+            if "<hierarchy" not in fast_xml:
+                if _has_fastui_fatal_error(fast_xml):
+                    fastui.mark_failed()
+                    fast_xml = ""
+                elif "null root node" in fast_xml.lower():
+                    raise AdbTransportError(
+                        "TspiFastUi returned null root node",
+                        details={"stage": "uiautomator_dump", "reason": "fastui_null_root", "output_head": fast_xml[:200]},
+                    )
+                else:
+                    fast_xml = fastui.dump_xml(compressed=False, timeout_sec=10.0, cancel_token=cancel_token)
+                    if "<hierarchy" not in fast_xml:
+                        if _has_fastui_fatal_error(fast_xml):
+                            fastui.mark_failed()
+                            fast_xml = ""
+                        elif "null root node" in fast_xml.lower():
+                            raise AdbTransportError(
+                                "TspiFastUi returned null root node",
+                                details={"stage": "uiautomator_dump", "reason": "fastui_null_root", "output_head": fast_xml[:200]},
+                            )
+                        else:
+                            fastui.mark_failed()
+                            fast_xml = ""
+
+            if "<hierarchy" in fast_xml:
+                elements, total_raw, truncated = parse_uiautomator_xml(fast_xml, budget=cfg)
+                dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                return UiSnapshot(
+                    mode="full",
+                    elements=tuple(elements),
+                    total_raw_nodes=total_raw,
+                    pruned_nodes=max(0, total_raw - len(elements)),
+                    truncated=truncated,
+                    elapsed_ms=dt_ms,
+                    timestamp=time.monotonic(),
+                    source="fastui",
+                    text_omitted=False,
+                )
+
+    # Tier 2: stock uiautomator dump streaming via /dev/tty (never creates /sdcard/window_dump.xml)
     raw_bytes = transport.exec_bytes(
         serial,
         "uiautomator dump --compressed /dev/tty",
@@ -588,7 +717,12 @@ def dump_ui_tree(
         cancel_token=cancel_token,
     )
     xml_text = raw_bytes.decode("utf-8", errors="replace")
-    if "<hierarchy" not in xml_text and "could not get idle state" not in xml_text.lower():
+    if "could not get idle state" in xml_text.lower():
+        raise AdbTransportError(
+            "uiautomator timed out waiting for idle state",
+            details={"stage": "uiautomator_dump", "reason": "uiautomator_idle_timeout", "output_head": xml_text[:200]},
+        )
+    if "<hierarchy" not in xml_text:
         # Retry once without --compressed in case a vendor ROM rejects --compressed on specific views
         raw_bytes = transport.exec_bytes(
             serial,
@@ -597,6 +731,11 @@ def dump_ui_tree(
             cancel_token=cancel_token,
         )
         xml_text = raw_bytes.decode("utf-8", errors="replace")
+        if "could not get idle state" in xml_text.lower():
+            raise AdbTransportError(
+                "uiautomator timed out waiting for idle state",
+                details={"stage": "uiautomator_dump", "reason": "uiautomator_idle_timeout", "output_head": xml_text[:200]},
+            )
 
     elements, total_raw, truncated = parse_uiautomator_xml(xml_text, budget=cfg)
     dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -608,4 +747,6 @@ def dump_ui_tree(
         truncated=truncated,
         elapsed_ms=dt_ms,
         timestamp=time.monotonic(),
+        source="uiautomator",
+        text_omitted=False,
     )

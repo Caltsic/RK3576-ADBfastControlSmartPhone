@@ -92,6 +92,7 @@ class UiBudgetConfig:
     cache_ttl_sec: float = DEFAULT_UI_CACHE_TTL_SEC
     include_non_interactive_text: bool = True
     default_mode: Literal["auto", "full", "fast", "none"] = "auto"
+    use_fastui: bool = True
 
     def validated(self) -> "UiBudgetConfig":
         if not (1 <= self.max_nodes <= 500):
@@ -102,6 +103,8 @@ class UiBudgetConfig:
             raise ValueError(f"cache_ttl_sec must be >= 0, got {self.cache_ttl_sec}")
         if self.default_mode not in ("auto", "full", "fast", "none"):
             raise ValueError(f"invalid default_mode: {self.default_mode!r}")
+        if not isinstance(self.use_fastui, bool):
+            raise ValueError(f"use_fastui must be a bool, got {self.use_fastui!r}")
         return self
 
 

@@ -35,10 +35,11 @@ This repository provides a fast, stable, low-context **ADB smartphone control en
    - Payment apps/cashiers (Alipay, WeChat Pay, UnionPay, banking/wallet apps), system security/biometric/permission/installer/reset flows, windows with `FLAG_SECURE` (`fl=... SECURE`), and sensitive UI action keywords (支付/付款/转账/密码/卸载/恢复出厂/授权登录等) MUST block by default and return a structured `ConfirmationRequired` response with a single-use, short-TTL, action-bound `confirm_token`.
    - Safe read-only perception (`status`, `observe`, `doctor`) and safe escape keys (`back`, `home`, `sleep`) MUST remain unblocked so the agent/user can always safely exit a sensitive screen.
 5. **Zero Leftover Processes & Temporary Files**:
-   - Never leave orphaned `adb`, `uiautomator`, or `screenrecord` processes on the board or phone.
-   - Always stream `uiautomator dump --compressed /dev/tty` (never leave `/sdcard/window_dump.xml`).
-   - Any on-phone acceleration binary (e.g. `/data/local/tmp/tspi_fastcap_<pid>`) MUST be cleaned up unconditionally on `close()`, context exit, idle timeout, `atexit`, or `SIGINT`/`SIGTERM`.
+   - Never leave orphaned `adb`, `uiautomator`, `TspiFastUi`, or `screenrecord` processes on the board or phone.
+   - Always stream UI hierarchy directly (`TspiFastUi` -> `/proc/self/fd/1` or `uiautomator dump --compressed /dev/tty`, never leave `/sdcard/window_dump.xml`).
+   - Any transient on-phone accelerator artifact (e.g. `/data/local/tmp/tspi_fastcap_<pid>_*`, `/data/local/tmp/tspi_fastui_<pid>_*.dex`, and any ART `oat` sidecars) MUST be cleaned up unconditionally on `close()`, context exit, idle timeout, `atexit`, or `SIGINT`/`SIGTERM`.
    - All subprocesses MUST pass `stdin=subprocess.DEVNULL` and bounded timeouts; sockets MUST close cleanly on cancellation.
-6. **Strict Core-Engine Decoupling**:
+6. **Strict Core-Engine Decoupling & Stage-2 Persistent Runtime Constraint**:
    - Core engine (`tspi_phone`) MUST depend only on Python stdlib + optional Pillow + system `adb` (and optional system `gcc` for on-device `fastcap`).
    - Keep core phone control strictly decoupled from upper-layer voice models, ASR/TTS, or web UIs — expose Stage-2 integration solely through clean interfaces (`TaskController` / `CancellationToken`, `TaskEvent` observers, `FastPathRouter`, and `HumanConfirmCallback`).
+   - **Stage-2 Latency Constraint (Measured on RK3576)**: Profiling `agy --no-server` (`T1_sysinfo_fast`, `18.61 s`) showed `tspi_phone` real-device execution takes only **`0.61 s (3.3%)`**, while **`11.28 s (60.6%)`** is cold CLI boot (`1.44 s`), lazy MCP schema discovery (`4.75 s`), and post-`RESULT` teardown (`5.09 s`). Stage-2 full-duplex Live Voice MUST run as a **persistent on-board Python process + direct Gemini / Live API (preloaded tool schemas) + in-process `PhoneController`** rather than spawning CLI subprocesses per turn, compressing equivalent slow-brain turns from `~18.6 s` to **`~7.3 s`** (and L0 `FastPathRouter` to **`~0.6 s`**, with `< 2 ms` barge-in preemption).

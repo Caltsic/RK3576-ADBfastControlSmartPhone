@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
+from .system_ops import SETTING_ACTIONS
 from .tasks import CancellationToken, TaskController
 
 if TYPE_CHECKING:
@@ -229,6 +230,20 @@ class FastPathRouter:
         """Plug in a custom Stage-2 L0 matcher evaluated before built-in rules."""
         self._custom_matchers.append(matcher)
 
+    def _match_open_setting_alias(self, target: str) -> str | None:
+        """Match natural setting targets like '蓝牙' / '蓝牙设置' / 'wifi settings' (excluding generic 'settings')."""
+        low = target.strip().lower()
+        if not low or low in ("settings", "设置") or low in self._aliases:
+            return None
+        if low in SETTING_ACTIONS:
+            return low
+        for suffix in ("设置", " settings", " setting"):
+            if low.endswith(suffix):
+                stem = low[: -len(suffix)].strip()
+                if stem and stem not in ("settings", "设置") and stem in SETTING_ACTIONS:
+                    return stem
+        return None
+
     def match(self, command: str) -> FastPathIntent | None:
         """Deterministically match a command or short utterance to an L0 intent."""
         raw = (command or "").strip()
@@ -262,6 +277,14 @@ class FastPathRouter:
         if m:
             target = m.group(1).strip()
             if target:
+                setting_hit = self._match_open_setting_alias(target)
+                if setting_hit is not None:
+                    return FastPathIntent(
+                        action="open_setting",
+                        args={"setting": setting_hit},
+                        raw=raw,
+                        matched_rule="prefix:open_setting",
+                    )
                 pkg = self.resolve_app_alias(target)
                 return FastPathIntent(
                     action="launch_app",

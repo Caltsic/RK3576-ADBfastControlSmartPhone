@@ -1,0 +1,121 @@
+# Development Status, Honest Findings & Engineering Roadmap
+
+This document candidly records what is verified and solid today, what real-world limitations we uncovered on physical Android 16 hardware, why they happened, and the step-by-step engineering plan to resolve them before moving to Stage 2 (full-duplex Live Voice integration).
+
+---
+
+## 1. Current Verified Baseline (`main @ ecd4516`)
+
+Tested on **LCSC TaishanPi 3M (RK3576, Debian 12 arm64, non-root `lckfb`)** + USB-attached **realme GT7 Pro Racing Edition (`RMX5090`, SM8750, Android 16 / SDK 36, ColorOS V16.1.0, `1264x2780`)**:
+
+- **Anti-`emulator-5554` isolation & non-root hygiene**: Hard-blocked `emulator-*` / `localhost:5555` (`ADB_LOCAL_TRANSPORT_MAX_PORT=0`), `lckfb` + `plugdev` udev rules working without `sudo`, per-device cross-process `flock`, zero leftover temp files on board or phone.
+- **Fast low-context screenshot (`fastcap`)**: On-device static arm64 C box-filter downsampler compiled on demand via RK3576 `gcc -O3 -static` -> **301–416 ms warm** (`<= 96 KiB` 540px JPEG, 6.4–10× faster than `screencap -p`).
+- **Complete orthogonal primitives & zero-APK Chinese input**: `tap`, `double_tap`, `long_press`, `swipe`, `drag_and_drop`, normalized `[0, 1]` coordinates, `key`, `key_combo`, Android 14–16 `IClipboard` UTF-8/Emoji bidirectional read/write + `KEYCODE_PASTE` (`295 ms` live paste with original Chinese clipboard restoration), system intents (`open_setting`, `open_url`, `open_global_search`, `statusbar`, `sysinfo`), interruptible `wait_for`.
+- **Hardened `ActionGuard`**: Mandatory human confirmation with single-use 60s action-bound `confirm_token` on payment/banking/wallet packages, `FLAG_SECURE` windows, password/payment UI text, non-allowlisted system settings, and strict NFKC/IDNA-validated HTTP(S) URLs (26 adversarial bypass vectors verified blocked).
+- **11-tool low-context MCP & Stage-2 interfaces**: `tspi_phone` registered in board `agy 1.6.5`, decoupled `TaskController`/`CancellationToken` and `FastPathRouter` (L0) ready.
+
+---
+
+## 2. Honest Diagnosis of Real-World Gaps Discovered in PR #2
+
+During unlocked real-device E2E testing and the 20-trial Gemini 4 Helium MCP benchmark (`docs/BENCHMARK_HELIUM.md`), we observed a revealing anomaly: `--effort low` scored `5/5 (100%)` while `--effort medium/high/xhigh` scored `4/5 (80%)` on `T3_global_search_chinese`. Investigating the actual transcripts and Android 16 framework bytecode exposed **three concrete engineering gaps** rather than a mere test fluke:
+
+### Gap A — Animated / Live-Updating Screens Break Stock `uiautomator dump` (Engine Gap)
+- **Verified Root Cause (`dexdump` of `/system/framework/uiautomator.jar` on `RMX5090`)**:
+  AOSP `DumpCommand.run()` hardcodes:
+  ```java
+  uiAutomation.waitForIdle(1000, 10000);
+  ```
+  It refuses to dump until the entire UI thread produces **zero frames for 1.0 continuous second** within a 10s timeout.
+  - On static screens, this forces an unnecessary `>= 1.0 s` stall (`2.2–3.4 s` total dump latency).
+  - On real-world dynamic apps — **Douyin, Bilibili, Taobao, Gaode/Baidu Maps, and ColorOS Global Search** (blinking cursor + live web suggestions) — the screen never sits idle for 1.0 s, causing a **10-second hang followed by `ERROR: could not get idle state.`**.
+- **Verified Secondary Root Cause (`dumpsys activity top` is Text-Blind)**:
+  When `ui_mode="auto"` degraded to `mode="fast"` (`dumpsys activity top`), real hardware inspection confirmed AOSP `View.toString()` prints class, bounds, and resource ID (`AppCompatTextView{... app:id/text_view}`) **without `TextView`/`EditText` text**.
+  Moreover, `UiSnapshot` did not expose explicit degradation metadata (`degraded_from`, `degraded_reason`, `text_omitted`), so higher-effort agents saw nodes without `text`, misread active input boxes as empty or stale, and spent extra turns/screenshots recovering.
+
+### Gap B — Benchmark Verifier Perverse Incentive & Low Task Ceiling (Evaluation Gap)
+- **Perverse Incentive**: In PR #2's `T3`, `low` finished immediately after `phone_input` before ColorOS live search animations escalated, so the harness's post-run `uiautomator dump` happened to catch an idle window (`PASS`). Meanwhile, `medium`/`high`/`xhigh` prudently performed a trailing `phone_observe` verification (5–8 s later), causing the harness's post-run `uiautomator` check to hit `could not get idle state.`, degrade to text-blind `dumpsys`, and score `FAIL`. **The verifier rewarded skipping verification and penalized cautious self-checking.**
+- **Low Task Ceiling**: The 5 core tasks are 1–3 step linear primitives that all four effort levels solve functionally (`5/5`), offering limited differentiation between `low`, `medium`, `high`, and `xhigh` on genuine multi-step planning and error recovery.
+
+### Gap C — Cold-CLI Latency Distortion vs Stage-2 Runtime (Deployment Gap)
+- PR #2 measured cold `agy --no-server` invocations (`17–28 s`), where **>90% of wall time** was CLI startup and lazy `read_file` loading of MCP tool schemas, while on-board `tspi_phone` execution took `< 1.0 s`. Stage-2 slow-brain architecture needs **warm-session latency data** (`agy server` / persistent session) alongside cold-start baselines.
+
+---
+
+## 3. Concrete Resolution Plan (Before Entering Stage 2)
+
+We are intentionally slowing down to fix these root causes cleanly before starting Stage 2 Live Voice work:
+
+1. **PR #3 (Active) — Dynamic-Screen Zero-Idle UI Engine (`fastui`) + Explicit Degradation + Upgraded Benchmark**:
+   - **Zero-APK, Zero-Idle `fastui` (`src/tspi_phone/fastui_dex.py`)**: Pure-Python stdlib DEX 035 generator (~2.1 KiB, zero `javac`/`d8`/SDK dependency, zero prebuilt blobs in git, zero APK installed on phone). Pushed transiently with `chmod 444` (Android 14–16 read-only DEX rule) and deleted unconditionally on `close()`/`atexit`/idle timeout. Invokes `UiAutomationShellWrapper` + `AccessibilityNodeInfoDumper` directly via `app_process /system/bin TspiFastUi` **without `waitForIdle(1000, 10000)`**, streaming XML directly to `/proc/self/fd/1` (zero `/sdcard/window_dump.xml`).
+   - **3-Tier Perception Cascade & Explicit Degradation Metadata (`src/tspi_phone/ui_tree.py`, `controller.py`)**:
+     1. `fastui` (zero-idle full accessibility XML, ~2.6× faster cold, immune to animation idle timeouts);
+     2. Stock `uiautomator dump --compressed /dev/tty` (automatic fallback if `fastui` unavailable);
+     3. `dumpsys activity top` (`mode="fast"`) with explicit `source`, `degraded_from`, `degraded_reason`, and `text_omitted: true` fields in `phone_observe` output so Agents never confuse text-omitted fallback with empty UI.
+   - **Updated Zero-Residue Audit**: Extend both `tspi-phone doctor` and `scripts/benchmark_helium.py` to audit `tspi_fastui_*.dex` and `TspiFastUi` processes (fail-closed).
+   - **Upgraded Benchmark Suite (`scripts/benchmark_helium.py`)**:
+     - Eliminate timing-sensitive idle-wait bias on `T3` via `fastui`;
+     - Add Tier-2 dynamic/multi-step tasks (`T6_dynamic_search_edit_recover`, `T7_multi_step_settings_nav`) to differentiate effort levels on real multi-step recovery and UI navigation;
+     - Add `--warm-server` option to measure persistent-server vs cold `--no-server` latency honestly.
+2. **Subsequent Polishing (Post-PR #3, Prior to Stage 2)**:
+   - Stress-test `fastui` + `fastcap` across real animated third-party apps (Douyin / Bilibili / Taobao / Maps) and validate `ui.sparse` visual handoff on real Canvas/WebView/Flutter views.
+   - Lock down Stage-2 L0 + persistent in-process Gemini 4 Helium slow-brain + full-duplex Live Voice orchestration architecture once Stage-1 perception is proven rock-solid under unlocked animation load.
+
+---
+
+## 4. Measured Hardware Profiling & Hardening Completed on `feat/fastui-dynamic-ui-resilience` (Locked Phone)
+
+Because `RMX5090` has PIN/biometric lock enabled and was tested remotely, all hardware benchmarks below were executed on the **locked** physical phone (non-root `lckfb` on TaishanPi RK3576, zero lockscreen bypass):
+
+### 4.1 `fastui` Warm-Session Reliability & Speedup (Android 16 / SDK 36)
+- **Kernel/ADB transport discovery**: Android `adbd` `shell,v2` binds `fd 1` to an `AF_UNIX` socketpair, causing `open("/proc/self/fd/1", O_WRONLY)` inside `AccessibilityNodeInfoDumper.dumpWindowToFile()` to fail silently with `ENXIO`. Piping `(app_process ... /proc/self/fd/1) | cat` converts `fd 1` into a real Linux pipe while keeping `shell,v2` `stderr` cleanly isolated from XML `stdout`.
+- **10 consecutive dumps in one `PhoneController` session vs 3 stock `uiautomator` dumps (static lockscreen)**:
+  - `fastui` call #1 (cold push + `chmod 444` + dump): **`1288.4 ms`** (`6` nodes)
+  - `fastui` calls #2–#10 (warm DEX reuse): **min `1107.6 ms`, avg `1146.3 ms`, p95 `1216.1 ms`** (`10/10` succeeded, zero `UiAutomation` leak, consistent `6` nodes)
+  - Stock `uiautomator dump --compressed /dev/tty` (3x): **min `2128.5 ms`, avg `2357.6 ms`, max `2797.7 ms`**
+  - **Result**: Warm `fastui` is **2.06× faster** even on a static screen (saving `~1.21 s` per dump) and removes `waitForIdle(1000, 10000)` completely; unconditional cleanup verified `bins=0, dex=0, xml=0, engine_procs=0`.
+
+### 4.2 Stage-2 Barge-In Preemption Latency & Event Integrity
+- Hardened `TaskController` to guarantee **strictly one terminal event** per task with its real `name` (eliminating duplicate empty-name `cancelled` events on preemption/interrupt), hardened `FastcapSession` & `FastUiSession` to propagate `TaskCancelledError` and recover once if a transient device file vanishes mid-session, expanded `FastPathRouter` to route natural Chinese/English sub-settings (`打开蓝牙设置`, `open wifi`) directly to `open_setting` while preserving `ActionGuard` blocks on sensitive settings (`打开安全设置`), and added `ui.sparse` visual-handoff hints for Canvas/video/Flutter/WebView screens.
+- **Live barge-in preemption via `FastPathRouter.execute("停！")` on RK3576 + `RMX5090`**:
+  - `wait_for` abort latency: **`1.77 ms`** (`1` terminal event: `('cancelled', 'wait_for_barge_in')`)
+  - `fastui` abort latency: **`1.96 ms`** (`1` terminal event: `('cancelled', 'fastui_barge_in')`)
+  - `fastcap` abort latency: **`1.72 ms`** (`1` terminal event: `('cancelled', 'fastcap_barge_in')`)
+  - Post-abort hygiene: `bins=0, dex=0, xml=0, engine_procs=0`.
+
+### 4.3 Honest Cold-CLI Phase Breakdown & `agy server` Finding (Gap C)
+- On RK3576, `agy server start` currently exits with `Error: shared CLI server requires saved CLI credentials: not signed in; run agy login to sign in first` (whereas `agy --no-server` runs under existing board auth).
+- Instrumenting `agy --no-server --output-format stream-json` line-by-line on `T1_sysinfo_fast` (`Gemini Helium (XHigh)`, `--effort low`, total wall **`18.61 s`**, `PASS`):
+
+| Phase | Elapsed | Share | Cause |
+| :--- | ---: | ---: | :--- |
+| 1. CLI boot + MCP server handshake (`0.00 -> 1.44 s`) | `1.44 s` | 7.7% | Cold `agy --no-server` startup |
+| 2. LLM Turn 1 — lazy schema discovery (`1.44 -> 6.19 s`) | `4.75 s` | 25.5% | Extra LLM round-trip solely to `read_file` `instructions.md` + `phone_status.json` (`0.07 s` I/O) |
+| 3. LLM Turn 2 — tool call decision (`6.22 -> 9.78 s`) | `3.56 s` | 19.1% | Gemini 4 Helium (`low`) chooses `phone_status(include_sysinfo=true)` |
+| 4. **`tspi_phone` real hardware execution (`9.80 -> 10.39 s`)** | **`0.61 s`** | **3.3%** | Actual ADB `state` + `sysinfo` read on `RMX5090` |
+| 5. LLM Turn 3 — final answer (`10.39 -> 13.49 s`) | `3.10 s` | 16.7% | Gemini 4 Helium formats concise answer |
+| 6. Post-`RESULT` CLI teardown (`13.52 -> 18.61 s`) | `5.09 s` | 27.4% | `agy --no-server` process cleanup before exit |
+
+- **Architectural Takeaway for Stage 2**: **`60.6%` (`11.28 s`)** of `T1` wall time is cold-CLI scaffolding (`1.44 s` boot + `4.75 s` lazy MCP schema discovery + `5.09 s` teardown), while **`tspi_phone` hardware execution is only `0.61 s` (`3.3%`)**. Stage 2 should run a **persistent in-process controller** calling Gemini / Live API directly with preloaded tool schemas (reducing `T1` to `~7.3 s` for slow-brain LLM turns and `~0.6 s` for L0 fastpath) rather than spawning `agy` per utterance.
+
+---
+
+## 4.4 Unlocked Real-Device Verification Completed on `feat/fastui-dynamic-ui-resilience`
+
+Once `RMX5090` was unlocked, all unlocked real-device gates passed cleanly as non-root `lckfb`:
+
+1. **Dynamic ColorOS Global Search (`SearchHomeActivity`) Stress Test (after 5.5 s live cursor/suggestion animation)**:
+   - `fastui` **5/5 PASS**: `mode="full"`, `source="fastui"`, `text_omitted=False`, exact Chinese query `"泰山派动效压测"` visible on all 5 runs (`42 -> 51` nodes), **`min 1117.1 ms`, `avg 1183.0 ms` (`1117–1194 ms` warm)** vs stock `uiautomator` **`2117.3 ms`** on the same screen.
+   - Main Settings (`OplusSettingsHomepageActivity`): `fastui` **`1078.5 ms`** (`20` nodes, full Chinese labels).
+   - **Continuous active-touch motion stress test** (continuous scroll gesture during dump): even when Android returns a transient null root mid-touch, `fastui` failed fast and degraded cleanly in **`1460.6 ms`** with explicit degradation metadata vs stock `uiautomator` hanging **`11,161.7 ms`** (`uiautomator_idle_timeout`) — **7.6× faster failure recovery**.
+2. **Complete Unlocked Hardware E2E (`tests/test_hardware_e2e.py`)**:
+   - `TSPI_PHONE_E2E=1 TSPI_PHONE_E2E_REQUIRE_UNLOCKED=1`: **6/6 PASS, 0 skipped, 0 failed**, `bins=0, dex=0, xml=0, engine_procs=0`.
+3. **Round 2 Gemini 4 Helium MCP Benchmark (`T3` Regression + Tier-2 `T6`/`T7`, 12 Trials)**:
+   - **12/12 (100.0%) strict pass rate** across all 4 efforts (`low` `40.14 s` avg / `352 tok` / `0` screenshots; `medium` `43.03 s` / `771 tok`; `high` `53.40 s` / `1249 tok`; `xhigh` `45.50 s` / `1115 tok`; `0` launcher swipes; `fastcap_bins=0, fastui_dex=0, window_dump_xml=0, engine_procs=0`).
+   - Completely eliminated the PR #2 `T3` `80%` verifier paradox (`medium`/`high`/`xhigh` all passed `T3` with 4 MCP calls including post-action `phone_observe`), and verified 8/8 on multi-step dynamic edit-replace (`T6`) and `#ref` Settings subpage navigation (`T7`). Full tables in [BENCHMARK_HELIUM.md](BENCHMARK_HELIUM.md).
+
+---
+
+## 5. Remaining Gate Before PR #3 Merge
+
+All local unit tests (`44 passed, 6 skipped`) and unlocked real-device hardware gates are now verified; only the mandatory **Dual-Thread Gemini 4 Neon PR Audit** (`Reviewer 1` -> `Reviewer 2` -> `Reviewer 1` Squash merge) remains for PR #3.

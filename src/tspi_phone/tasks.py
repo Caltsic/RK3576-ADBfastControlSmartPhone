@@ -43,13 +43,15 @@ class CancellationToken:
     (such as closing an active ADB TCP socket or killing an active subprocess).
     """
 
-    def __init__(self, *, task_id: str = "") -> None:
+    def __init__(self, *, task_id: str = "", name: str = "") -> None:
         self.task_id = task_id or f"task_{secrets.token_hex(4)}"
+        self.name = name
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._reason: str = ""
         self._next_handle: int = 1
         self._hooks: dict[int, Callable[[], None]] = {}
+        self._terminal_emitted: bool = False
 
     @property
     def is_cancelled(self) -> bool:
@@ -163,23 +165,33 @@ class TaskController:
                 "elapsed_sec": round(max(0.0, time.monotonic() - self._active_started), 3),
             }
 
+    def _claim_terminal_emit(self, token: CancellationToken) -> tuple[bool, str]:
+        """Atomically claim the single terminal event slot for `token` (caller must NOT hold lock)."""
+        with self._lock:
+            name = token.name or (self._active_name if self._active_token is token else "")
+            if token._terminal_emitted:
+                return False, name
+            token._terminal_emitted = True
+            return True, name
+
     def begin_task(self, name: str, *, preempt_current: bool = True) -> CancellationToken:
         """Start a new tracked task, optionally preempting any currently running task."""
         prev_token: CancellationToken | None = None
-        prev_name = ""
-        token = CancellationToken()
+        token = CancellationToken(name=name)
 
         with self._lock:
             if preempt_current and self._active_token is not None and not self._active_token.is_cancelled:
                 prev_token = self._active_token
-                prev_name = self._active_name
             self._active_token = token
             self._active_name = name
             self._active_started = time.monotonic()
 
         if prev_token is not None:
-            if prev_token.cancel(reason=f"preempted_by:{name}"):
-                self._emit(prev_token.task_id, "cancelled", prev_name, {"reason": f"preempted_by:{name}"})
+            reason = f"preempted_by:{name}"
+            if prev_token.cancel(reason=reason):
+                should_emit, prev_name = self._claim_terminal_emit(prev_token)
+                if should_emit:
+                    self._emit(prev_token.task_id, "cancelled", prev_name, {"reason": reason})
 
         self._emit(token.task_id, "started", name)
         return token
@@ -188,12 +200,13 @@ class TaskController:
         """Immediately interrupt the active task (lock-free w.r.t. PhoneController I/O)."""
         with self._lock:
             tok = self._active_token
-            name = self._active_name
         if tok is None:
             return False
         did_cancel = tok.cancel(reason=reason)
         if did_cancel:
-            self._emit(tok.task_id, "cancelled", name, {"reason": reason})
+            should_emit, tok_name = self._claim_terminal_emit(tok)
+            if should_emit:
+                self._emit(tok.task_id, "cancelled", tok_name, {"reason": reason})
         return did_cancel
 
     def emit_step(self, token: CancellationToken, step_name: str, detail: dict[str, Any] | None = None) -> None:
@@ -207,11 +220,14 @@ class TaskController:
         detail: dict[str, Any] | None = None,
     ) -> None:
         with self._lock:
-            name = self._active_name if self._active_token is token else ""
+            name = token.name or (self._active_name if self._active_token is token else "")
             if self._active_token is token:
                 self._active_token = None
                 self._active_name = ""
                 self._active_started = 0.0
+            if token._terminal_emitted:
+                return
+            token._terminal_emitted = True
         self._emit(token.task_id, status, name, detail)
 
     @contextmanager

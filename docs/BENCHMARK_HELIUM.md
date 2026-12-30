@@ -69,6 +69,40 @@ In all four efforts (`low`, `medium`, `high`, `xhigh`), Gemini Helium opened `co
 
 ---
 
+## Round 2 (`fastui` Zero-Idle Engine): `T3` Regression & Tier-2 Dynamic Multi-Step Benchmark (12 Trials)
+
+After replacing stock `uiautomator dump`'s `waitForIdle(1000, 10000)` with zero-APK `fastui` (`TspiFastUi` DEX 035 over `shell,v2` pipe), we re-ran `T3_global_search_chinese` alongside the new Tier-2 multi-step tasks (`T6_dynamic_search_edit_recover` and `T7_multi_step_settings_nav`, validating departure from ColorOS `OplusSettingsHomepageActivity`) across all 4 effort levels (`12` unlocked trials on `RMX5090`, `0` launcher swipes, `fastcap_bins=0`, `fastui_dex=0`, `window_dump_xml=0`, `engine_procs=0`):
+
+### Round 2 Effort-Level Summary (`T3`, `T6`, `T7`)
+
+| Effort | Strict Pass Rate | Avg Wall (s) | Avg MCP Calls | Avg Thinking Tokens | Avg Total Tokens | Screenshots | Swipes |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `low` | **3/3 (100.0%)** | **40.14** | 4.33 | **352.3** | 32,918.3 | 0 | 0 |
+| `medium` | **3/3 (100.0%)** | 43.03 | 5.00 | 771.0 | 36,922.0 | 1 | 0 |
+| `high` | **3/3 (100.0%)** | 53.40 | 5.00 | 1,249.0 | 32,003.3 | 1 | 0 |
+| `xhigh` | **3/3 (100.0%)** | 45.50 | 4.67 | 1,115.3 | 30,296.3 | 2 | 0 |
+
+### Round 2 Per-Task Breakdown
+
+| Effort | Task | Result | Wall (s) | MCP Calls | Tools Used | Thinking Tok | Total Tok |
+| :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: |
+| `low` | `T3_global_search_chinese` | **PASS** | 36.95 | 3 | `phone_fastpath`, `phone_observe`, `phone_input` | 295 | 25,072 |
+| `low` | `T6_dynamic_search_edit_recover` | **PASS** | 48.02 | 6 | `phone_app`, `phone_observe`, `phone_input`, `phone_observe`, `phone_input`, `phone_observe` | 572 | 32,210 |
+| `low` | `T7_multi_step_settings_nav` | **PASS** | 35.47 | 4 | `phone_app`, `phone_observe`, `phone_tap`, `phone_observe` | 190 | 41,473 |
+| `medium` | `T3_global_search_chinese` | **PASS** | 36.75 | 4 | `phone_app`, `phone_observe`, `phone_input`, `phone_observe` | 700 | 44,770 |
+| `medium` | `T6_dynamic_search_edit_recover` | **PASS** | 53.46 | 7 | `phone_app`, `phone_observe`, `phone_input`, `phone_observe`, `phone_tap`, `phone_input`, `phone_observe` | 1,064 | 35,683 |
+| `medium` | `T7_multi_step_settings_nav` | **PASS** | 38.88 | 4 | `phone_app`, `phone_observe`, `phone_tap`, `phone_observe` | 549 | 30,313 |
+| `high` | `T3_global_search_chinese` | **PASS** | 38.66 | 4 | `phone_app`, `phone_observe`, `phone_input`, `phone_observe` | 749 | 28,583 |
+| `high` | `T6_dynamic_search_edit_recover` | **PASS** | 85.81 | 7 | `phone_app`, `phone_observe`, `phone_input`, `phone_observe`, `phone_tap`, `phone_input`, `phone_observe` | 2,241 | 38,143 |
+| `high` | `T7_multi_step_settings_nav` | **PASS** | 35.73 | 4 | `phone_app`, `phone_observe`, `phone_tap`, `phone_observe` | 757 | 29,284 |
+| `xhigh` | `T3_global_search_chinese` | **PASS** | 44.58 | 4 | `phone_app`, `phone_observe`, `phone_input`, `phone_observe` | 1,058 | 29,004 |
+| `xhigh` | `T6_dynamic_search_edit_recover` | **PASS** | 53.24 | 6 | `phone_app`, `phone_observe`, `phone_input`, `phone_observe`, `phone_input`, `phone_observe` | 1,158 | 33,907 |
+| `xhigh` | `T7_multi_step_settings_nav` | **PASS** | 38.68 | 4 | `phone_app`, `phone_observe`, `phone_tap`, `phone_observe` | 1,130 | 27,978 |
+
+- **PR #2 `T3` Paradox Resolved**: All 4 efforts — including `medium`/`high`/`xhigh` with trailing `phone_observe` verification — now achieve **4/4 (100%)** on `T3` and **8/8 (100%)** on multi-step dynamic tasks `T6`/`T7` (`12/12` overall), confirming `fastui` removes the `waitForIdle` failure mode cleanly.
+
+---
+
 ## Key Findings & Stage-2 Architecture Recommendations
 
 1. **Zero Blind Paging & 100% Guardrail Adherence Across All Efforts**:
@@ -78,9 +112,12 @@ In all four efforts (`low`, `medium`, `high`, `xhigh`), Gemini Helium opened `co
    - **`--effort low`** (recommended fast default for 1–3 step smartphone tasks): lowest latency (**23.36 s** avg in cold `--no-server` runs, **16.97–23.81 s** on 1–2 call tasks), lowest thinking overhead (**314 tok** avg), **5/5** strict pass rate, and lowest screenshot usage.
    - **`--effort medium`** (recommended for multi-step UI workflows requiring self-verification): adds only **+2.16 s** wall time and **+82 thinking tokens** over `low`, while consistently performing post-action verification (`phone_observe`) and autonomously recovering from dirty UI state in earlier exploratory runs.
    - **`high` / `xhigh`**: consume **1.7×–2.5×** more thinking tokens (`521`–`794` avg) and add **+4.4–4.7 s** latency without improving task completion on structured phone-control primitives; reserve only for complex cross-app reasoning.
-3. **Where Wall-Clock Latency Goes (Actionable for Stage 2)**:
-   - On-board `tspi_phone` MCP execution itself accounted for **< 1.0 s** per task (`phone_status` ~230–460 ms, `open_setting` ~255 ms, `open_search` ~122–230 ms, zero-APK Chinese paste ~295 ms, warm `fastcap` ~416 ms).
-   - Over **90%** of the `17–28 s` cold trial duration came from cold `--no-server` CLI startup plus initial lazy `read_file` loads of MCP tool schemas (`+1` extra LLM round-trip). Stage-2 Live Voice integration should keep a **persistent warm slow-brain session** with preloaded tool schemas, paired with the `< 150 ms` local `FastPathRouter` (L0) for deterministic voice commands (`back`, `home`, `scroll`, `volume`, `stop`).
+3. **Where Wall-Clock Latency Goes (Measured Phase Breakdown & Actionable Stage-2 Constraint)**:
+   - Millisecond event tracing on `T1_sysinfo_fast` (`Gemini Helium (XHigh)`, `--effort low`, total **`18.61 s`** via cold `agy --no-server`) revealed:
+     - **`tspi_phone` real-device execution**: **`0.61 s (3.3%)`** (`phone_status` ~230–610 ms, `open_setting` ~255 ms, `open_search` ~122–230 ms, zero-APK Chinese paste ~295 ms, warm `fastcap` ~416 ms);
+     - **Cold-CLI scaffolding overhead**: **`11.28 s (60.6%)`** = `1.44 s` CLI boot & MCP handshake + `4.75 s` extra LLM turn solely to lazy-load MCP schemas (`read_file` on `instructions.md` + `phone_status.json`) + `5.09 s` post-`RESULT` CLI teardown (and `agy server start` requires saved `agy login` credentials on-board);
+     - **Actual slow-brain LLM turns**: **`6.66 s (35.8%)`** (`3.56 s` tool decision + `3.10 s` final response).
+   - **Stage-2 Live Voice Mandate**: Do **not** spawn CLI subprocesses per utterance. Run a **persistent on-board Python process + direct Gemini / Live API (preloaded tool schemas) + in-process `PhoneController`**, compressing equivalent slow-brain turns from `~18.6 s` down to **`~7.3 s`**, paired with the local `FastPathRouter` (L0, **`~0.6 s`** end-to-end / `< 150 ms` for keys & swipes) and `< 2 ms` live barge-in preemption.
 
 ## Reproducing on RK3576
 
