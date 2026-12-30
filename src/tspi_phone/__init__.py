@@ -27,6 +27,7 @@ from .guard import ActionGuard, GuardDecision, HumanConfirmCallback
 from .input_engine import InputResult, resolve_keycode
 from .screenshot import ScreenshotResult
 from .state import ScreenState
+from .system_ops import SETTING_ACTIONS, SystemInfo, resolve_setting_action
 from .tasks import CancellationToken, TaskController, TaskEvent
 from .transport import AdbTransport, ShellResult
 from .ui_tree import UiElement, UiSnapshot
@@ -50,6 +51,9 @@ __all__ = [
     "list_devices",
     "select_device",
     "ScreenState",
+    "SystemInfo",
+    "SETTING_ACTIONS",
+    "resolve_setting_action",
     "ScreenshotResult",
     "UiElement",
     "UiSnapshot",

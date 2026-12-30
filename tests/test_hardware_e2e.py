@@ -75,11 +75,40 @@ def test_e2e_mcp_live_smoke() -> None:
     session = MCPPhoneSession(PhoneConfig(), idle_timeout_sec=10.0)
     try:
         r_status = handle_jsonrpc_message(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "phone_status", "arguments": {}}},
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "phone_status", "arguments": {"include_sysinfo": True}},
+            },
             session,
         )
         assert r_status is not None
         data = json.loads(r_status["result"]["content"][0]["text"])
         assert data["serial"] and not data["serial"].startswith("emulator-")
+        assert data["sysinfo"]["battery"]["level"] is not None
+
+        r_wait = handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "phone_wait", "arguments": {"package": data["state"]["package"], "timeout_sec": 2.0}},
+            },
+            session,
+        )
+        assert r_wait is not None
+        assert json.loads(r_wait["result"]["content"][0]["text"])["found"] is True
     finally:
         session.close()
+
+
+def test_e2e_core_primitives_non_destructive() -> None:
+    with PhoneController(PhoneConfig()) as phone:
+        info = phone.system_info()
+        assert info.battery_level is not None
+        assert phone.statusbar("collapse")["ok"] is True
+        assert phone.drag_and_drop(0, 0, 0, 0, duration_ms=100)["ok"] is True
+        assert phone.double_tap(x=0, y=0, interval_ms=60)["ok"] is True
+        assert phone.clipboard_set("你好RK3576")["ok"] is True
+        assert phone.clipboard_clear()["ok"] is True

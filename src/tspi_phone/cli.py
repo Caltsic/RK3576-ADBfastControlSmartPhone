@@ -108,17 +108,43 @@ def build_parser() -> argparse.ArgumentParser:
     sp_tap.add_argument("--confirm-token", default=None)
     sp_tap.add_argument("--json", dest="as_json", action="store_true")
 
+    # double-tap
+    sp_dt = sub.add_parser("double-tap", help="Double-tap by coordinates, #ref, or UI locator (guard-checked)")
+    sp_dt.add_argument("--x", type=float, default=None)
+    sp_dt.add_argument("--y", type=float, default=None)
+    sp_dt.add_argument("--normalized", action="store_true")
+    sp_dt.add_argument("--ref", type=int, default=None)
+    sp_dt.add_argument("--text", default=None)
+    sp_dt.add_argument("--desc", default=None)
+    sp_dt.add_argument("--res-id", default=None)
+    sp_dt.add_argument("--exact", action="store_true")
+    sp_dt.add_argument("--interval-ms", type=int, default=80)
+    sp_dt.add_argument("--confirm-token", default=None)
+    sp_dt.add_argument("--json", dest="as_json", action="store_true")
+
     # swipe
     sp_sw = sub.add_parser("swipe", help="Swipe by direction or coordinates (guard-checked)")
     sp_sw.add_argument("--direction", choices=["up", "down", "left", "right"], default=None)
-    sp_sw.add_argument("--x1", type=int, default=None)
-    sp_sw.add_argument("--y1", type=int, default=None)
-    sp_sw.add_argument("--x2", type=int, default=None)
-    sp_sw.add_argument("--y2", type=int, default=None)
+    sp_sw.add_argument("--x1", type=float, default=None)
+    sp_sw.add_argument("--y1", type=float, default=None)
+    sp_sw.add_argument("--x2", type=float, default=None)
+    sp_sw.add_argument("--y2", type=float, default=None)
+    sp_sw.add_argument("--normalized", action="store_true")
     sp_sw.add_argument("--distance-ratio", type=float, default=0.55)
     sp_sw.add_argument("--duration-ms", type=int, default=280)
     sp_sw.add_argument("--confirm-token", default=None)
     sp_sw.add_argument("--json", dest="as_json", action="store_true")
+
+    # drag
+    sp_dr = sub.add_parser("drag", help="Drag and drop from (x1,y1) to (x2,y2) via native draganddrop (guard-checked)")
+    sp_dr.add_argument("--x1", type=float, required=True)
+    sp_dr.add_argument("--y1", type=float, required=True)
+    sp_dr.add_argument("--x2", type=float, required=True)
+    sp_dr.add_argument("--y2", type=float, required=True)
+    sp_dr.add_argument("--normalized", action="store_true")
+    sp_dr.add_argument("--duration-ms", type=int, default=600)
+    sp_dr.add_argument("--confirm-token", default=None)
+    sp_dr.add_argument("--json", dest="as_json", action="store_true")
 
     # key
     sp_key = sub.add_parser("key", help="Send Android keyevent (escape keys never block)")
@@ -126,6 +152,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp_key.add_argument("--long-press", action="store_true")
     sp_key.add_argument("--confirm-token", default=None)
     sp_key.add_argument("--json", dest="as_json", action="store_true")
+
+    # key-combo
+    sp_kc = sub.add_parser("key-combo", help="Send simultaneous key combination (e.g. ctrl a) (guard-checked)")
+    sp_kc.add_argument("keys", nargs="+", help="Two or more key aliases/keycodes (e.g. ctrl a)")
+    sp_kc.add_argument("--hold-ms", type=int, default=0)
+    sp_kc.add_argument("--confirm-token", default=None)
+    sp_kc.add_argument("--json", dest="as_json", action="store_true")
+
+    # clipboard
+    sp_cb = sub.add_parser("clipboard", help="Read, write, or clear Android primary clipboard (guard-checked)")
+    cb_sub = sp_cb.add_subparsers(dest="cb_cmd", required=True)
+    sp_cbg = cb_sub.add_parser("get", help="Read primary clipboard text")
+    sp_cbg.add_argument("--confirm-token", default=None)
+    sp_cbg.add_argument("--json", dest="as_json", action="store_true")
+    sp_cbs = cb_sub.add_parser("set", help="Write UTF-8/Chinese text to clipboard")
+    sp_cbs.add_argument("text")
+    sp_cbs.add_argument("--confirm-token", default=None)
+    sp_cbs.add_argument("--json", dest="as_json", action="store_true")
+    sp_cbc = cb_sub.add_parser("clear", help="Clear primary clipboard")
+    sp_cbc.add_argument("--confirm-token", default=None)
+    sp_cbc.add_argument("--json", dest="as_json", action="store_true")
 
     # input
     sp_in = sub.add_parser("input", help="Input Chinese/Unicode/ASCII text (zero-APK clipboard+paste or ADBKeyboard)")
@@ -138,8 +185,34 @@ def build_parser() -> argparse.ArgumentParser:
     sp_in.add_argument("--clear", dest="clear_first", action="store_true")
     sp_in.add_argument("--submit", action="store_true")
     sp_in.add_argument("--clear-clipboard", dest="clear_clipboard_after", action="store_true")
+    sp_in.add_argument("--restore-clipboard", dest="restore_clipboard", action="store_true")
     sp_in.add_argument("--confirm-token", default=None)
     sp_in.add_argument("--json", dest="as_json", action="store_true")
+
+    # open (URL / Settings / Global Search)
+    sp_open = sub.add_parser("open", help="Open URL/deep-link, Android Settings screen, or system global search")
+    open_sub = sp_open.add_subparsers(dest="open_cmd", required=True)
+    sp_ou = open_sub.add_parser("url", help="Open HTTP(S) URL or deep-link URI")
+    sp_ou.add_argument("url")
+    sp_ou.add_argument("--confirm-token", default=None)
+    sp_ou.add_argument("--json", dest="as_json", action="store_true")
+    sp_os = open_sub.add_parser("setting", help="Open Android Settings screen (wifi, bluetooth, display, ...)")
+    sp_os.add_argument("setting")
+    sp_os.add_argument("--package", default=None, help="Target package for app_details setting")
+    sp_os.add_argument("--confirm-token", default=None)
+    sp_os.add_argument("--json", dest="as_json", action="store_true")
+    sp_og = open_sub.add_parser("search", help="Open Android system global search")
+    sp_og.add_argument("--confirm-token", default=None)
+    sp_og.add_argument("--json", dest="as_json", action="store_true")
+
+    # statusbar & sysinfo
+    sp_sb = sub.add_parser("statusbar", help="Expand notifications, quick settings, or collapse status bar")
+    sp_sb.add_argument("panel", choices=["notifications", "settings", "collapse"])
+    sp_sb.add_argument("--confirm-token", default=None)
+    sp_sb.add_argument("--json", dest="as_json", action="store_true")
+
+    sp_si = sub.add_parser("sysinfo", help="Fast read-only battery, Wi-Fi, Bluetooth, and volume telemetry")
+    sp_si.add_argument("--json", dest="as_json", action="store_true")
 
     # app
     sp_app = sub.add_parser("app", help="Launch, force-stop, or list Android applications")
@@ -159,10 +232,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_als.add_argument("--json", dest="as_json", action="store_true")
 
     # wait
-    sp_wait = sub.add_parser("wait", help="Wait interruptibly until a matching UI element appears")
+    sp_wait = sub.add_parser("wait", help="Wait interruptibly until a UI element or foreground package matches")
     sp_wait.add_argument("--text", default=None)
     sp_wait.add_argument("--desc", default=None)
     sp_wait.add_argument("--res-id", default=None)
+    sp_wait.add_argument("--package", default=None)
     sp_wait.add_argument("--exact", action="store_true")
     sp_wait.add_argument("--wait-timeout", type=float, default=10.0)
     sp_wait.add_argument("--interval", type=float, default=0.5)
@@ -296,6 +370,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit(res, as_json=as_json)
                 return 0
 
+            if ns.cmd == "double-tap":
+                res = phone.double_tap(
+                    x=ns.x,
+                    y=ns.y,
+                    ref=ns.ref,
+                    text=ns.text,
+                    desc=ns.desc,
+                    res_id=ns.res_id,
+                    exact=ns.exact,
+                    normalized=ns.normalized,
+                    interval_ms=ns.interval_ms,
+                    confirm_token=ns.confirm_token,
+                    cancel_token=token,
+                )
+                _emit(res, as_json=as_json)
+                return 0
+
             if ns.cmd == "swipe":
                 res = phone.swipe(
                     direction=ns.direction,
@@ -303,7 +394,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                     y1=ns.y1,
                     x2=ns.x2,
                     y2=ns.y2,
+                    normalized=ns.normalized,
                     distance_ratio=ns.distance_ratio,
+                    duration_ms=ns.duration_ms,
+                    confirm_token=ns.confirm_token,
+                    cancel_token=token,
+                )
+                _emit(res, as_json=as_json)
+                return 0
+
+            if ns.cmd == "drag":
+                res = phone.drag_and_drop(
+                    ns.x1,
+                    ns.y1,
+                    ns.x2,
+                    ns.y2,
+                    normalized=ns.normalized,
                     duration_ms=ns.duration_ms,
                     confirm_token=ns.confirm_token,
                     cancel_token=token,
@@ -321,6 +427,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit(res, as_json=as_json)
                 return 0
 
+            if ns.cmd == "key-combo":
+                res = phone.key_combo(
+                    ns.keys,
+                    hold_ms=ns.hold_ms,
+                    confirm_token=ns.confirm_token,
+                    cancel_token=token,
+                )
+                _emit(res, as_json=as_json)
+                return 0
+
+            if ns.cmd == "clipboard":
+                if ns.cb_cmd == "get":
+                    res = phone.clipboard_get(confirm_token=ns.confirm_token, cancel_token=token)
+                elif ns.cb_cmd == "set":
+                    res = phone.clipboard_set(ns.text, confirm_token=ns.confirm_token, cancel_token=token)
+                else:
+                    res = phone.clipboard_clear(confirm_token=ns.confirm_token, cancel_token=token)
+                _emit(res, as_json=as_json)
+                return 0 if res.get("ok", True) else 1
+
             if ns.cmd == "input":
                 res = phone.input_text(
                     ns.text,
@@ -332,10 +458,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                     clear_first=ns.clear_first,
                     submit=ns.submit,
                     clear_clipboard_after=ns.clear_clipboard_after,
+                    restore_clipboard=ns.restore_clipboard,
                     confirm_token=ns.confirm_token,
                     cancel_token=token,
                 )
                 _emit(res, as_json=as_json)
+                return 0
+
+            if ns.cmd == "open":
+                if ns.open_cmd == "url":
+                    res = phone.open_url(ns.url, confirm_token=ns.confirm_token, cancel_token=token)
+                elif ns.open_cmd == "setting":
+                    res = phone.open_setting(
+                        ns.setting,
+                        package=ns.package,
+                        confirm_token=ns.confirm_token,
+                        cancel_token=token,
+                    )
+                else:
+                    res = phone.open_global_search(confirm_token=ns.confirm_token, cancel_token=token)
+                _emit(res, as_json=as_json)
+                return 0
+
+            if ns.cmd == "statusbar":
+                res = phone.statusbar(ns.panel, confirm_token=ns.confirm_token, cancel_token=token)
+                _emit(res, as_json=as_json)
+                return 0
+
+            if ns.cmd == "sysinfo":
+                _emit(phone.system_info(cancel_token=token).as_dict(), as_json=as_json)
                 return 0
 
             if ns.cmd == "app":
@@ -354,10 +505,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if ns.cmd == "wait":
-                res = phone.wait_for_ui(
+                res = phone.wait_for(
                     text=ns.text,
                     desc=ns.desc,
                     res_id=ns.res_id,
+                    package=ns.package,
                     exact=ns.exact,
                     timeout_sec=ns.wait_timeout,
                     poll_interval_sec=ns.interval,
