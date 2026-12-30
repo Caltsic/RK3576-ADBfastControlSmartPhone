@@ -180,8 +180,7 @@ def test_shell_v2_stream_bidirectional_framing_limits_and_raw_fallback() -> None
             assert b"<node text='real' />" in body2
             assert err2 == ""
 
-            st.write_stdin(b"QUIT\n", timeout_sec=3.0)
-            st.close_stdin(timeout_sec=2.0)
+            st.write_stdin(b"QUIT\n", timeout_sec=3.0, close_stdin=True)
             rc = st.wait_exit(timeout_sec=2.0)
             assert rc == 0 and st.eof is True
             assert saw_close_stdin.wait(timeout=1.0)
@@ -810,4 +809,267 @@ def test_r1_fixes_late_stderr_teardown_ki_raw_eof_kill_idle_lock_stream_fail_clo
     finally:
         srv.close()
         th.join(timeout=1.5)
+
+
+def test_r2_fixes_shell_no_double_exec_cold_start_kill_tspi_err_ki_write_fail_closed_and_signal_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # B1: AdbTransport.shell() must NEVER fall back to exec: on handshake timeout or TCP RST,
+    # and MUST still fall back on explicit ADB FAIL rejecting shell,v2.
+    srv_sh = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sh.bind(("127.0.0.1", 0))
+    srv_sh.listen(8)
+    port_sh = srv_sh.getsockname()[1]
+    seen_svcs: list[str] = []
+    sh_mode = {"mode": "rst"}
+
+    def _handle_sh(conn: socket.socket) -> None:
+        try:
+            _ = _read_adb_cmd(conn)  # host:transport
+            conn.sendall(b"OKAY")
+            svc = _read_adb_cmd(conn)
+            seen_svcs.append(svc)
+            m = sh_mode["mode"]
+            if m == "rst":
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                conn.close()
+                return
+            if m == "timeout":
+                time.sleep(0.5)
+                conn.close()
+                return
+            if m == "unsupported" and svc.startswith("shell,v2:"):
+                msg = b"unknown service shell,v2"
+                conn.sendall(b"FAIL" + f"{len(msg):04x}".encode("ascii") + msg)
+                conn.close()
+                return
+            conn.sendall(b"OKAY")
+            if svc.startswith("exec:"):
+                conn.sendall(b"EXEC_FALLBACK_OK\n__TSPI_PHONE_RC__=0\n")
+            conn.close()
+        except Exception:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _serve_sh() -> None:
+        while True:
+            try:
+                c, _ = srv_sh.accept()
+            except OSError:
+                break
+            threading.Thread(target=_handle_sh, args=(c,), daemon=True).start()
+
+    th_sh = threading.Thread(target=_serve_sh, daemon=True)
+    th_sh.start()
+    try:
+        tr_sh = AdbTransport(host="127.0.0.1", port=port_sh, auto_start_server=False, default_timeout_sec=1.0)
+        # TCP RST during shell,v2 handshake -> raises AdbTransportError without exec: retry
+        sh_mode["mode"] = "rst"
+        seen_svcs.clear()
+        with pytest.raises(AdbTransportError):
+            tr_sh.shell("3B157Q00CAX00000", "input tap 100 200", timeout_sec=0.3)
+        assert seen_svcs == ["shell,v2:input tap 100 200"]
+
+        # Handshake timeout during shell,v2 -> raises AdbTransportError without exec: retry
+        sh_mode["mode"] = "timeout"
+        seen_svcs.clear()
+        with pytest.raises(AdbTransportError, match="timed out"):
+            tr_sh.shell("3B157Q00CAX00000", "input tap 100 200", timeout_sec=0.12)
+        assert seen_svcs == ["shell,v2:input tap 100 200"]
+
+        # Explicit ADB FAIL rejecting shell,v2 -> falls back to exec: cleanly
+        sh_mode["mode"] = "unsupported"
+        seen_svcs.clear()
+        res_fb = tr_sh.shell("3B157Q00CAX00000", "echo ok", timeout_sec=1.0)
+        assert res_fb.ok and res_fb.stdout == "EXEC_FALLBACK_OK"
+        assert len(seen_svcs) == 2 and seen_svcs[1].startswith("exec:")
+    finally:
+        srv_sh.close()
+        th_sh.join(timeout=1.5)
+
+    # B4: ShellV2Stream.write_stdin() and close_stdin() fail closed on timeout/OSError
+    class _FailingSock:
+        def __init__(self, exc: BaseException) -> None:
+            self.exc = exc
+            self.closed = False
+
+        def settimeout(self, t: float) -> None:
+            pass
+
+        def sendall(self, data: bytes) -> None:
+            raise self.exc
+
+        def shutdown(self, how: int) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+    fs1 = _FailingSock(socket.timeout("write stalled"))
+    st_w1 = ShellV2Stream(fs1)  # type: ignore[arg-type]
+    with pytest.raises(AdbTransportError, match="timed out"):
+        st_w1.write_stdin(b"DUMP_C\n", timeout_sec=0.1)
+    assert st_w1.closed is True and fs1.closed is True
+
+    fs2 = _FailingSock(OSError("broken pipe"))
+    st_w2 = ShellV2Stream(fs2)  # type: ignore[arg-type]
+    st_w2.close_stdin(timeout_sec=0.1)
+    assert st_w2.closed is True and fs2.closed is True
+
+    # B2 + B3 + M2(shared deadline) + M3(signal-death transparent restart)
+    srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv2.bind(("127.0.0.1", 0))
+    srv2.listen(8)
+    port2 = srv2.getsockname()[1]
+    state2 = {"mode": "cold_stall", "starts": 0, "close_stdins": 0}
+
+    def _handle2(conn: socket.socket) -> None:
+        try:
+            _ = _read_adb_cmd(conn)
+            conn.sendall(b"OKAY")
+            svc = _read_adb_cmd(conn)
+            conn.sendall(b"OKAY")
+            state2["starts"] += 1
+            m = re.search(r"--daemon\s+([0-9a-fA-F]+)", svc)
+            nonce = m.group(1).encode("ascii") if m else b"abc"
+            mode = state2["mode"]
+
+            if mode == "cold_stall":
+                # Wait briefly to receive ID_CLOSE_STDIN sent on client startup timeout
+                conn.settimeout(0.6)
+                try:
+                    h = _read_exact(conn, 5)
+                    if h[0] == 4:
+                        state2["close_stdins"] += 1
+                except Exception:
+                    pass
+                return
+
+            if mode == "cold_raw_eof":
+                return
+
+            if mode == "slow_ready_then_slow_dump":
+                time.sleep(0.12)
+                conn.sendall(_v2_pkt(1, b"TSPI_READY_" + nonce + b" 40001\n"))
+                hdr = _read_exact(conn, 5)
+                ln = struct.unpack("<I", hdr[1:5])[0]
+                _ = _read_exact(conn, ln)
+                time.sleep(0.4)
+                return
+
+            if mode == "tspi_err_ki":
+                conn.sendall(_v2_pkt(1, b"TSPI_READY_" + nonce + b" 40002\n"))
+                hdr = _read_exact(conn, 5)
+                ln = struct.unpack("<I", hdr[1:5])[0]
+                _ = _read_exact(conn, ln)
+                conn.sendall(_v2_pkt(1, b"\nTSPI_ERR_" + nonce + b"\n"))
+                time.sleep(0.3)
+                return
+
+            if mode == "signal_killed":
+                conn.sendall(_v2_pkt(1, b"TSPI_READY_" + nonce + f" {40010 + state2['starts']}\n".encode("ascii")))
+                local = 0
+                while True:
+                    hdr = _read_exact(conn, 5)
+                    pid_t = hdr[0]
+                    ln = struct.unpack("<I", hdr[1:5])[0]
+                    pl = _read_exact(conn, ln) if ln else b""
+                    if pid_t == 4 or (pid_t == 0 and b"QUIT" in pl):
+                        conn.sendall(_v2_pkt(3, b"\x00"))
+                        return
+                    if pid_t == 0 and b"DUMP_" in pl:
+                        local += 1
+                        if state2["starts"] == 1 and local == 2:
+                            # Simulate external LMKD/SIGKILL while idle -> mksh prints "Killed\n" on stderr + ID_EXIT(137)
+                            conn.sendall(_v2_pkt(2, b"Killed\n"))
+                            conn.sendall(_v2_pkt(3, bytes([137])))
+                            return
+                        conn.sendall(
+                            _v2_pkt(
+                                1,
+                                f"<hierarchy><node text='SigRun_{state2['starts']}_{local}' bounds='[0,0][10,10]' clickable='true'/></hierarchy>\n".encode("utf-8")
+                                + b"TSPI_END_"
+                                + nonce
+                                + b"\n",
+                            )
+                        )
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _serve2() -> None:
+        while True:
+            try:
+                c, _ = srv2.accept()
+            except OSError:
+                break
+            threading.Thread(target=_handle2, args=(c,), daemon=True).start()
+
+    th2 = threading.Thread(target=_serve2, daemon=True)
+    th2.start()
+    try:
+        # B2a: Cold-startup timeout sends close_stdin AND nonce-scoped /proc scan kill
+        state2["mode"] = "cold_stall"
+        tr_c1 = _LoopbackDaemonTransport(port2)
+        sess_c1 = FastUiSession(tr_c1, "3B157Q00CAX00000", cache_dir=str(tmp_path / "c2_1"), use_daemon=True)
+        with pytest.raises(AdbTransportError, match="timed out"):
+            sess_c1.dump_xml(compressed=True, timeout_sec=0.12)
+        time.sleep(0.05)
+        assert state2["close_stdins"] >= 1
+        assert any("app_process*" in c and "TspiFastUi --daemon " in c and "kill -TERM" in c for c in tr_c1.shell_cmds)
+        sess_c1.cleanup()
+
+        # B2b: Cold-startup raw TCP EOF without ID_EXIT also triggers nonce-scoped /proc scan kill
+        state2["mode"] = "cold_raw_eof"
+        tr_c2 = _LoopbackDaemonTransport(port2)
+        sess_c2 = FastUiSession(tr_c2, "3B157Q00CAX00000", cache_dir=str(tmp_path / "c2_2"), use_daemon=True)
+        _ = sess_c2.dump_xml(compressed=True, timeout_sec=1.0)
+        assert any("app_process*" in c and "TspiFastUi --daemon " in c and "kill -TERM" in c for c in tr_c2.shell_cmds)
+        sess_c2.cleanup()
+
+        # M2: Shared monotonic deadline across cold start + dump (0.12s ready + 0.4s dump fails within ~0.22s budget)
+        state2["mode"] = "slow_ready_then_slow_dump"
+        tr_dl = _LoopbackDaemonTransport(port2)
+        sess_dl = FastUiSession(tr_dl, "3B157Q00CAX00000", cache_dir=str(tmp_path / "c2_dl"), use_daemon=True)
+        t_dl = time.perf_counter()
+        with pytest.raises(AdbTransportError, match="timed out"):
+            sess_dl.dump_xml(compressed=True, timeout_sec=0.22)
+        assert (time.perf_counter() - t_dl) < 0.50
+        sess_dl.cleanup()
+
+        # B3: KeyboardInterrupt inside TSPI_ERR_ wait_exit STILL tears down self._daemon cleanly
+        state2["mode"] = "tspi_err_ki"
+        tr_ek = _LoopbackDaemonTransport(port2)
+        sess_ek = FastUiSession(tr_ek, "3B157Q00CAX00000", cache_dir=str(tmp_path / "c2_ek"), use_daemon=True)
+        monkeypatch.setattr(ShellV2Stream, "wait_exit", lambda self, **kw: (_ for _ in ()).throw(KeyboardInterrupt("err_ki")))
+        with pytest.raises(KeyboardInterrupt, match="err_ki"):
+            sess_ek.dump_xml(compressed=True, timeout_sec=2.0)
+        assert sess_ek.daemon_active is False
+        assert sess_ek._daemon is None
+        sess_ek.cleanup()
+
+        # M3: Warm daemon killed externally with mksh "Killed\n" stderr transparently restarts once
+        monkeypatch.undo()
+        state2["mode"] = "signal_killed"
+        state2["starts"] = 0
+        tr_sig = _LoopbackDaemonTransport(port2)
+        sess_sig = FastUiSession(tr_sig, "3B157Q00CAX00000", cache_dir=str(tmp_path / "c2_sig"), use_daemon=True)
+        try:
+            x1 = sess_sig.dump_xml(compressed=True, timeout_sec=2.0)
+            assert "SigRun_1_1" in x1
+            x2 = sess_sig.dump_xml(compressed=True, timeout_sec=2.0)
+            assert "SigRun_2_1" in x2
+            assert state2["starts"] == 2
+        finally:
+            sess_sig.cleanup()
+    finally:
+        srv2.close()
+        th2.join(timeout=1.5)
+
 

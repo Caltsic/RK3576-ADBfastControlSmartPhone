@@ -236,15 +236,21 @@ class ShellV2Stream:
             if cancel_token is not None:
                 cancel_token.check()
         except TaskCancelledError:
+            self.abort()
             raise
         except socket.timeout as exc:
+            self.abort()
             if cancel_token is not None and cancel_token.is_cancelled:
                 raise TaskCancelledError("ADB shell,v2 stdin write cancelled") from exc
             raise AdbTransportError(f"ADB shell,v2 stdin write timed out after {timeout_sec}s") from exc
         except OSError as exc:
+            self.abort()
             if cancel_token is not None and cancel_token.is_cancelled:
                 raise TaskCancelledError("ADB shell,v2 stdin write cancelled") from exc
             raise AdbTransportError(f"ADB shell,v2 stdin write failed: {exc}") from exc
+        except BaseException:
+            self.abort()
+            raise
         finally:
             if cancel_token is not None and hook_handle is not None:
                 cancel_token.unregister_cancel_hook(hook_handle)
@@ -257,7 +263,10 @@ class ShellV2Stream:
             self._sock.settimeout(max(0.05, float(timeout_sec)))
             self._sock.sendall(struct.pack("<BI", _SHELL_V2_CLOSE_STDIN, 0))
         except OSError:
-            pass
+            self.abort()
+        except BaseException:
+            self.abort()
+            raise
 
     def _read_one_packet(
         self,
@@ -428,9 +437,6 @@ class ShellV2Stream:
                             mk_line = bytes(self._stdout_buf[line_start:line_end])
                             del self._stdout_buf[:next_pos]
                             return mk, body, mk_line, self.take_stderr()
-                elif pkt_id == _SHELL_V2_STDERR:
-                    if payload:
-                        self._append_stderr(payload)
                 elif pkt_id == _SHELL_V2_EXIT:
                     break
 
@@ -467,10 +473,8 @@ class ShellV2Stream:
                 pkt = self._read_one_packet(deadline=deadline)
                 if pkt is None:
                     break
-                pkt_id, payload = pkt
-                if pkt_id == _SHELL_V2_STDERR:
-                    self._append_stderr(payload)
-                elif pkt_id == _SHELL_V2_EXIT:
+                pkt_id, _ = pkt
+                if pkt_id == _SHELL_V2_EXIT:
                     break
         except (socket.timeout, OSError, AdbTransportError):
             pass
@@ -539,6 +543,7 @@ class AdbTransport:
         try:
             if cancel_token is not None and hook_handle is not None:
                 cancel_token.unregister_cancel_hook(hook_handle)
+                hook_handle = None
             if cancel_token is not None and cancel_token.is_cancelled:
                 cancel_token.check()
             return ShellV2Stream(sock)
@@ -552,6 +557,9 @@ class AdbTransport:
             except OSError:
                 pass
             raise
+        finally:
+            if cancel_token is not None and hook_handle is not None:
+                cancel_token.unregister_cancel_hook(hook_handle)
 
     def ensure_server_running(self, timeout_sec: float = 8.0) -> None:
         """Start the local ADB daemon safely with `ADB_LOCAL_TRANSPORT_MAX_PORT=0`."""
@@ -733,8 +741,10 @@ class AdbTransport:
                 cancel_token=cancel_token,
             )
         except AdbTransportError as exc:
-            # Fallback to exec:<cmd> with sentinel exit code on legacy adbd without shell,v2
-            if "shell,v2" in str(exc) or "unknown" in str(exc).lower():
+            # Fallback to exec:<cmd> ONLY when ADB explicitly rejected `shell,v2` as unsupported/unknown
+            # (never on handshake timeout, OSError/TCP RST, or device offline, which would double-execute commands).
+            adb_err = str(exc.details.get("adb_error") or "").lower()
+            if adb_err and any(tok in adb_err for tok in ("shell,v2", "unknown", "unsupported", "invalid")):
                 return self._shell_via_exec_fallback(
                     clean_serial,
                     shell_cmd,

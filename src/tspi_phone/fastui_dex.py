@@ -24,6 +24,7 @@ import os
 import secrets
 import struct
 import threading
+import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -991,17 +992,32 @@ class FastUiSession:
         finally:
             stream.close()
 
-        if not clean_exited and pid is not None and pid > 1:
-            # Nonce-scoped, NUL-safe PID terminate so cancelled/timed-out/dropped daemons never linger
+        if not clean_exited:
+            self._kill_daemon_best_effort(pid=pid, nonce=nonce)
+
+    def _kill_daemon_best_effort(self, *, pid: int | None, nonce: str) -> None:
+        """Best-effort nonce-scoped, self-match-safe PID terminate so stopped daemons never linger."""
+        if pid is not None and pid > 1:
             match_pat = f"TspiFastUi --daemon {nonce}" if nonce else "TspiFastUi"
-            try:
-                self._transport.shell(
-                    self._serial,
-                    f"tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null | grep -Fq '{match_pat}' && kill -TERM {pid} 2>/dev/null || true",
-                    timeout_sec=2.0,
-                )
-            except Exception:
-                pass
+            cmd = (
+                f"tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null | grep -Fq '{match_pat}' "
+                f"&& kill -TERM {pid} 2>/dev/null || true"
+            )
+        elif nonce:
+            # Cold-startup abort before READY <pid>: single `ps` scan (~15 ms vs 500+ /proc forks)
+            # anchored at `app_process` argv[0] so neither `sh -c` nor `ps` can ever self-match.
+            cmd = (
+                f"(ps -A -o PID,ARGS 2>/dev/null) | while read -r pid args; do "
+                f"case \"$args\" in app_process*\\ *|*/app_process*\\ *) "
+                f"case \"$args\" in *'TspiFastUi --daemon {nonce}'*) kill -TERM \"$pid\" 2>/dev/null || true ;; esac ;; esac; "
+                f"done"
+            )
+        else:
+            return
+        try:
+            self._transport.shell(self._serial, cmd, timeout_sec=2.0)
+        except Exception:
+            pass
 
     def stop_daemon(self, *, graceful: bool = True) -> None:
         """Explicitly disconnect `UiAutomation` and stop any active burst daemon (keeps DEX)."""
@@ -1088,12 +1104,22 @@ class FastUiSession:
                 cancel_token=cancel_token,
             )
         except BaseException:
-            stream.close()
+            try:
+                stream.close_stdin(timeout_sec=0.2)
+            finally:
+                stream.close()
+            self._kill_daemon_best_effort(pid=None, nonce=nonce)
             raise
 
         if mk is None:
             exit_code = stream.exit_code
-            stream.close()
+            try:
+                if exit_code is None:
+                    stream.close_stdin(timeout_sec=0.2)
+            finally:
+                stream.close()
+            if exit_code is None:
+                self._kill_daemon_best_effort(pid=None, nonce=nonce)
             if exit_code == 42 or "TSPI_FASTUI_MISSING" in stderr:
                 return False, "TSPI_FASTUI_MISSING"
             body_txt = body.decode("utf-8", errors="replace").strip()
@@ -1118,6 +1144,7 @@ class FastUiSession:
         req_cmd = b"DUMP_C\n" if compressed else b"DUMP_U\n"
         restarted = False
         dex_repushed = False
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
 
         for _ in range(3):
             fresh_start = False
@@ -1129,9 +1156,12 @@ class FastUiSession:
                         "fastui DEX is unavailable for this session",
                         details={"stage": "fastui_unavailable"},
                     )
+                rem_start = deadline - time.monotonic()
+                if rem_start <= 0.0:
+                    raise AdbTransportError(f"TspiFastUi daemon timed out after {timeout_sec}s")
                 ok, err_txt = self._start_daemon_locked(
                     remote,
-                    timeout_sec=timeout_sec,
+                    timeout_sec=rem_start,
                     cancel_token=cancel_token,
                 )
                 if not ok:
@@ -1160,10 +1190,16 @@ class FastUiSession:
             stream.take_stderr()  # Discard stale startup warnings before this request
 
             try:
-                stream.write_stdin(req_cmd, timeout_sec=min(timeout_sec, 5.0), cancel_token=cancel_token)
+                rem_write = deadline - time.monotonic()
+                if rem_write <= 0.0:
+                    raise AdbTransportError(f"TspiFastUi daemon timed out after {timeout_sec}s")
+                stream.write_stdin(req_cmd, timeout_sec=min(rem_write, 5.0), cancel_token=cancel_token)
+                rem_read = deadline - time.monotonic()
+                if rem_read <= 0.0:
+                    raise AdbTransportError(f"TspiFastUi daemon timed out after {timeout_sec}s")
                 mk, body, _, stderr = stream.read_until_any_marker(
                     (end_mk, null_mk, err_mk),
-                    timeout_sec=timeout_sec,
+                    timeout_sec=rem_read,
                     cancel_token=cancel_token,
                 )
             except TaskCancelledError:
@@ -1184,7 +1220,16 @@ class FastUiSession:
                 body_txt = body.decode("utf-8", errors="replace").strip()
                 err_out = f"{body_txt}\n{stderr.strip()}".strip() if body_txt and stderr.strip() else (body_txt or stderr.strip())
                 self._stop_daemon_locked(graceful=False)
-                if not fresh_start and not restarted and not err_out:
+                low_out = err_out.lower()
+                is_signal_death = not body_txt and (
+                    not err_out
+                    or (
+                        ("killed" in low_out or "terminated" in low_out)
+                        and "exception" not in low_out
+                        and "error" not in low_out
+                    )
+                )
+                if not fresh_start and not restarted and is_signal_death:
                     restarted = True
                     continue
                 return err_out
@@ -1196,9 +1241,12 @@ class FastUiSession:
 
             if mk == err_mk:
                 # Daemon exits cleanly right after TSPI_ERR; drain late ID_STDERR packets before stopping
-                stream.wait_exit(timeout_sec=0.4)
-                late_stderr = stream.take_stderr()
-                self._stop_daemon_locked(graceful=False)
+                late_stderr = ""
+                try:
+                    stream.wait_exit(timeout_sec=0.4)
+                    late_stderr = stream.take_stderr()
+                finally:
+                    self._stop_daemon_locked(graceful=False)
                 full_stderr = f"{stderr}{late_stderr}".strip()
                 body_txt = body.decode("utf-8", errors="replace").strip()
                 return full_stderr or body_txt or "ERROR: TspiFastUi daemon request failed."
