@@ -4,6 +4,29 @@ set -euo pipefail
 # Non-destructive user-level install on TaishanPi 3M (RK3576) as non-root `lckfb`.
 # Reuses existing /usr/local/bin/adb, udev rules, python3-pil, and gcc without apt changes.
 
+if [ "$(id -u)" -eq 0 ]; then
+    echo "ERROR: scripts/install_on_board.sh must run as non-root user (e.g. lckfb), not root." >&2
+    exit 2
+fi
+
+REGISTER_MCP=1
+for arg in "$@"; do
+    case "${arg}" in
+        --no-mcp)
+            REGISTER_MCP=0
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--no-mcp]"
+            echo "  --no-mcp  Skip registering tspi_phone MCP server in agy CLI"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: ${arg}" >&2
+            exit 2
+            ;;
+    esac
+done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BIN_DIR="${HOME}/.local/bin"
@@ -36,7 +59,18 @@ case ":${PATH}:" in
     *) echo "NOTE: add ${BIN_DIR} to PATH (e.g. export PATH=\"\$HOME/.local/bin:\$PATH\")" ;;
 esac
 
-# Optional: register in agy MCP if agy CLI is installed
-if command -v agy >/dev/null 2>&1; then
-    echo "Tip: register MCP in agy with: agy mcp add tspi_phone ${BIN_DIR}/tspi-phone mcp"
+# Register idempotently in agy MCP if agy CLI is installed (disable with --no-mcp)
+if [ "${REGISTER_MCP}" -eq 1 ] && command -v agy >/dev/null 2>&1; then
+    if agy mcp add --env ADB_LOCAL_TRANSPORT_MAX_PORT=0 tspi_phone "${BIN_DIR}/tspi-phone" mcp </dev/null >/dev/null 2>&1; then
+        echo "Registered MCP server 'tspi_phone' in agy (${BIN_DIR}/tspi-phone mcp)"
+        if [ -f "${REPO_DIR}/docs/mcp_instructions.md" ] && [ -d "${HOME}/.gemini/antigravity-cli" ]; then
+            AGY_MCP_DIR="${HOME}/.gemini/antigravity-cli/mcp/tspi_phone"
+            mkdir -p "${AGY_MCP_DIR}"
+            install -m 644 "${REPO_DIR}/docs/mcp_instructions.md" "${AGY_MCP_DIR}/instructions.md"
+        fi
+    else
+        echo "WARNING: failed to register 'tspi_phone' in agy; run manually: agy mcp add --env ADB_LOCAL_TRANSPORT_MAX_PORT=0 tspi_phone ${BIN_DIR}/tspi-phone mcp" >&2
+    fi
+elif command -v agy >/dev/null 2>&1; then
+    echo "Skipped agy MCP registration (--no-mcp). Register manually with: agy mcp add --env ADB_LOCAL_TRANSPORT_MAX_PORT=0 tspi_phone ${BIN_DIR}/tspi-phone mcp"
 fi

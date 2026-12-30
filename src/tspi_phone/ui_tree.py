@@ -21,6 +21,7 @@ _DUMPSYS_VIEW_RE = re.compile(
     r"(?:\s+#[0-9a-fA-F]+(?:\s+(?P<resid>[A-Za-z0-9_.:]+:id/[^\s}]+))?)?"
 )
 _TEXT_SNIPPET_RE = re.compile(r"title\s*=\s*\{\s*([^,}]+)")
+_MRESUMED_RE = re.compile(r"\bmResumed=(true|false)\b")
 
 
 @dataclass(frozen=True)
@@ -244,13 +245,13 @@ def _extract_xml_payload(raw_output: str) -> str:
     if start == -1:
         raise AdbTransportError(
             "uiautomator did not produce valid XML hierarchy",
-            details={"output_head": raw_output[:200]},
+            details={"stage": "uiautomator_dump", "output_head": raw_output[:200]},
         )
     end = raw_output.rfind("</hierarchy>")
     if end == -1:
         raise AdbTransportError(
             "Truncated uiautomator XML output (missing </hierarchy>)",
-            details={"output_tail": raw_output[-200:]},
+            details={"stage": "uiautomator_dump", "output_tail": raw_output[-200:]},
         )
     return raw_output[start : end + len("</hierarchy>")]
 
@@ -266,7 +267,10 @@ def parse_uiautomator_xml(
     try:
         root = ET.fromstring(xml_str)
     except ET.ParseError as exc:
-        raise AdbTransportError(f"Failed to parse uiautomator XML: {exc}") from exc
+        raise AdbTransportError(
+            f"Failed to parse uiautomator XML: {exc}",
+            details={"stage": "uiautomator_dump"},
+        ) from exc
 
     total_raw = 0
     candidates: list[tuple[int, UiElement]] = []
@@ -390,29 +394,60 @@ def parse_dumpsys_top_views(
     *,
     budget: UiBudgetConfig | None = None,
 ) -> tuple[list[UiElement], int, bool]:
-    """Fast (~60–100 ms) fallback parser for `dumpsys activity top` View Hierarchy."""
+    """Fast (~60–180 ms) fallback parser for `dumpsys activity top` View Hierarchy.
+
+    Android `dumpsys activity top` lists tasks bottom-to-top, including stopped background
+    activities before the resumed foreground activity. Always prefer the last `mResumed=true`
+    activity's View Hierarchy (falling back to the last View Hierarchy block when no activity
+    headers are present) and prioritize editable/focused controls within `max_nodes`.
+    """
     cfg = (budget or UiBudgetConfig()).validated()
+
+    # Collect (is_resumed, total_raw, [(priority, UiElement)]) per View Hierarchy block
+    blocks: list[tuple[bool, int, list[tuple[int, UiElement]]]] = []
+    cur_resumed = False
+    cur_resumed_seen = False
     in_hierarchy = False
-    total_raw = 0
-    # Stack of (indent_len, abs_left, abs_top)
+    cur_raw = 0
+    cur_candidates: list[tuple[int, UiElement]] = []
     stack: list[tuple[int, int, int]] = []
-    elements: list[UiElement] = []
+
+    def _flush_block() -> None:
+        nonlocal in_hierarchy, cur_raw, cur_candidates
+        if in_hierarchy and (cur_raw > 0 or cur_candidates):
+            blocks.append((cur_resumed, cur_raw, cur_candidates))
+        in_hierarchy = False
+        cur_raw = 0
+        cur_candidates = []
+        stack.clear()
 
     for line in raw_output.splitlines():
-        if "View Hierarchy:" in line:
+        stripped = line.strip()
+        if stripped.startswith("TASK ") or stripped.startswith("ACTIVITY "):
+            _flush_block()
+            cur_resumed = False
+            cur_resumed_seen = False
+            continue
+        if not in_hierarchy and not cur_resumed_seen:
+            rm = _MRESUMED_RE.search(stripped)
+            if rm:
+                cur_resumed = rm.group(1) == "true"
+                cur_resumed_seen = True
+
+        if stripped == "View Hierarchy:":
+            _flush_block()
             in_hierarchy = True
-            stack.clear()
             continue
         if not in_hierarchy:
             continue
-        if line.strip().startswith("Looper ") or line.strip().startswith("Local FragmentActivity"):
-            in_hierarchy = False
+        if stripped.startswith("Looper ") or stripped.startswith("Local FragmentActivity"):
+            _flush_block()
             continue
 
         m = _DUMPSYS_VIEW_RE.match(line)
         if not m:
             continue
-        total_raw += 1
+        cur_raw += 1
         indent = len(m.group("indent"))
         flags = m.group("flags")
         vis = flags[0]  # 'V' visible, 'I' invisible, 'G' gone
@@ -452,24 +487,66 @@ def parse_dumpsys_top_views(
         if not text and not editable and not clickable and cls in ("LinearLayout", "FrameLayout", "ViewGroup"):
             continue
 
-        elements.append(
-            UiElement(
-                ref=len(elements) + 1,
-                text=text,
-                desc="",
-                res_id=res_id,
-                cls=cls,
-                bounds=(l, t, r, b),
-                clickable=clickable,
-                long_clickable=long_clickable,
-                editable=editable,
-                enabled=enabled,
-                focused=focused,
+        if editable:
+            prio = 0
+        elif (clickable or long_clickable) and (text or res_id):
+            prio = 1
+        elif text:
+            prio = 2
+        else:
+            prio = 3
+
+        cur_candidates.append(
+            (
+                prio,
+                UiElement(
+                    ref=0,
+                    text=text,
+                    desc="",
+                    res_id=res_id,
+                    cls=cls,
+                    bounds=(l, t, r, b),
+                    clickable=clickable,
+                    long_clickable=long_clickable,
+                    editable=editable,
+                    enabled=enabled,
+                    focused=focused,
+                ),
             )
         )
 
-    truncated = len(elements) > cfg.max_nodes
-    return elements[: cfg.max_nodes], total_raw, truncated
+    _flush_block()
+    if not blocks:
+        return [], 0, False
+
+    resumed_blocks = [blk for blk in blocks if blk[0]]
+    _, total_raw, candidates = resumed_blocks[-1] if resumed_blocks else blocks[-1]
+
+    truncated = len(candidates) > cfg.max_nodes
+    if truncated:
+        candidates.sort(key=lambda pair: (pair[0], pair[1].bounds[1], pair[1].bounds[0]))
+        kept_raw = [el for _, el in candidates[: cfg.max_nodes]]
+        kept_raw.sort(key=lambda el: (el.bounds[1], el.bounds[0]))
+    else:
+        kept_raw = [el for _, el in candidates]
+
+    indexed = [
+        UiElement(
+            ref=idx,
+            text=el.text,
+            desc=el.desc,
+            res_id=el.res_id,
+            cls=el.cls,
+            bounds=el.bounds,
+            clickable=el.clickable,
+            long_clickable=el.long_clickable,
+            editable=el.editable,
+            enabled=el.enabled,
+            focused=el.focused,
+        )
+        for idx, el in enumerate(kept_raw, start=1)
+    ]
+    return indexed, total_raw, truncated
 
 
 def dump_ui_tree(
@@ -486,6 +563,11 @@ def dump_ui_tree(
 
     if mode == "fast":
         res = transport.shell(serial, "dumpsys activity top", timeout_sec=10.0, cancel_token=cancel_token)
+        if not res.ok:
+            raise AdbTransportError(
+                f"dumpsys activity top failed (rc={res.exit_code}): {res.combined[:200]}",
+                details={"stage": "dumpsys_fast", "exit_code": res.exit_code},
+            )
         elements, total_raw, truncated = parse_dumpsys_top_views(res.stdout, budget=cfg)
         dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return UiSnapshot(
@@ -506,7 +588,7 @@ def dump_ui_tree(
         cancel_token=cancel_token,
     )
     xml_text = raw_bytes.decode("utf-8", errors="replace")
-    if "<hierarchy" not in xml_text:
+    if "<hierarchy" not in xml_text and "could not get idle state" not in xml_text.lower():
         # Retry once without --compressed in case a vendor ROM rejects --compressed on specific views
         raw_bytes = transport.exec_bytes(
             serial,

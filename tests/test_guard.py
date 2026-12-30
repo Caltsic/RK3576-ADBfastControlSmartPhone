@@ -124,8 +124,9 @@ def test_guard_blocks_sensitive_uris_settings_and_secure_clipboard_or_gestures()
     guard = ActionGuard()
     normal = _normal_state()
 
-    # Normal https URL and benign Wi-Fi setting are allowed on normal screen
+    # Normal https URL, IPv6 literal, and benign Wi-Fi setting are allowed on normal screen
     assert guard.check_or_raise(action_kind="open_url", action_target="https://example.com", state=normal).allowed is True
+    assert guard.check_or_raise(action_kind="open_url", action_target="http://[::1]:8080/status", state=normal).allowed is True
     assert guard.check_or_raise(action_kind="open_setting", action_target="android.settings.WIFI_SETTINGS", state=normal).allowed is True
 
     # Sensitive URI schemes, non-http(s) schemes, and payment universal links MUST block
@@ -144,7 +145,37 @@ def test_guard_blocks_sensitive_uris_settings_and_secure_clipboard_or_gestures()
         "package:com.android.settings",
         "market://details?id=com.example",
         "https://qr.alipay.com/fkx12345",
+        "https://qr.alipay.com./fkx12345",
+        "https://QR.ALIPAY.COM..:443/fkx12345",
+        "https:qr.alipay.com/fkx12345",
+        "https:///qr.alipay.com/fkx12345",
+        "https://qr.alipay.com\\@evil.com/fkx",
+        "https://qr.alipay.com\\fkx12345",
+        "https://qr.alipay.com%5c@evil.com/fkx",
+        "https://%71%72.alipay.com/fkx12345",
+        "https://qr.alipay.com%2e/fkx12345",
+        "https://qr.alipay.com\u3002/fkx12345",
+        "https://qr\u3002alipay\u3002com/fkx12345",
+        "https://\uff51\uff52.alipay.com/fkx12345",
+        "https://qr.alipay.com%40evil.com/fkx",
+        "https://qr.alipay.com\uff3cfkx",
+        "https://qr.alipay.com%ef%bc%9a443/fkx",
+        "https://qr.alipay.com%ef%bc%8ffkx",
+        "https://qr.alipay.com%ef%bc%a0evil.com/fkx",
+        "https://evil.com%ef%bc%a0qr.alipay.com/fkx",
+        "https://qr.alipay.com%ef%bc%9ffkx",
+        "https://qr.alipay.com%ef%bc%83fkx",
+        "https://qr.alipay.com%ef%bc%bc@evil.com/fkx",
+        "https://qr.alipay.com%252e/fkx",
+        "https://example.com:notaport/x",
+        "https://example.com:99999/x",
+        "https://qr.alipay.com\uff1a443/fkx",
+        "https://qr.alipay.com\uff0ffkx",
+        "https://qr.alipay.com\uff20evil.com/fkx",
+        "https://[qr.alipay.com]/fkx",
+        "https://[::1/fkx",
         "https://wx.tenpay.com/cgi-bin/mmpayweb-bin/checkmweb",
+        "https://wx.tenpay.com./cgi-bin/mmpayweb-bin/checkmweb",
         "https://payapp.weixin.qq.com/sjt/qr",
     ):
         with pytest.raises(GuardBlockedError):

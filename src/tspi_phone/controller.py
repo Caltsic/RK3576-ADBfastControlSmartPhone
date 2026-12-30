@@ -127,6 +127,7 @@ class PhoneController:
         self._lock: DeviceLock | None = None
         self._fastcap: FastcapSession | None = None
         self._ui_cache: UiSnapshot | None = None
+        self._ui_cache_request_mode: str | None = None
         self._auto_temp_files: list[Path] = []
         self._is_open = False
         self._atexit_registered = False
@@ -173,6 +174,7 @@ class PhoneController:
             )
             self._caps = None
             self._ui_cache = None
+            self._ui_cache_request_mode = None
             self._is_open = True
             if not self._atexit_registered:
                 atexit.register(self._atexit_cleanup)
@@ -194,6 +196,7 @@ class PhoneController:
             self._lock = None
             self._is_open = False
             self._ui_cache = None
+            self._ui_cache_request_mode = None
             temps = list(self._auto_temp_files) if remove_auto_temps else []
             if remove_auto_temps:
                 self._auto_temp_files.clear()
@@ -217,6 +220,7 @@ class PhoneController:
     def invalidate_ui_cache(self) -> None:
         with self._mu:
             self._ui_cache = None
+            self._ui_cache_request_mode = None
 
     def _track_auto_temp(self, path: str, *, max_keep: int = 8) -> None:
         p = Path(path)
@@ -290,15 +294,22 @@ class PhoneController:
         with self._mu:
             serial = self.serial
             base = self.config.ui
-            eff_mode = "full" if mode == "auto" else mode
-            if eff_mode not in ("full", "fast"):
+            if mode not in ("auto", "full", "fast"):
                 raise ValueError(f"ui_tree mode must be 'auto', 'full', or 'fast', got {mode!r}")
+            eff_mode = "full" if mode == "auto" else mode
 
             now = time.monotonic()
+            cache_mode_ok = (
+                self._ui_cache is not None
+                and (
+                    (mode == "auto" and (self._ui_cache.mode == "full" or self._ui_cache_request_mode == "auto"))
+                    or (mode != "auto" and self._ui_cache.mode == mode)
+                )
+            )
             if (
                 not force_refresh
+                and cache_mode_ok
                 and self._ui_cache is not None
-                and self._ui_cache.mode == eff_mode
                 and (now - self._ui_cache.timestamp) <= base.cache_ttl_sec
             ):
                 c = self._ui_cache
@@ -320,8 +331,18 @@ class PhoneController:
                 include_non_interactive_text=base.include_non_interactive_text,
                 default_mode=base.default_mode,
             ).validated()
-            snap = dump_ui_tree(self.transport, serial, mode=eff_mode, budget=budget, cancel_token=cancel_token)
+            try:
+                snap = dump_ui_tree(self.transport, serial, mode=eff_mode, budget=budget, cancel_token=cancel_token)
+            except AdbTransportError as exc:
+                if cancel_token is not None:
+                    cancel_token.check()
+                if mode != "auto" or exc.details.get("stage") != "uiautomator_dump":
+                    raise
+                # Animated / live-updating screens can return `ERROR: could not get idle state.`
+                # from uiautomator; gracefully degrade `mode='auto'` to fast dumpsys view hierarchy.
+                snap = dump_ui_tree(self.transport, serial, mode="fast", budget=budget, cancel_token=cancel_token)
             self._ui_cache = snap
+            self._ui_cache_request_mode = mode
             return snap
 
     def observe(
@@ -346,9 +367,8 @@ class PhoneController:
             shot: ScreenshotResult | None = None
 
             if ui_mode != "none":
-                eff_ui_mode = "full" if ui_mode == "auto" else ui_mode
                 ui_snap = self.ui_tree(
-                    mode=eff_ui_mode,
+                    mode=ui_mode,
                     max_nodes=max_nodes,
                     max_chars=max_chars,
                     force_refresh=force_refresh,

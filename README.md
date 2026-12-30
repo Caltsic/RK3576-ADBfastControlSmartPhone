@@ -34,19 +34,28 @@
 
 | 能力项 | 实测基线 | 本引擎方案 | 实测表现 |
 | :--- | :--- | :--- | :--- |
-| 亮屏彩色截图 + 缩略 JPEG | `screencap -p` + PIL：`3003 ms`（4.56 MB PNG） | 端侧 `fastcap` 盒式下采样 + RK3576 JPEG | **301 ms（MCP 热会话）/ 470 ms（单次 CLI 含推送清理）**，提速 **6.4–10x** |
+| 亮屏彩色截图 + 缩略 JPEG | `screencap -p` + PIL：`3003 ms`（4.56 MB PNG） | 端侧 `fastcap` 盒式下采样 + RK3576 JPEG | **301–416 ms（MCP 热会话）/ 470–571 ms（冷启动含推送清理）**，提速 **6.4–10x**，体积 `<= 96 KiB` |
 | 无 C 工具回退截图 | `screencap -p` + PIL：`3003 ms` | 直连 Socket 原始 RGBA `exec:screencap` | **1079 ms** 端到端 JPEG（提速 **2.8x**） |
-| 设备/窗口/锁屏/`FLAG_SECURE` 状态 | 多次 `adb shell` 子进程 | 单次直连 Socket `shell,v2` 合并查询 | **~185–215 ms** |
-| 控件树（完整 / 快速） | `uiautomator dump`：`2.2–3.4 s`（17 KB XML） | `--compressed /dev/tty` 裁剪 + 缓存 / `dumpsys` 快速模式 | 缓存 `<1 ms` / 快速 **71 ms** / 完整裁剪 `<=4.5 KB` |
+| 设备/窗口/锁屏/`FLAG_SECURE` 状态 | 多次 `adb shell` 子进程 | 单次直连 Socket `shell,v2` 合并查询 | **~176–215 ms** |
+| 控件树（完整 / 自动降级 / 快速） | `uiautomator dump`：`2.2–3.4 s`（17 KB XML） | `--compressed /dev/tty` 裁剪 + 缓存；动态页自动降级 `dumpsys`（选取前台 `mResumed=true` 窗口） | 缓存 `<1 ms` / 快速 **71–180 ms** / 完整裁剪 `<=4.5 KB` |
 | 触控注入权限状态 | ColorOS「禁止权限监控」校验 | `INJECT_EVENTS` 非破坏性自检 | `RMX5090` 已验证派发至 `InputDispatcher`（**38 ms**） |
-| 中文输入（零第三方 APK） | `input text "你好"` 触发 Android 16 NPE 崩溃 | `ADBKeyboard` → Android 14–16 `IClipboard` UTF-8 + `PASTE` | **67 ms** 写入剪贴板 + 粘贴，免装 APK |
+| 中文与 Emoji 输入（零第三方 APK） | `input text "你好"` 触发 Android 16 NPE 崩溃 | `ADBKeyboard` → Android 14–16 `IClipboard` UTF-8 双向读写 + `PASTE` + 剪贴板恢复 | **295 ms** 实机上屏（含剪贴板原样恢复），免装 APK |
+| 系统快捷操作（直达设置 / 全局搜索） | 人工翻页截图寻找 | `open_setting` / `open_global_search` / L0 `fastpath` | 蓝牙设置直达 **255 ms** / 全局搜索直达 **122 ms** |
+
+### 板端 Agent 多推理等级评测（Gemini 4 Helium + `tspi_phone` MCP）
+
+在泰山派 RK3576（非 root `lckfb`）上通过 `agy` + `tspi_phone` MCP 实测 `Gemini Helium (XHigh)` 全部 4 个推理等级（`low` / `medium` / `high` / `xhigh` × 5 类真机任务，共 20 轮干净隔离实验，零盲滑桌面、100% 护栏遵从、零残留）：
+- **`--effort low`**：严格通过率 **5/5 (100%)**，平均耗时 **23.36 s**，平均思考 token **314** — 适合第二阶段常规 1–3 步慢脑任务默认档；
+- **`--effort medium`**：平均耗时 **25.52 s**（+2.16 s），主动追加操作后 `phone_observe` 自校验 — 适合多步交互与自恢复场景；
+- 完整实测数据、分任务拆解与可复现脚本见 [docs/BENCHMARK_HELIUM.md](docs/BENCHMARK_HELIUM.md) 与 [scripts/benchmark_helium.py](scripts/benchmark_helium.py)。
 
 ---
 
 ## 板端安装（复用现有环境，无需重配）
 
 ```bash
-bash scripts/install_on_board.sh
+bash scripts/install_on_board.sh          # 安装 CLI、预编译 fastcap 并自动幂等注册 agy MCP
+bash scripts/install_on_board.sh --no-mcp # 仅安装 CLI/SDK，跳过 agy MCP 注册
 ```
 
 安装完成后，非 root 用户 `lckfb` 可直接运行 `tspi-phone`（无需 `sudo`）。
@@ -121,7 +130,7 @@ with PhoneController(PhoneConfig()) as phone:
 
 - **Antigravity CLI (`agy`)**：
   ```bash
-  agy mcp add tspi_phone tspi-phone mcp
+  agy mcp add --env ADB_LOCAL_TRANSPORT_MAX_PORT=0 tspi_phone ~/.local/bin/tspi-phone mcp
   agy mcp list
   ```
 - **Codex (`~/.codex/config.toml`)**：

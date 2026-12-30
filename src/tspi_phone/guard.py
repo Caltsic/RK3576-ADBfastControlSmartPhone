@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
+import re
 import secrets
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .config import GuardConfig
 from .exceptions import GuardBlockedError
@@ -163,6 +166,81 @@ SAFE_SETTING_ACTIONS: frozenset[str] = frozenset(
 )
 
 
+_UNICODE_DOT_TABLE = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9_-]{1,63}$")
+
+
+def _normalize_http_url_host(url: str) -> tuple[str | None, str | None]:
+    """Strictly extract and normalize an http(s) hostname; return `(host, rejection_reason)`.
+
+    Fails closed on malformed URLs/ports (`ValueError`), opaque/empty-authority URLs
+    (`https:host`, `https:///host`), backslash or NFKC/percent-encoded authority differentials
+    (`\\`, `%5c`, `%2f`, `%40`, `%3f`, `%23`, fullwidth `＼`/`：`/`／`/`＠`/`？`/`＃`),
+    residual `%`, and any post-IDNA host failing strict DNS label syntax.
+    """
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None, "invalid URL syntax"
+
+    scheme = parsed.scheme.lower()
+    if not url.lower().startswith(f"{scheme}://"):
+        return None, f"opaque/missing-authority {scheme} URL"
+    if not parsed.netloc or not parsed.hostname:
+        return None, f"missing host in {scheme} URL"
+
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None, "invalid URL port"
+
+    pre_query = url.split("?", 1)[0].split("#", 1)[0]
+    if "\\" in parsed.netloc or "\\" in pre_query:
+        return None, "backslash in URL authority/path"
+
+    decoded_netloc = unquote(parsed.netloc)
+    nfkc_netloc = unicodedata.normalize("NFKC", decoded_netloc)
+    for cand in (decoded_netloc, nfkc_netloc):
+        if any(ch in cand for ch in ("\\", "/", "?", "#")) or any(
+            ord(ch) <= 32 or ord(ch) == 127 for ch in cand
+        ):
+            return None, "ambiguous/encoded delimiter in URL authority"
+    if nfkc_netloc.count("@") != parsed.netloc.count("@"):
+        return None, "encoded/NFKC userinfo delimiter in URL authority"
+
+    decoded_host = unquote(parsed.hostname).strip()
+    nfkc_host = unicodedata.normalize("NFKC", decoded_host)
+    for cand in (decoded_host, nfkc_host):
+        if not cand or any(ch in cand for ch in ("\\", "/", "@", "?", "#")) or any(
+            ord(ch) <= 32 or ord(ch) == 127 for ch in cand
+        ):
+            return None, "ambiguous/encoded character in URL host"
+
+    # Allow valid ASCII IPv4/IPv6 literals cleanly (IPv6 contains ':')
+    if decoded_host.isascii() and decoded_host == nfkc_host:
+        try:
+            ip = ipaddress.ip_address(decoded_host)
+            return str(ip).lower(), None
+        except ValueError:
+            pass
+
+    if "%" in decoded_host or "%" in nfkc_host:
+        return None, "residual percent encoding in URL host"
+    if ":" in decoded_host or ":" in nfkc_host:
+        return None, "unexpected colon in non-IP URL host"
+
+    ascii_dots = decoded_host.translate(_UNICODE_DOT_TABLE).rstrip(".")
+    if not ascii_dots:
+        return None, "empty normalized URL host"
+    try:
+        norm = ascii_dots.encode("idna").decode("ascii").rstrip(".").lower()
+    except UnicodeError:
+        return None, "invalid IDNA/Unicode URL host"
+    if not norm or len(norm) > 253 or not all(_DNS_LABEL_RE.match(lbl) for lbl in norm.split(".")):
+        return None, "invalid normalized DNS hostname"
+    return norm, None
+
+
 @dataclass(frozen=True)
 class GuardDecision:
     """Outcome of an `ActionGuard.evaluate()` check."""
@@ -310,15 +388,23 @@ class ActionGuard:
                             _escalate("critical", f"{action_kind} targets sensitive component ({tok}): {target_clean}")
                             break
             elif action_kind == "open_url":
-                parsed = urlsplit(target_clean)
-                scheme = parsed.scheme.lower()
-                host = (parsed.hostname or "").lower()
-                if scheme not in ("http", "https"):
-                    _escalate("critical", f"open_url targets non-http(s) URI scheme ({scheme or 'unknown'}): {target_clean}")
-                elif host and any(
-                    host == suf or host.endswith("." + suf) for suf in SENSITIVE_PAYMENT_HOST_SUFFIXES
-                ):
-                    _escalate("critical", f"open_url targets payment/cashier host ({host}): {target_clean}")
+                try:
+                    parsed = urlsplit(target_clean)
+                except ValueError:
+                    _escalate("critical", f"open_url has invalid URL syntax: {target_clean}")
+                else:
+                    scheme = parsed.scheme.lower()
+                    if scheme not in ("http", "https"):
+                        _escalate("critical", f"open_url targets non-http(s) URI scheme ({scheme or 'unknown'}): {target_clean}")
+                    else:
+                        host, reject_reason = _normalize_http_url_host(target_clean)
+                        if reject_reason is not None or not host:
+                            _escalate(
+                                "critical",
+                                f"open_url has malformed/ambiguous authority ({reject_reason or 'empty host'}): {target_clean}",
+                            )
+                        elif any(host == suf or host.endswith("." + suf) for suf in SENSITIVE_PAYMENT_HOST_SUFFIXES):
+                            _escalate("critical", f"open_url targets payment/cashier host ({host}): {target_clean}")
             elif action_kind == "open_setting":
                 base_action = target_clean.split(":", 1)[0]
                 if base_action not in SAFE_SETTING_ACTIONS:
