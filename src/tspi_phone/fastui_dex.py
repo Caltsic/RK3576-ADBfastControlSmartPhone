@@ -827,10 +827,18 @@ class FastUiSession:
                 timeout_sec=timeout_sec,
                 cancel_token=cancel_token,
             )
-            if (res.exit_code == 42 or "TSPI_FASTUI_MISSING" in res.stderr) and attempt == 0:
+            if res.exit_code == 42 or "TSPI_FASTUI_MISSING" in res.stderr:
+                # Best-effort remove stale/unreadable path before re-pushing or disabling
                 self._remote_path = None
-                continue
-            if "<hierarchy" in res.stdout:
+                self._remove_remote_best_effort(remote)
+                if attempt == 0:
+                    continue
+                self.mark_failed()
+                raise AdbTransportError(
+                    "fastui DEX is unavailable after re-push",
+                    details={"stage": "fastui_unavailable"},
+                )
+            if "<hierarchy" in res.stdout and "</hierarchy>" in res.stdout:
                 return res.stdout
             return res.combined
         raise AdbTransportError(

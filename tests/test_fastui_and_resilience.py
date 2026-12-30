@@ -200,12 +200,20 @@ def test_fastui_3tier_fallback_and_explicit_degradation_metadata(tmp_path: Path)
         assert compact2["text_omitted"] is True
         assert len(json.dumps(compact2, ensure_ascii=False, separators=(",", ":"))) <= 500
 
-        # Cached follow-up preserves all degradation metadata
+        # Cached follow-up preserves all degradation metadata for mode="auto"
         cached2 = ctrl2.ui_tree(mode="auto")
         assert cached2.cached is True
         assert cached2.degraded_from == "full"
         assert cached2.degraded_reason == "fastui_null_root"
         assert cached2.text_omitted is True
+
+        # Explicit mode="fast" cache hit strips auto-degradation metadata (M4)
+        cached_fast = ctrl2.ui_tree(mode="fast")
+        assert cached_fast.cached is True
+        assert cached_fast.mode == "fast"
+        assert cached_fast.degraded_from is None
+        assert cached_fast.degraded_reason is None
+        assert cached_fast.text_omitted is True
 
         # Explicit mode="full" still raises honestly rather than silently returning text-omitted fast tree
         with pytest.raises(AdbTransportError):
@@ -275,3 +283,108 @@ def test_fastcap_session_cancel_propagation_and_missing_repush(tmp_path: Path, m
     assert res.method == "fastcap"
     assert len(tr_re.pushed) == 2
     assert tr_re.calls == 2
+    # invalidate_remote must clean up stale remote path before re-push (M3)
+    assert any(cmd.startswith("rm -f /data/local/tmp/tspi_fastcap_") for cmd in tr_re.shell_cmds)
+
+
+def test_fastui_retry_timeout_double_missing_truncated_stderr_and_strict_max_chars(tmp_path: Path) -> None:
+    import json
+    from tspi_phone.ui_tree import UiElement, UiSnapshot
+
+    # B1: compressed=False retry timeout must degrade cleanly to dumpsys instead of crashing
+    class _RetryTimeoutTransport(_FakeFastUiTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fastui_calls = 0
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            if "TspiFastUi" in shell_cmd:
+                self.shell_cmds.append(shell_cmd)
+                self.fastui_calls += 1
+                if self.fastui_calls == 1:
+                    return ShellResult("", "transient warning\n", 0, 5.0)
+                raise AdbTransportError("ADB shell timed out after 10.0s: TspiFastUi")
+            return super().shell(serial, shell_cmd, **kwargs)
+
+    tr_to = _RetryTimeoutTransport()
+    cfg_to = PhoneConfig(
+        serial="3B157Q00CAX00000",
+        runtime_dir=str(tmp_path / "r_to"),
+        cache_dir=str(tmp_path / "c_to"),
+        ui=UiBudgetConfig(use_fastui=True),
+    )
+    with PhoneController(cfg_to, transport=tr_to) as ctrl_to:
+        snap_to = ctrl_to.ui_tree(mode="auto", force_refresh=True)
+        assert snap_to.mode == "fast"
+        assert snap_to.source == "dumpsys"
+        assert snap_to.degraded_from == "full"
+        assert snap_to.degraded_reason == "fastui_timeout"
+
+    # B4a: Repeated TSPI_FASTUI_MISSING removes stale path, marks failed, and falls straight back to stock uiautomator
+    class _DoubleMissingTransport(_FakeFastUiTransport):
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            if "TspiFastUi" in shell_cmd:
+                self.shell_cmds.append(shell_cmd)
+                return ShellResult("", "TSPI_FASTUI_MISSING\n", 42, 1.0)
+            return super().shell(serial, shell_cmd, **kwargs)
+
+    tr_dm = _DoubleMissingTransport()
+    cfg_dm = PhoneConfig(
+        serial="3B157Q00CAX00000",
+        runtime_dir=str(tmp_path / "r_dm"),
+        cache_dir=str(tmp_path / "c_dm"),
+        ui=UiBudgetConfig(use_fastui=True),
+    )
+    with PhoneController(cfg_dm, transport=tr_dm) as ctrl_dm:
+        snap_dm = ctrl_dm.ui_tree(mode="auto", force_refresh=True)
+        assert snap_dm.source == "uiautomator"
+        assert snap_dm.elements[0].text == "StockLabel"
+        assert len(tr_dm.pushed) == 2
+        # Only 2 TspiFastUi attempts (attempt 0 + attempt 1), NO wasted uncompressed retry
+        assert sum(1 for c in tr_dm.shell_cmds if "TspiFastUi" in c) == 2
+        assert sum(1 for c in tr_dm.shell_cmds if c.startswith("rm -f /data/local/tmp/tspi_fastui_")) >= 2
+
+    # B4b: Truncated <hierarchy stdout + fatal stderr preserves stderr and falls back to stock uiautomator
+    tr_trunc = _FakeFastUiTransport()
+    tr_trunc.fastui_stdout = "<?xml version='1.0'?><hierarchy rotation='0'><node text='partial'"
+    tr_trunc.fastui_stderr = "java.lang.NoSuchMethodError: broken\n"
+    cfg_tr = PhoneConfig(
+        serial="3B157Q00CAX00000",
+        runtime_dir=str(tmp_path / "r_tr"),
+        cache_dir=str(tmp_path / "c_tr"),
+        ui=UiBudgetConfig(use_fastui=True),
+    )
+    with PhoneController(cfg_tr, transport=tr_trunc) as ctrl_tr:
+        snap_tr = ctrl_tr.ui_tree(mode="auto", force_refresh=True)
+        assert snap_tr.source == "uiautomator"
+        assert snap_tr.elements[0].text == "StockLabel"
+
+    # B3: Strict max_chars=256 enforcement even when element #0 overflows budget
+    huge_el = UiElement(
+        ref=1,
+        text="A" * 96,
+        desc="B" * 96,
+        res_id="very_long_resource_identifier_name",
+        cls="AppCompatTextView",
+        bounds=(10, 20, 1200, 300),
+        clickable=True,
+    )
+    snap_big = UiSnapshot(
+        mode="fast",
+        elements=(huge_el,),
+        total_raw_nodes=50,
+        pruned_nodes=49,
+        truncated=False,
+        elapsed_ms=123.45,
+        timestamp=1.0,
+        source="dumpsys",
+        degraded_from="full",
+        degraded_reason="uiautomator_idle_timeout",
+        text_omitted=True,
+    )
+    compact_256 = snap_big.to_compact_dict(max_chars=256)
+    serialized = json.dumps(compact_256, ensure_ascii=False, separators=(",", ":"))
+    assert len(serialized) <= 256
+    assert compact_256["count"] == 0
+    assert compact_256["truncated"] is True
+    assert compact_256["omitted"] == 1

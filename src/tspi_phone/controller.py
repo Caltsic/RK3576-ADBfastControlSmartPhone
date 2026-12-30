@@ -324,6 +324,8 @@ class PhoneController:
                 and (now - self._ui_cache.timestamp) <= base.cache_ttl_sec
             ):
                 c = self._ui_cache
+                degraded_from = None if mode == "fast" else c.degraded_from
+                degraded_reason = None if mode == "fast" else c.degraded_reason
                 return UiSnapshot(
                     mode=c.mode,
                     elements=c.elements,
@@ -334,8 +336,8 @@ class PhoneController:
                     timestamp=c.timestamp,
                     cached=True,
                     source=c.source,
-                    degraded_from=c.degraded_from,
-                    degraded_reason=c.degraded_reason,
+                    degraded_from=degraded_from,
+                    degraded_reason=degraded_reason,
                     text_omitted=c.text_omitted,
                 )
 
@@ -1357,7 +1359,7 @@ class PhoneController:
             hygiene_res = self.transport.shell(
                 serial,
                 "echo tmp_bins=$(ls /data/local/tmp/[t]spi_fastcap_* 2>/dev/null | wc -l);"
-                "echo tmp_dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex 2>/dev/null | wc -l);"
+                "echo tmp_dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex /data/local/tmp/oat/*/[t]spi_fastui_* 2>/dev/null | wc -l);"
                 "echo win_xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0);"
                 "echo stray_procs=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[t]spi_fastcap|[u]iautomator|Tspi[F]astUi' | wc -l )",
                 timeout_sec=6.0,

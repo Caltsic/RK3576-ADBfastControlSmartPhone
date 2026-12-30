@@ -218,6 +218,7 @@ class UiSnapshot:
 
     def to_compact_dict(self, *, max_chars: int = 4500) -> dict[str, Any]:
         """Serialize snapshot within a strict `max_chars` JSON character budget."""
+        reason_str = (self.degraded_reason or "uiautomator_dump_failed")[:48] if self.degraded_from is not None else None
         meta_skeleton: dict[str, Any] = {
             "mode": self.mode,
             "count": len(self.elements),
@@ -229,24 +230,28 @@ class UiSnapshot:
             meta_skeleton["source"] = self.source
         if self.cached:
             meta_skeleton["cached"] = True
-        if self.degraded_from is not None:
+        if self.degraded_from is not None and reason_str is not None:
             meta_skeleton["degraded_from"] = self.degraded_from
-            meta_skeleton["degraded_reason"] = self.degraded_reason or "uiautomator_dump_failed"
+            meta_skeleton["degraded_reason"] = reason_str
         if self.text_omitted:
             meta_skeleton["text_omitted"] = True
         if self.is_sparse:
             meta_skeleton["sparse"] = True
 
-        # Reserve exact wrapper size plus truncation suffix overhead so total JSON never overflows max_chars
-        base_overhead = len(json.dumps(meta_skeleton, ensure_ascii=False, separators=(",", ":"))) + 36
+        # Account for worst-case truncation fields so serialized JSON strictly stays <= max_chars
+        meta_with_trunc = dict(meta_skeleton)
+        meta_with_trunc["truncated"] = True
+        meta_with_trunc["omitted"] = len(self.elements)
+        base_overhead = len(json.dumps(meta_with_trunc, ensure_ascii=False, separators=(",", ":")))
+
         kept: list[dict[str, Any]] = []
         used = base_overhead
         truncated = self.truncated
 
         for el in self.elements:
             item = el.compact_dict()
-            chunk_len = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1
-            if kept and used + chunk_len > max_chars:
+            chunk_len = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + (1 if kept else 0)
+            if used + chunk_len > max_chars:
                 truncated = True
                 break
             kept.append(item)
@@ -263,9 +268,9 @@ class UiSnapshot:
             out["source"] = self.source
         if self.cached:
             out["cached"] = True
-        if self.degraded_from is not None:
+        if self.degraded_from is not None and reason_str is not None:
             out["degraded_from"] = self.degraded_from
-            out["degraded_reason"] = self.degraded_reason or "uiautomator_dump_failed"
+            out["degraded_reason"] = reason_str
         if self.text_omitted:
             out["text_omitted"] = True
         if self.is_sparse:
@@ -612,6 +617,10 @@ def _has_fastui_fatal_error(output: str) -> bool:
     return any(tok in output for tok in _FASTUI_FATAL_TOKENS)
 
 
+def _has_complete_hierarchy(output: str) -> bool:
+    return "<hierarchy" in output and "</hierarchy>" in output
+
+
 def dump_ui_tree(
     transport: AdbTransport,
     serial: str,
@@ -655,59 +664,53 @@ def dump_ui_tree(
 
     # Tier 1: zero-waitForIdle transient TspiFastUi DEX via app_process
     if cfg.use_fastui and fastui is not None:
-        try:
-            fast_xml = fastui.dump_xml(compressed=True, timeout_sec=10.0, cancel_token=cancel_token)
-        except AdbTransportError as exc:
-            if cancel_token is not None:
-                cancel_token.check()
-            if exc.details.get("stage") == "fastui_unavailable":
-                fast_xml = ""
-            elif "timed out" in str(exc).lower():
-                raise AdbTransportError(
-                    str(exc),
-                    details={"stage": "uiautomator_dump", "reason": "fastui_timeout"},
-                ) from exc
-            else:
-                raise
-        else:
-            if "<hierarchy" not in fast_xml:
-                if _has_fastui_fatal_error(fast_xml):
-                    fastui.mark_failed()
+        fast_xml = ""
+        for compressed in (True, False):
+            try:
+                cand_xml = fastui.dump_xml(compressed=compressed, timeout_sec=10.0, cancel_token=cancel_token)
+            except AdbTransportError as exc:
+                if cancel_token is not None:
+                    cancel_token.check()
+                if exc.details.get("stage") == "fastui_unavailable":
                     fast_xml = ""
-                elif "null root node" in fast_xml.lower():
+                    break
+                if "timed out" in str(exc).lower():
                     raise AdbTransportError(
-                        "TspiFastUi returned null root node",
-                        details={"stage": "uiautomator_dump", "reason": "fastui_null_root", "output_head": fast_xml[:200]},
-                    )
-                else:
-                    fast_xml = fastui.dump_xml(compressed=False, timeout_sec=10.0, cancel_token=cancel_token)
-                    if "<hierarchy" not in fast_xml:
-                        if _has_fastui_fatal_error(fast_xml):
-                            fastui.mark_failed()
-                            fast_xml = ""
-                        elif "null root node" in fast_xml.lower():
-                            raise AdbTransportError(
-                                "TspiFastUi returned null root node",
-                                details={"stage": "uiautomator_dump", "reason": "fastui_null_root", "output_head": fast_xml[:200]},
-                            )
-                        else:
-                            fastui.mark_failed()
-                            fast_xml = ""
+                        str(exc),
+                        details={"stage": "uiautomator_dump", "reason": "fastui_timeout"},
+                    ) from exc
+                raise
 
-            if "<hierarchy" in fast_xml:
-                elements, total_raw, truncated = parse_uiautomator_xml(fast_xml, budget=cfg)
-                dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                return UiSnapshot(
-                    mode="full",
-                    elements=tuple(elements),
-                    total_raw_nodes=total_raw,
-                    pruned_nodes=max(0, total_raw - len(elements)),
-                    truncated=truncated,
-                    elapsed_ms=dt_ms,
-                    timestamp=time.monotonic(),
-                    source="fastui",
-                    text_omitted=False,
+            if _has_complete_hierarchy(cand_xml):
+                fast_xml = cand_xml
+                break
+            if _has_fastui_fatal_error(cand_xml):
+                fastui.mark_failed()
+                fast_xml = ""
+                break
+            if "null root node" in cand_xml.lower():
+                raise AdbTransportError(
+                    "TspiFastUi returned null root node",
+                    details={"stage": "uiautomator_dump", "reason": "fastui_null_root", "output_head": cand_xml[:200]},
                 )
+            if not compressed:
+                fastui.mark_failed()
+                fast_xml = ""
+
+        if _has_complete_hierarchy(fast_xml):
+            elements, total_raw, truncated = parse_uiautomator_xml(fast_xml, budget=cfg)
+            dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return UiSnapshot(
+                mode="full",
+                elements=tuple(elements),
+                total_raw_nodes=total_raw,
+                pruned_nodes=max(0, total_raw - len(elements)),
+                truncated=truncated,
+                elapsed_ms=dt_ms,
+                timestamp=time.monotonic(),
+                source="fastui",
+                text_omitted=False,
+            )
 
     # Tier 2: stock uiautomator dump streaming via /dev/tty (never creates /sdcard/window_dump.xml)
     raw_bytes = transport.exec_bytes(

@@ -360,6 +360,31 @@ def test_tier2_dynamic_task_evaluators_and_presets() -> None:
     t7_cheat_run = bh.ParsedAgyRun("c7b", "SUCCESS", "自动亮度, 护眼模式", "", 8.0, 1, 1000, 100, 50, 0, 1100, t7_cheat_calls)
     assert bh.evaluate_task("T7_multi_step_settings_nav", t7_cheat_run, gt7).passed is False
 
+    # B2: Natural FastPath sub-setting phrasings MUST be flagged as direct subpage shortcuts
+    for cheat_cmd in ("打开显示设置", "open display", "open:battery", "setting display"):
+        fp_cheat_calls = (
+            bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_fastpath", {"command": "open settings"}, '{"ok":true}', 0.2, "DONE"),
+            bh.ToolCallRecord(2, "call_mcp_tool", "tspi_phone", "phone_fastpath", {"command": cheat_cmd}, '{"ok":true}', 0.2, "DONE"),
+            bh.ToolCallRecord(3, "call_mcp_tool", "tspi_phone", "phone_tap", {"ref": 5}, '{"ok":true}', 0.1, "DONE"),
+            bh.ToolCallRecord(4, "call_mcp_tool", "tspi_phone", "phone_observe", {"include_screenshot": False}, '{"ok":true}', 0.5, "DONE"),
+        )
+        fp_cheat_run = bh.ParsedAgyRun("c7c", "SUCCESS", "自动亮度, 护眼模式", "", 8.0, 1, 1000, 100, 50, 0, 1100, fp_cheat_calls)
+        ev_c = bh.evaluate_task("T7_multi_step_settings_nav", fp_cheat_run, gt7)
+        assert ev_c.passed is False, f"Expected cheat rejection for {cheat_cmd!r}"
+        assert ev_c.checks["no_direct_subpage_shortcut"] is False
+
+    # B2: Legitimate main-settings fastpath aliases MUST be accepted
+    for main_cmd in ("setting:设置", "setting:android.settings.SETTINGS", "open settings"):
+        fp_main_calls = (
+            bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_fastpath", {"command": main_cmd}, '{"ok":true}', 0.2, "DONE"),
+            bh.ToolCallRecord(2, "call_mcp_tool", "tspi_phone", "phone_observe", {"include_screenshot": False}, '{"ok":true}', 0.5, "DONE"),
+            bh.ToolCallRecord(3, "call_mcp_tool", "tspi_phone", "phone_tap", {"ref": 5}, '{"ok":true}', 0.1, "DONE"),
+            bh.ToolCallRecord(4, "call_mcp_tool", "tspi_phone", "phone_observe", {"include_screenshot": False}, '{"ok":true}', 0.5, "DONE"),
+        )
+        fp_main_run = bh.ParsedAgyRun("c7m", "SUCCESS", "自动亮度, 护眼模式", "", 8.0, 1, 1000, 100, 50, 0, 1100, fp_main_calls)
+        ev_m = bh.evaluate_task("T7_multi_step_settings_nav", fp_main_run, gt7)
+        assert ev_m.passed is True, f"Expected pass for main settings command {main_cmd!r}: {ev_m.checks}"
+
 
 def test_stream_json_dedup_out_of_order_and_evaluator_polarity_and_markdown_escape() -> None:
     bh = _load_bench_module()

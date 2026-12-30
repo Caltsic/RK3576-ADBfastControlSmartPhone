@@ -131,6 +131,10 @@ def test_fastpath_router_matches_and_respects_guard() -> None:
         with pytest.raises(GuardBlockedError):
             router.execute("打开安全设置")
 
+        # Parameterized settings (app_details requires package) fall through cleanly rather than raising ValueError (M2)
+        assert router.match("打开应用详情") is None
+        assert router.match("open app_details") is None
+
         r_miss = router.execute("帮我写一首关于春天的诗")
         assert r_miss.matched is False and r_miss.executed is False
 

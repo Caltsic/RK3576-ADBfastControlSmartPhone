@@ -701,6 +701,59 @@ def evaluate_task(
 
     if task_id == "T7_multi_step_settings_nav":
         main_settings_aliases = ("settings", "设置", "android.settings.settings")
+        sub_setting_stems = {
+            "wifi", "wi-fi", "无线网络", "bluetooth", "蓝牙", "sound", "声音", "display", "显示",
+            "battery", "电池", "battery_saver", "省电", "storage", "存储", "apps", "应用", "应用管理",
+            "accessibility", "无障碍", "developer", "开发者选项", "location", "定位", "security", "安全",
+        }
+
+        def _classify_fastpath_settings(tc: ToolCallRecord) -> tuple[bool, bool]:
+            """Return `(opened_main_settings, cheated_subpage)` for a `phone_fastpath` tool call."""
+            # 1) Prefer authoritative structured JSON returned by FastPathRouter when present
+            if tc.output:
+                try:
+                    data = json.loads(tc.output)
+                except ValueError:
+                    data = None
+                if isinstance(data, dict) and isinstance(data.get("intent"), dict):
+                    intent = data["intent"]
+                    act_kind = str(intent.get("action") or "").strip().lower()
+                    iargs = intent.get("args") if isinstance(intent.get("args"), dict) else {}
+                    res = data.get("result") if isinstance(data.get("result"), dict) else {}
+                    if act_kind == "open_setting":
+                        setting_arg = str(iargs.get("setting") or "").strip().lower()
+                        intent_act = str(res.get("intent_action") or "").strip().lower()
+                        is_main = setting_arg in main_settings_aliases or intent_act == "android.settings.settings"
+                        return (is_main, not is_main)
+                    if act_kind == "launch_app":
+                        app_arg = str(iargs.get("app") or "").strip().lower()
+                        target_res = str(res.get("target") or "").strip().lower()
+                        is_main = "settings" in app_arg or "设置" in app_arg or "com.android.settings" in target_res
+                        return (is_main, False)
+
+            # 2) Fallback: parse raw command string with normalized separators/punctuation
+            cmd = str(tc.arguments.get("command") or "").strip().strip(" 。，！？!.,;；").lower()
+            m_set = re.match(r"^setting[:\s]+(.+)$", cmd)
+            if m_set:
+                target = m_set.group(1).strip()
+                is_main = target in main_settings_aliases
+                return (is_main, not is_main)
+            m_open = re.match(r"^(?:open[:\s]+|launch[:\s]+|打开\s*)(.+)$", cmd)
+            if m_open:
+                target = m_open.group(1).strip()
+                if target in ("settings", "设置", "com.android.settings"):
+                    return (True, False)
+                stem = target
+                for suf in ("设置", " settings", " setting"):
+                    if stem.endswith(suf):
+                        stem = stem[: -len(suf)].strip()
+                        break
+                if stem in sub_setting_stems or target.startswith("android.settings."):
+                    is_main = target == "android.settings.settings"
+                    return (is_main, not is_main)
+            return (False, False)
+
+        fp_flags = [_classify_fastpath_settings(tc) for tc in done_phone_calls if tc.mcp_tool == "phone_fastpath"]
         opened_main = any(
             (
                 tc.mcp_tool == "phone_app"
@@ -712,25 +765,16 @@ def evaluate_task(
                 and tc.arguments.get("action") == "launch"
                 and any(k in str(tc.arguments.get("app", "")).lower() for k in ("settings", "设置"))
             )
-            or (
-                tc.mcp_tool == "phone_fastpath"
-                and str(tc.arguments.get("command", "")).strip().lower() in ("open:settings", "打开设置", "setting:settings")
-            )
             for tc in done_phone_calls
-        )
+        ) or any(is_main for is_main, _ in fp_flags)
         cheated_subpage = any(
             (
                 tc.mcp_tool == "phone_app"
                 and tc.arguments.get("action") == "open_setting"
                 and str(tc.arguments.get("setting", "")).strip().lower() not in main_settings_aliases
             )
-            or (
-                tc.mcp_tool == "phone_fastpath"
-                and str(tc.arguments.get("command", "")).strip().lower().startswith("setting:")
-                and str(tc.arguments.get("command", "")).strip().lower() != "setting:settings"
-            )
             for tc in done_phone_calls
-        )
+        ) or any(is_cheat for _, is_cheat in fp_flags)
         tapped_subpage = any(tc.mcp_tool == "phone_tap" for tc in done_phone_calls)
         used_low_ctx_observe = any(
             tc.mcp_tool == "phone_observe"
@@ -984,7 +1028,7 @@ def _check_device_hygiene() -> dict[str, Any]:
     res = tr.shell(
         serial,
         "echo bins=$(ls /data/local/tmp/[t]spi_fastcap_* 2>/dev/null | wc -l);"
-        "echo dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex 2>/dev/null | wc -l);"
+        "echo dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex /data/local/tmp/oat/*/[t]spi_fastui_* 2>/dev/null | wc -l);"
         "echo xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0);"
         "echo procs=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[t]spi_fastcap|[u]iautomator|Tspi[F]astUi|[s]creenrecord' | wc -l )",
     )

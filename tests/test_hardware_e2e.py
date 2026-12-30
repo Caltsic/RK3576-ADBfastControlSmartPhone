@@ -67,7 +67,7 @@ def test_e2e_observe_fastcap_and_cleanup(tmp_path: Path) -> None:
     res = tr.shell(
         serial,
         "echo bins=$(ls /data/local/tmp/[t]spi_fastcap_* 2>/dev/null | wc -l);"
-        "echo dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex 2>/dev/null | wc -l);"
+        "echo dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex /data/local/tmp/oat/*/[t]spi_fastui_* 2>/dev/null | wc -l);"
         "echo xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0)",
     )
     assert "bins=0" in res.stdout
@@ -223,7 +223,7 @@ def test_e2e_unlocked_shortcuts_chinese_input_and_zero_residue() -> None:
     res = tr.shell(
         serial,
         "echo bins=$(ls /data/local/tmp/[t]spi_fastcap_* 2>/dev/null | wc -l);"
-        "echo dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex 2>/dev/null | wc -l);"
+        "echo dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex /data/local/tmp/oat/*/[t]spi_fastui_* 2>/dev/null | wc -l);"
         "echo xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0)",
     )
     assert "bins=0" in res.stdout

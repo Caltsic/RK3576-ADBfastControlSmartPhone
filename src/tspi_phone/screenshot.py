@@ -171,8 +171,11 @@ class FastcapSession:
             return None
 
     def invalidate_remote(self) -> None:
-        """Clear cached remote path so the next capture can re-push after reboot/cleanup."""
+        """Remove and clear cached remote path so the next capture can re-push cleanly."""
+        old = self._remote_path
         self._remote_path = None
+        if old:
+            self._remove_remote_best_effort(old)
 
     def _remove_remote_best_effort(self, path: str) -> None:
         try:
