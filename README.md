@@ -130,7 +130,7 @@ with PhoneController(PhoneConfig()) as phone:
 
 - **Antigravity CLI (`agy`)**：
   ```bash
-  agy mcp add tspi_phone tspi-phone mcp
+  agy mcp add --env ADB_LOCAL_TRANSPORT_MAX_PORT=0 tspi_phone ~/.local/bin/tspi-phone mcp
   agy mcp list
   ```
 - **Codex (`~/.codex/config.toml`)**：

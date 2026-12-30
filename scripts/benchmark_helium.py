@@ -376,7 +376,7 @@ def parse_agy_stream_json(raw_stdout: str) -> ParsedAgyRun:
     )
 
 
-_CLAUSE_SPLIT_RE = re.compile(r"[,;.\n，；。、]")
+_CLAUSE_SPLIT_RE = re.compile(r"[,;.\n|/，；。、]")
 _NEG_STATE_RE = re.compile(
     r"\b(?:not\s+(?:on|enabled|active|connected|turned\s+on)|turned\s+off|off|disabled|false|inactive|disconnected)\b"
     r"|未开启|未打开|未连接|没有开启|没开启|没打开|已关闭|关闭|禁用"
@@ -386,13 +386,31 @@ _POS_STATE_RE = re.compile(
 )
 
 
-def _clause_polarity(clause: str) -> bool | None:
-    """Return False/True/None for a single clause, evaluating negated forms before positive ones."""
-    if _NEG_STATE_RE.search(clause):
-        return False
-    if _POS_STATE_RE.search(clause):
-        return True
-    return None
+def _clause_polarity(clause: str, *, prefer_last: bool = False) -> bool | None:
+    """Return False/True/None for a clause using span order while preserving negation precedence.
+
+    Positive matches strictly inside a negative match span (e.g. `"开启"` inside `"未开启"`,
+    `"enabled"` inside `"not enabled"`) are discarded so negation always wins for the same token,
+    while compound clauses like `"is on and bluetooth is off"` select the token closest to the subject.
+    """
+    neg_spans = [(m.start(), m.end()) for m in _NEG_STATE_RE.finditer(clause)]
+    pos_spans = [
+        (m.start(), m.end())
+        for m in _POS_STATE_RE.finditer(clause)
+        if not any(ns <= m.start() and m.end() <= ne for ns, ne in neg_spans)
+    ]
+    candidates: list[tuple[int, int, bool]] = [
+        (s, e, False) for s, e in neg_spans
+    ] + [
+        (s, e, True) for s, e in pos_spans
+    ]
+    if not candidates:
+        return None
+    if prefer_last:
+        # Closest to keyword on its right; break ties in favor of negation (False < True)
+        return max(candidates, key=lambda item: (item[1], not item[2]))[2]
+    # Earliest match right after keyword; break ties in favor of negation (False < True)
+    return min(candidates, key=lambda item: (item[0], item[2]))[2]
 
 
 def _status_polarity_matches(resp_low: str, keywords: tuple[str, ...], expected: bool | None) -> bool:
@@ -414,14 +432,14 @@ def _status_polarity_matches(resp_low: str, keywords: tuple[str, ...], expected:
         # Inspect clause immediately following keyword first (e.g. "Wi-Fi: off, Bluetooth: on")
         after_raw = resp_low[hi : min(len(resp_low), hi + 40)]
         after = _CLAUSE_SPLIT_RE.split(after_raw, maxsplit=1)[0]
-        after_pol = _clause_polarity(after)
+        after_pol = _clause_polarity(after, prefer_last=False)
         if after_pol is not None:
             if after_pol is expected:
                 return True
             continue
         before_raw = resp_low[max(0, lo - 32) : lo]
         before = _CLAUSE_SPLIT_RE.split(before_raw)[-1]
-        before_pol = _clause_polarity(before)
+        before_pol = _clause_polarity(before, prefer_last=True)
         if before_pol is expected:
             return True
     return False

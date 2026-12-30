@@ -409,6 +409,12 @@ def test_stream_json_dedup_out_of_order_and_evaluator_polarity_and_markdown_esca
         ("Wi-Fi 已开启，蓝牙已关闭。", True, False, True),
         ("已开启蓝牙，未开启Wi-Fi。", False, True, True),
         ("已开启蓝牙，未开启Wi-Fi。", True, True, False),
+        ("Wi-Fi is on and Bluetooth is off.", True, False, True),
+        ("Wi-Fi is on and Bluetooth is off.", False, False, False),
+        ("Wi-Fi: On | Bluetooth: Off", True, False, True),
+        ("Wi-Fi: On / Bluetooth: Off", True, False, True),
+        ("Wi-Fi 已开启但蓝牙未开启", True, False, True),
+        ("Wi-Fi 已开启但蓝牙未开启", False, False, False),
     ):
         low_txt = text.lower()
         got = bh._status_polarity_matches(low_txt, ("wi-fi", "wifi", "无线网络"), wifi_exp) and (
