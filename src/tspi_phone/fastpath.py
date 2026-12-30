@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
+from .system_ops import SETTING_ACTIONS
 from .tasks import CancellationToken, TaskController
 
 if TYPE_CHECKING:
@@ -229,6 +230,45 @@ class FastPathRouter:
         """Plug in a custom Stage-2 L0 matcher evaluated before built-in rules."""
         self._custom_matchers.append(matcher)
 
+    def _is_parameterized_setting(self, target: str) -> bool:
+        """True for settings requiring extra parameters (e.g. `app_details` needs `package`)."""
+        low = target.strip().lower()
+        if not low or low in self._aliases:
+            return False
+        candidates = [low]
+        for suffix in ("设置", " settings", " setting"):
+            if low.endswith(suffix):
+                stem = low[: -len(suffix)].strip()
+                if stem:
+                    candidates.append(stem)
+        return any(
+            SETTING_ACTIONS.get(c) == "android.settings.APPLICATION_DETAILS_SETTINGS"
+            or c == "android.settings.application_details_settings"
+            for c in candidates
+        )
+
+    def _match_open_setting_alias(self, target: str) -> str | None:
+        """Match natural setting targets like '蓝牙' / '蓝牙设置' / 'wifi settings' (excluding generic/parameterized ones)."""
+        low = target.strip().lower()
+        if not low or low in ("settings", "设置") or low in self._aliases:
+            return None
+
+        def _is_direct_sub_setting(key: str) -> bool:
+            action = SETTING_ACTIONS.get(key)
+            return action is not None and action not in (
+                "android.settings.SETTINGS",
+                "android.settings.APPLICATION_DETAILS_SETTINGS",
+            )
+
+        if _is_direct_sub_setting(low):
+            return low
+        for suffix in ("设置", " settings", " setting"):
+            if low.endswith(suffix):
+                stem = low[: -len(suffix)].strip()
+                if stem and _is_direct_sub_setting(stem):
+                    return stem
+        return None
+
     def match(self, command: str) -> FastPathIntent | None:
         """Deterministically match a command or short utterance to an L0 intent."""
         raw = (command or "").strip()
@@ -251,6 +291,8 @@ class FastPathRouter:
         if ms:
             setting_name = ms.group(1).strip()
             if setting_name:
+                if self._is_parameterized_setting(setting_name):
+                    return None
                 return FastPathIntent(
                     action="open_setting",
                     args={"setting": setting_name},
@@ -262,6 +304,16 @@ class FastPathRouter:
         if m:
             target = m.group(1).strip()
             if target:
+                if self._is_parameterized_setting(target):
+                    return None
+                setting_hit = self._match_open_setting_alias(target)
+                if setting_hit is not None:
+                    return FastPathIntent(
+                        action="open_setting",
+                        args={"setting": setting_hit},
+                        raw=raw,
+                        matched_rule="prefix:open_setting",
+                    )
                 pkg = self.resolve_app_alias(target)
                 return FastPathIntent(
                     action="launch_app",

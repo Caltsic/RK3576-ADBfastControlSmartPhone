@@ -52,6 +52,9 @@ if command -v gcc >/dev/null 2>&1; then
     python3 -c "from tspi_phone.screenshot import ensure_local_fastcap_binary; p = ensure_local_fastcap_binary(); print('fastcap:', p or 'unavailable')" || true
 fi
 
+# Pre-generate pure-Python zero-idle fastui DEX cache
+python3 -c "from tspi_phone.fastui_dex import ensure_local_fastui_dex; p = ensure_local_fastui_dex(); print('fastui:', p)" || true
+
 # Ensure ~/.local/bin is in PATH notice
 echo "Installed tspi-phone -> ${BIN_DIR}/tspi-phone (src: ${REPO_DIR}/src)"
 case ":${PATH}:" in

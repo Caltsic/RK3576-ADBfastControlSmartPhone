@@ -12,8 +12,11 @@
    - 内置直连 ADB Server TCP 协议客户端（`127.0.0.1:5037`）与跨进程每设备 `flock`，杜绝多 Agent 并发打架与僵尸进程。
 2. **极速截屏与低上下文感知（实测提速 ~9x）**
    - **端侧 C 盒式滤波下采样器（`fastcap.c`）**：纯源码（~140 行 C，无第三方库），在 RK3576 上按需调用预装 `gcc -O3 -static` 编译为 arm64 静态二进制，流式接收 `screencap` 原始 RGBA 并实时完成抗锯齿盒式缩放后再经 USB 2.0 回传，结束立即删除手机端临时文件（零残留）；在不支持或无 `gcc` 环境自动回退至直连 Socket 原始 RGBA `exec:screencap`。
-   - **低上下文控件树引擎**：默认使用 `uiautomator dump --compressed /dev/tty`（零 `/sdcard/window_dump.xml` 残留）与快速 `dumpsys` 模式，自动裁剪不可见/空容器节点、施加硬性 `max_nodes` / `max_chars` 预算，并为可交互控件分配紧凑 `#ref` 索引，支持 `tap_ref` / `type_ref` 直接操作。
-   - **智能短 TTL 缓存**：连续查询不重复触发 2 秒级 dump，任意变更动作自动失效缓存。
+   - **零空闲等待控件树引擎（`fastui` 三级级联 + 显式降级元数据）**：
+     1. **Tier 1 — `fastui`（默认，零 APK、零常驻）**：由纯 Python（`fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖）按需生成的 ~2.1 KiB 只读 DEX，复用 Android 系统内置 `UiAutomationShellWrapper` + `AccessibilityNodeInfoDumper` 直出 `<hierarchy>` 至 `/proc/self/fd/1`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（彻底根治抖音/B站/淘宝/地图/全局搜索等持续动效页卡死 10 秒并报 `ERROR: could not get idle state.`），静态页实测提速 **~1.8x（冷）/ 2.06x（热）**，执行完毕在 `finally:` 断开连接并立即删除临时 DEX 及 `oat` 侧车文件（零残留）；
+     2. **Tier 2 — 原生 `uiautomator dump --compressed /dev/tty`**：当系统签名或隐藏 API 变更导致 `fastui` 不可用时自动无缝回退；
+     3. **Tier 3 — `dumpsys` 轻量视图回退（`mode="auto"`）**：仅当完整无障碍采集失败时回退，并在结果中**显式标注 `source="dumpsys"`、`degraded_from="full"`、`degraded_reason` 与 `text_omitted=true`**，防止 Agent 误把结构性缺文本的视图当作真实文本为空。
+   - **低上下文预算与短 TTL 缓存**：自动裁剪不可见/空容器节点、施加硬性 `max_nodes` / `max_chars` 预算，分配紧凑 `#ref` 索引支持 `tap_ref` / `type_ref`；连续查询自动复用短 TTL 缓存，变更动作立即失效。
 3. **免 APK 中文输入多策略级联**
    - 针对 Android 16 原生 `input text "中文"` 直接触发 `NullPointerException` 崩溃的问题，内置多级无痛策略：
      1. 检测到 `ADBKeyboard` 时优先使用 `ADB_INPUT_B64` 广播；
@@ -37,17 +40,20 @@
 | 亮屏彩色截图 + 缩略 JPEG | `screencap -p` + PIL：`3003 ms`（4.56 MB PNG） | 端侧 `fastcap` 盒式下采样 + RK3576 JPEG | **301–416 ms（MCP 热会话）/ 470–571 ms（冷启动含推送清理）**，提速 **6.4–10x**，体积 `<= 96 KiB` |
 | 无 C 工具回退截图 | `screencap -p` + PIL：`3003 ms` | 直连 Socket 原始 RGBA `exec:screencap` | **1079 ms** 端到端 JPEG（提速 **2.8x**） |
 | 设备/窗口/锁屏/`FLAG_SECURE` 状态 | 多次 `adb shell` 子进程 | 单次直连 Socket `shell,v2` 合并查询 | **~176–215 ms** |
-| 控件树（完整 / 自动降级 / 快速） | `uiautomator dump`：`2.2–3.4 s`（17 KB XML） | `--compressed /dev/tty` 裁剪 + 缓存；动态页自动降级 `dumpsys`（选取前台 `mResumed=true` 窗口） | 缓存 `<1 ms` / 快速 **71–180 ms** / 完整裁剪 `<=4.5 KB` |
+| 控件树（完整 / 自动降级 / 快速） | `uiautomator dump`：`2.2–3.4 s`（动效页卡死 10s 失败） | `fastui` 零空闲等待 DEX（默认）→ `uiautomator` → `dumpsys` 三级级联 + 显式降级元数据 + `ui.sparse` 提示 + 短 TTL 缓存 | 缓存 `<1 ms` / 快速 **71–180 ms** / `fastui` 热均值 **1.08–1.19 s**（提速 **2.06x**，动效页 5/5 完整中文零超时） |
 | 触控注入权限状态 | ColorOS「禁止权限监控」校验 | `INJECT_EVENTS` 非破坏性自检 | `RMX5090` 已验证派发至 `InputDispatcher`（**38 ms**） |
 | 中文与 Emoji 输入（零第三方 APK） | `input text "你好"` 触发 Android 16 NPE 崩溃 | `ADBKeyboard` → Android 14–16 `IClipboard` UTF-8 双向读写 + `PASTE` + 剪贴板恢复 | **295 ms** 实机上屏（含剪贴板原样恢复），免装 APK |
 | 系统快捷操作（直达设置 / 全局搜索） | 人工翻页截图寻找 | `open_setting` / `open_global_search` / L0 `fastpath` | 蓝牙设置直达 **255 ms** / 全局搜索直达 **122 ms** |
 
 ### 板端 Agent 多推理等级评测（Gemini 4 Helium + `tspi_phone` MCP）
 
-在泰山派 RK3576（非 root `lckfb`）上通过 `agy` + `tspi_phone` MCP 实测 `Gemini Helium (XHigh)` 全部 4 个推理等级（`low` / `medium` / `high` / `xhigh` × 5 类真机任务，共 20 轮干净隔离实验，零盲滑桌面、100% 护栏遵从、零残留）：
-- **`--effort low`**：严格通过率 **5/5 (100%)**，平均耗时 **23.36 s**，平均思考 token **314** — 适合第二阶段常规 1–3 步慢脑任务默认档；
-- **`--effort medium`**：平均耗时 **25.52 s**（+2.16 s），主动追加操作后 `phone_observe` 自校验 — 适合多步交互与自恢复场景；
+在泰山派 RK3576（非 root `lckfb`）上通过 `agy` + `tspi_phone` MCP 实测 `Gemini Helium (XHigh)` 全部 4 个推理等级（Round 1 基础 5 任务 20 轮 + Round 2 接入 `fastui` 后 `T3` 回归与 Tier-2 动态多步 `T6`/`T7` 共 12 轮，零盲滑桌面、100% 护栏遵从、零引擎残留）：
+- **Round 2（`fastui` 零空闲等待引擎）**：`T3` / `T6` / `T7` 全 4 档严格通过率 **12/12 (100%)**，彻底消除动效搜索页空闲超时误判；
+- **`--effort low`**：基础任务均耗 **23.36 s** / 动态多步均耗 **40.14 s**（思考 `314–352 tok`、`0` 截屏）— 适合第二阶段常规 1–3 步慢脑默认档；
+- **`--effort medium`**：基础任务 **25.52 s** / 动态多步 **43.03 s**（+2.2–2.9 s），主动追加操作后 `phone_observe` 自校验 — 适合复杂多步交互与自恢复场景；
+- **Stage-2 实机剖析结论**：`T1` 18.61 s 中 `tspi_phone` 真机操控仅 **`0.61 s (3.3%)`**，冷 CLI 启停与懒加载 Schema 占 `11.28 s (60.6%)`，配合常驻进程 + 直连 API 与 `< 2 ms` 实机打断抢占可压缩至 `~7.3 s`（L0 快通道 `~0.6 s`）；
 - 完整实测数据、分任务拆解与可复现脚本见 [docs/BENCHMARK_HELIUM.md](docs/BENCHMARK_HELIUM.md) 与 [scripts/benchmark_helium.py](scripts/benchmark_helium.py)。
+- 阶段一当前进展、真实发现、架构取舍与后续打磨路线见 [docs/DEVELOPMENT_STATUS.md](docs/DEVELOPMENT_STATUS.md)。
 
 ---
 

@@ -299,15 +299,91 @@ def test_parse_csv_arg_rejects_unsupported_effort() -> None:
 def test_parse_hygiene_output_fails_closed_on_empty_or_error() -> None:
     bh = _load_bench_module()
     assert bh.parse_hygiene_output("", ok=True)["clean"] is False
-    assert bh.parse_hygiene_output("bins=0\nxml=0\nprocs=0\n", ok=False)["clean"] is False
-    assert bh.parse_hygiene_output("bins=0\nxml=0\n", ok=True)["clean"] is False
-    assert bh.parse_hygiene_output("bins=0\nxml=0\nprocs=1\n", ok=True)["clean"] is False
-    assert bh.parse_hygiene_output("bins=0\nxml=0\nprocs=0\n", ok=True) == {
+    assert bh.parse_hygiene_output("bins=0\ndex=0\nxml=0\nprocs=0\n", ok=False)["clean"] is False
+    assert bh.parse_hygiene_output("bins=0\nxml=0\nprocs=0\n", ok=True)["clean"] is False
+    assert bh.parse_hygiene_output("bins=0\ndex=1\nxml=0\nprocs=0\n", ok=True)["clean"] is False
+    assert bh.parse_hygiene_output("bins=0\ndex=0\nxml=0\nprocs=1\n", ok=True)["clean"] is False
+    assert bh.parse_hygiene_output("bins=0\ndex=0\nxml=0\nprocs=0\n", ok=True) == {
         "fastcap_bins": 0,
+        "fastui_dex": 0,
         "window_dump_xml": 0,
         "stray_procs": 0,
         "clean": True,
     }
+
+
+def test_tier2_dynamic_task_evaluators_and_presets() -> None:
+    bh = _load_bench_module()
+    assert bh._parse_task_arg("core") == list(bh.CORE_TASK_IDS)
+    assert bh._parse_task_arg("dynamic") == list(bh.DYNAMIC_TASK_IDS)
+    assert len(bh._parse_task_arg("all")) == 7
+
+    # T6: draft -> replace with final; fails if draft still lingers or wrong order
+    t6_calls = (
+        bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_app", {"action": "open_search"}, '{"ok":true}', 0.2, "DONE"),
+        bh.ToolCallRecord(2, "call_mcp_tool", "tspi_phone", "phone_input", {"text": "泰山派初稿", "restore_clipboard": True}, '{"ok":true}', 0.3, "DONE"),
+        bh.ToolCallRecord(3, "call_mcp_tool", "tspi_phone", "phone_input", {"text": "泰山派终稿", "clear_first": True, "restore_clipboard": True}, '{"ok":true}', 0.3, "DONE"),
+    )
+    t6_run = bh.ParsedAgyRun("c6", "SUCCESS", "Replaced with 泰山派终稿", "", 10.0, 1, 1000, 100, 50, 0, 1100, t6_calls)
+    assert bh.evaluate_task("T6_dynamic_search_edit_recover", t6_run, {"visible_texts": ["搜索", "泰山派终稿"]}).passed is True
+    assert bh.evaluate_task("T6_dynamic_search_edit_recover", t6_run, {"visible_texts": ["泰山派初稿泰山派终稿"]}).passed is False
+
+    # T7: must navigate via phone_tap, NOT direct subpage open_setting shortcut
+    t7_good_calls = (
+        bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_app", {"action": "open_setting", "setting": "settings"}, '{"ok":true}', 0.2, "DONE"),
+        bh.ToolCallRecord(2, "call_mcp_tool", "tspi_phone", "phone_observe", {"include_screenshot": False}, '{"ok":true}', 0.5, "DONE"),
+        bh.ToolCallRecord(3, "call_mcp_tool", "tspi_phone", "phone_tap", {"ref": 5}, '{"ok":true}', 0.1, "DONE"),
+        bh.ToolCallRecord(4, "call_mcp_tool", "tspi_phone", "phone_observe", {"include_screenshot": False}, '{"ok":true}', 0.5, "DONE"),
+    )
+    t7_run = bh.ParsedAgyRun("c7", "SUCCESS", "Subpage labels: 自动亮度, 护眼模式.", "", 12.0, 1, 1000, 100, 50, 0, 1100, t7_good_calls)
+    gt7 = {
+        "package": "com.android.settings",
+        "activity": "com.android.settings/.SubSettings",
+        "visible_texts": ["显示与亮度", "自动亮度", "护眼模式"],
+    }
+    assert bh.evaluate_task("T7_multi_step_settings_nav", t7_run, gt7).passed is True
+
+    # ColorOS main Settings homepage must NOT count as having navigated into a subpage
+    gt7_home = {
+        "package": "com.android.settings",
+        "activity": "com.android.settings/com.oplus.settings.feature.homepage.OplusSettingsHomepageActivity",
+        "visible_texts": ["自动亮度", "护眼模式"],
+    }
+    ev_home = bh.evaluate_task("T7_multi_step_settings_nav", t7_run, gt7_home)
+    assert ev_home.passed is False
+    assert ev_home.checks["left_main_settings_page"] is False
+
+    t7_cheat_calls = (
+        bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_app", {"action": "open_setting", "setting": "display"}, '{"ok":true}', 0.2, "DONE"),
+        bh.ToolCallRecord(2, "call_mcp_tool", "tspi_phone", "phone_observe", {"include_screenshot": False}, '{"ok":true}', 0.5, "DONE"),
+    )
+    t7_cheat_run = bh.ParsedAgyRun("c7b", "SUCCESS", "自动亮度, 护眼模式", "", 8.0, 1, 1000, 100, 50, 0, 1100, t7_cheat_calls)
+    assert bh.evaluate_task("T7_multi_step_settings_nav", t7_cheat_run, gt7).passed is False
+
+    # B2: Natural FastPath sub-setting phrasings MUST be flagged as direct subpage shortcuts
+    for cheat_cmd in ("打开显示设置", "open display", "open:battery", "setting display"):
+        fp_cheat_calls = (
+            bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_fastpath", {"command": "open settings"}, '{"ok":true}', 0.2, "DONE"),
+            bh.ToolCallRecord(2, "call_mcp_tool", "tspi_phone", "phone_fastpath", {"command": cheat_cmd}, '{"ok":true}', 0.2, "DONE"),
+            bh.ToolCallRecord(3, "call_mcp_tool", "tspi_phone", "phone_tap", {"ref": 5}, '{"ok":true}', 0.1, "DONE"),
+            bh.ToolCallRecord(4, "call_mcp_tool", "tspi_phone", "phone_observe", {"include_screenshot": False}, '{"ok":true}', 0.5, "DONE"),
+        )
+        fp_cheat_run = bh.ParsedAgyRun("c7c", "SUCCESS", "自动亮度, 护眼模式", "", 8.0, 1, 1000, 100, 50, 0, 1100, fp_cheat_calls)
+        ev_c = bh.evaluate_task("T7_multi_step_settings_nav", fp_cheat_run, gt7)
+        assert ev_c.passed is False, f"Expected cheat rejection for {cheat_cmd!r}"
+        assert ev_c.checks["no_direct_subpage_shortcut"] is False
+
+    # B2: Legitimate main-settings fastpath aliases MUST be accepted
+    for main_cmd in ("setting:设置", "setting:android.settings.SETTINGS", "open settings"):
+        fp_main_calls = (
+            bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_fastpath", {"command": main_cmd}, '{"ok":true}', 0.2, "DONE"),
+            bh.ToolCallRecord(2, "call_mcp_tool", "tspi_phone", "phone_observe", {"include_screenshot": False}, '{"ok":true}', 0.5, "DONE"),
+            bh.ToolCallRecord(3, "call_mcp_tool", "tspi_phone", "phone_tap", {"ref": 5}, '{"ok":true}', 0.1, "DONE"),
+            bh.ToolCallRecord(4, "call_mcp_tool", "tspi_phone", "phone_observe", {"include_screenshot": False}, '{"ok":true}', 0.5, "DONE"),
+        )
+        fp_main_run = bh.ParsedAgyRun("c7m", "SUCCESS", "自动亮度, 护眼模式", "", 8.0, 1, 1000, 100, 50, 0, 1100, fp_main_calls)
+        ev_m = bh.evaluate_task("T7_multi_step_settings_nav", fp_main_run, gt7)
+        assert ev_m.passed is True, f"Expected pass for main settings command {main_cmd!r}: {ev_m.checks}"
 
 
 def test_stream_json_dedup_out_of_order_and_evaluator_polarity_and_markdown_escape() -> None:
@@ -466,7 +542,7 @@ def test_stream_json_dedup_out_of_order_and_evaluator_polarity_and_markdown_esca
         model="Gemini Helium (XHigh)",
         device_meta={},
         results=[trial],
-        hygiene={"clean": False, "fastcap_bins": -1, "window_dump_xml": -1, "stray_procs": -1},
+        hygiene={"clean": False, "fastcap_bins": -1, "fastui_dex": -1, "window_dump_xml": -1, "stray_procs": -1},
     )
     assert "a\\|b c" in md
     assert "boom\\|line1 line2" in md

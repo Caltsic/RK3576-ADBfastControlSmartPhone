@@ -18,7 +18,7 @@ from typing import Any
 
 from .config import ScreenshotConfig, get_cache_dir, get_runtime_dir
 from .discovery import PhoneCapabilities
-from .exceptions import AdbTransportError
+from .exceptions import AdbTransportError, TaskCancelledError
 from .transport import AdbTransport, CancelLike
 
 try:
@@ -144,6 +144,8 @@ class FastcapSession:
             return self._remote_path
         if self._failed:
             return None
+        if cancel_token is not None:
+            cancel_token.check()
         if caps is not None and caps.abi and not caps.is_arm64:
             self._failed = True
             return None
@@ -162,10 +164,25 @@ class FastcapSession:
                 return None
             self._remote_path = remote
             return remote
+        except TaskCancelledError:
+            self._remove_remote_best_effort(remote)
+            raise
         except Exception:
             self._remove_remote_best_effort(remote)
             self._failed = True
             return None
+
+    def mark_failed(self) -> None:
+        """Disable `fastcap` for the rest of this session and remove its remote binary immediately."""
+        self._failed = True
+        self.cleanup()
+
+    def invalidate_remote(self) -> None:
+        """Remove and clear cached remote path so the next capture can re-push cleanly."""
+        old = self._remote_path
+        self._remote_path = None
+        if old:
+            self._remove_remote_best_effort(old)
 
     def _remove_remote_best_effort(self, path: str) -> None:
         try:
@@ -307,23 +324,35 @@ def capture_screenshot(
         and fastcap_session is not None
         and (cfg.max_width > 0 or cfg.image_format == "jpeg")
     ):
-        remote_bin = fastcap_session.ensure_ready(capabilities, cancel_token=cancel_token)
-        if remote_bin:
+        for attempt in range(2):
+            remote_bin = fastcap_session.ensure_ready(capabilities, cancel_token=cancel_token)
+            if not remote_bin:
+                break
             try:
                 target_w = cfg.max_width if cfg.max_width > 0 else 0
                 stream = transport.exec_bytes(
                     serial,
-                    f"screencap | {remote_bin} {target_w} {hdr_bytes}",
+                    f"if [ -x {remote_bin} ]; then screencap | {remote_bin} {target_w} {hdr_bytes}; else echo TSPI_FASTCAP_MISSING; fi",
                     timeout_sec=15.0,
                     cancel_token=cancel_token,
                 )
+                if stream.strip() == b"TSPI_FASTCAP_MISSING":
+                    fastcap_session.invalidate_remote()
+                    if attempt == 0:
+                        continue
+                    fastcap_session.mark_failed()
+                    break
                 im, w_out, h_out = _decode_fastcap_rgb(stream)
                 if orig_w == 0 or orig_h == 0:
                     orig_w, orig_h = w_out, h_out
                 method = "fastcap"
+                break
             except AdbTransportError:
+                if cancel_token is not None:
+                    cancel_token.check()
                 # Fall through cleanly to raw RGBA / PNG fallback
                 im = None
+                break
 
     # Path 2: Direct-socket raw RGBA (`exec:screencap`) — ~2.8x faster than PNG on colorful screens
     if im is None and cfg.prefer_raw_fallback and Image is not None:
@@ -340,6 +369,8 @@ def capture_screenshot(
                 im = im.resize((cfg.max_width, nh), Image.Resampling.BILINEAR)
             method = "raw_rgba"
         except AdbTransportError as raw_err:
+            if cancel_token is not None:
+                cancel_token.check()
             if raw_err.details.get("flag_secure_suspected"):
                 raise
             im = None

@@ -52,6 +52,24 @@ def test_task_controller_preemption_and_events() -> None:
     assert t2.is_cancelled is True
     kinds = [e.kind for e in events]
     assert kinds == ["started", "cancelled", "started", "cancelled"]
+    assert [e.name for e in events] == ["step_a", "step_a", "step_b", "step_b"]
+
+    # run_task preempted by another task emits strictly ONE terminal cancelled event with real name
+    events.clear()
+    with pytest.raises(TaskCancelledError):
+        with tc.run_task("voice_long_flow") as tok_a:
+            tok_b = tc.begin_task("barge_in_flow", preempt_current=True)
+            assert tok_a.is_cancelled is True
+            tok_a.check()
+    tc.finish_task(tok_b, status="completed")
+    a_terms = [e for e in events if e.task_id == tok_a.task_id and e.kind != "started"]
+    assert len(a_terms) == 1
+    assert a_terms[0].kind == "cancelled"
+    assert a_terms[0].name == "voice_long_flow"
+    b_terms = [e for e in events if e.task_id == tok_b.task_id and e.kind != "started"]
+    assert len(b_terms) == 1
+    assert b_terms[0].kind == "completed"
+    assert b_terms[0].name == "barge_in_flow"
 
 
 def test_fastpath_router_matches_and_respects_guard() -> None:
@@ -100,6 +118,22 @@ def test_fastpath_router_matches_and_respects_guard() -> None:
 
         r_open = router.execute("打开设置")
         assert r_open.executed is True and "com.android.settings" in r_open.result["target"]
+
+        # Natural Chinese/English sub-settings route directly to open_setting (not broken launch_app)
+        r_bt = router.execute("打开蓝牙设置")
+        assert r_bt.executed is True and r_bt.intent is not None and r_bt.intent.action == "open_setting"
+        assert r_bt.result["intent_action"] == "android.settings.BLUETOOTH_SETTINGS"
+
+        r_wifi = router.execute("open wifi")
+        assert r_wifi.executed is True and r_wifi.result["intent_action"] == "android.settings.WIFI_SETTINGS"
+
+        # Sensitive sub-settings via natural phrasing MUST still be blocked by ActionGuard
+        with pytest.raises(GuardBlockedError):
+            router.execute("打开安全设置")
+
+        # Parameterized settings (app_details requires package) fall through cleanly rather than raising ValueError (M2)
+        assert router.match("打开应用详情") is None
+        assert router.match("open app_details") is None
 
         r_miss = router.execute("帮我写一首关于春天的诗")
         assert r_miss.matched is False and r_miss.executed is False
