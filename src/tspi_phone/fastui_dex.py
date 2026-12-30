@@ -767,6 +767,8 @@ class FastUiSession:
             return self._remote_path
         if self._failed:
             return None
+        if cancel_token is not None:
+            cancel_token.check()
         try:
             local_dex = ensure_local_fastui_dex(self._cache_dir)
         except OSError:

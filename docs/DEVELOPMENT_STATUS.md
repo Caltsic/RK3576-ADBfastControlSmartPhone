@@ -49,7 +49,7 @@ We are intentionally slowing down to fix these root causes cleanly before starti
 1. **PR #3 (Active) — Dynamic-Screen Zero-Idle UI Engine (`fastui`) + Explicit Degradation + Upgraded Benchmark**:
    - **Zero-APK, Zero-Idle `fastui` (`src/tspi_phone/fastui_dex.py`)**: Pure-Python stdlib DEX 035 generator (~2.1 KiB, zero `javac`/`d8`/SDK dependency, zero prebuilt blobs in git, zero APK installed on phone). Pushed transiently with `chmod 444` (Android 14–16 read-only DEX rule) and deleted unconditionally on `close()`/`atexit`/idle timeout. Invokes `UiAutomationShellWrapper` + `AccessibilityNodeInfoDumper` directly via `app_process /system/bin TspiFastUi` **without `waitForIdle(1000, 10000)`**, streaming XML directly to `/proc/self/fd/1` (zero `/sdcard/window_dump.xml`).
    - **3-Tier Perception Cascade & Explicit Degradation Metadata (`src/tspi_phone/ui_tree.py`, `controller.py`)**:
-     1. `fastui` (zero-idle full accessibility XML, ~2.6× faster cold, immune to animation idle timeouts);
+     1. `fastui` (zero-idle full accessibility XML, ~1.8× faster cold / 2.06× faster warm on static screens, immune to animation idle timeouts);
      2. Stock `uiautomator dump --compressed /dev/tty` (automatic fallback if `fastui` unavailable);
      3. `dumpsys activity top` (`mode="fast"`) with explicit `source`, `degraded_from`, `degraded_reason`, and `text_omitted: true` fields in `phone_observe` output so Agents never confuse text-omitted fallback with empty UI.
    - **Updated Zero-Residue Audit**: Extend both `tspi-phone doctor` and `scripts/benchmark_helium.py` to audit `tspi_fastui_*.dex` and `TspiFastUi` processes (fail-closed).
@@ -118,4 +118,4 @@ Once `RMX5090` was unlocked, all unlocked real-device gates passed cleanly as no
 
 ## 5. Remaining Gate Before PR #3 Merge
 
-All local unit tests (`44 passed, 6 skipped`) and unlocked real-device hardware gates are now verified; only the mandatory **Dual-Thread Gemini 4 Neon PR Audit** (`Reviewer 1` -> `Reviewer 2` -> `Reviewer 1` Squash merge) remains for PR #3.
+All local unit tests (`46 passed, 6 skipped`) and unlocked real-device hardware gates are now verified; only the mandatory **Dual-Thread Gemini 4 Neon PR Audit** (`Reviewer 1` -> `Reviewer 2` -> `Reviewer 1` Squash merge) remains for PR #3.

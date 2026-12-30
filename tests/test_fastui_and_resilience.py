@@ -388,3 +388,100 @@ def test_fastui_retry_timeout_double_missing_truncated_stderr_and_strict_max_cha
     assert compact_256["count"] == 0
     assert compact_256["truncated"] is True
     assert compact_256["omitted"] == 1
+
+
+def test_r2_fastcap_double_missing_precancelled_ensure_ready_and_doctor_warm_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import struct
+    from tspi_phone.screenshot import FastcapSession, capture_screenshot
+
+    fake_bin = tmp_path / "fastcap-fake"
+    fake_bin.write_bytes(b"ELF")
+    build_calls: list[str] = []
+
+    def _tracked_fastcap_bin(cache_dir=None):
+        build_calls.append("fastcap")
+        return fake_bin
+
+    monkeypatch.setattr("tspi_phone.screenshot.ensure_local_fastcap_binary", _tracked_fastcap_bin)
+
+    # R2-M3: Pre-cancelled cancel_token fails before local prep or ADB I/O in both sessions
+    cancelled = CancellationToken()
+    cancelled.cancel("already_cancelled")
+    tr_pre = _FakeFastUiTransport()
+    sess_fc = FastcapSession(tr_pre, "3B157Q00CAX00000", cache_dir=str(tmp_path))
+    with pytest.raises(TaskCancelledError):
+        sess_fc.ensure_ready(cancel_token=cancelled)
+    assert build_calls == []
+    assert tr_pre.pushed == []
+    assert tr_pre.shell_cmds == []
+
+    sess_fu = FastUiSession(tr_pre, "3B157Q00CAX00000", cache_dir=str(tmp_path / "unused_dex_dir"))
+    with pytest.raises(TaskCancelledError):
+        sess_fu.ensure_ready(cancel_token=cancelled)
+    assert not (tmp_path / "unused_dex_dir").exists()
+    assert tr_pre.pushed == []
+    assert tr_pre.shell_cmds == []
+
+    # R2-M1: Repeated TSPI_FASTCAP_MISSING cleans up 2nd binary, disables fastcap for session, falls back to raw RGBA
+    class _DoubleMissingFastcapTransport(_FakeFastUiTransport):
+        def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+            if "TSPI_FASTCAP_MISSING" in shell_cmd:
+                return b"TSPI_FASTCAP_MISSING\n"
+            if shell_cmd == "screencap":
+                # Valid 2x2 RGBA raw screencap: 16-byte header + 16 RGBA bytes
+                return struct.pack("<IIII", 2, 2, 1, 0) + (b"\x10\x20\x30\xff" * 4)
+            raise AssertionError(f"Unexpected exec_bytes: {shell_cmd}")
+
+    tr_dmf = _DoubleMissingFastcapTransport()
+    sess_dmf = FastcapSession(tr_dmf, "3B157Q00CAX00000", cache_dir=str(tmp_path))
+    shot = capture_screenshot(
+        tr_dmf,
+        "3B157Q00CAX00000",
+        output_path=str(tmp_path / "fallback.jpg"),
+        fastcap_session=sess_dmf,
+    )
+    assert shot.method == "raw_rgba"
+    assert sess_dmf._failed is True
+    assert sess_dmf.remote_path is None
+    assert len(tr_dmf.pushed) == 2
+    assert sum(1 for c in tr_dmf.shell_cmds if c.startswith("rm -f /data/local/tmp/tspi_fastcap_")) == 2
+
+    # R2-M2: doctor(run_screenshot_test=False) cleans warm fastcap binary BEFORE running hygiene check
+    class _WarmDoctorTransport(_FakeFastUiTransport):
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            self.shell_cmds.append(shell_cmd)
+            if "tmp_bins=" in shell_cmd:
+                return ShellResult(
+                    "tmp_bins=0\ntmp_dex=0\nwin_xml=0\nstray_procs=0\next_sr=1\n",
+                    "",
+                    0,
+                    2.0,
+                )
+            if "===WM===" in shell_cmd:
+                return ShellResult(
+                    "===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
+                    "===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{1 u0 com.android.launcher/.Launcher}\n"
+                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.android.launcher/com.android.launcher.Launcher}\n",
+                    "",
+                    0,
+                    2.0,
+                )
+            return ShellResult("", "", 0, 1.0)
+
+    tr_doc = _WarmDoctorTransport()
+    cfg_doc = PhoneConfig(
+        serial="3B157Q00CAX00000",
+        runtime_dir=str(tmp_path / "r_doc"),
+        cache_dir=str(tmp_path / "c_doc"),
+    )
+    with PhoneController(cfg_doc, transport=tr_doc) as ctrl_doc:
+        assert ctrl_doc._fastcap is not None
+        ctrl_doc._fastcap._remote_path = "/data/local/tmp/tspi_fastcap_999_deadbeef"
+        doc = ctrl_doc.doctor(run_screenshot_test=False)
+        assert doc["hygiene"]["clean"] is True
+        assert doc["hygiene"]["external_screenrecord_processes"] == 1
+        rm_idx = next(i for i, c in enumerate(tr_doc.shell_cmds) if "rm -f /data/local/tmp/tspi_fastcap_999_deadbeef" in c)
+        hyg_idx = next(i for i, c in enumerate(tr_doc.shell_cmds) if "tmp_bins=" in c)
+        assert rm_idx < hyg_idx

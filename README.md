@@ -13,7 +13,7 @@
 2. **极速截屏与低上下文感知（实测提速 ~9x）**
    - **端侧 C 盒式滤波下采样器（`fastcap.c`）**：纯源码（~140 行 C，无第三方库），在 RK3576 上按需调用预装 `gcc -O3 -static` 编译为 arm64 静态二进制，流式接收 `screencap` 原始 RGBA 并实时完成抗锯齿盒式缩放后再经 USB 2.0 回传，结束立即删除手机端临时文件（零残留）；在不支持或无 `gcc` 环境自动回退至直连 Socket 原始 RGBA `exec:screencap`。
    - **零空闲等待控件树引擎（`fastui` 三级级联 + 显式降级元数据）**：
-     1. **Tier 1 — `fastui`（默认，零 APK、零常驻）**：由纯 Python（`fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖）按需生成的 ~2.1 KiB 只读 DEX，复用 Android 系统内置 `UiAutomationShellWrapper` + `AccessibilityNodeInfoDumper` 直出 `<hierarchy>` 至 `/proc/self/fd/1`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（彻底根治抖音/B站/淘宝/地图/全局搜索等持续动效页卡死 10 秒并报 `ERROR: could not get idle state.`），冷启动实测提速 **~2.6x**，执行完毕在 `finally:` 断开连接并立即删除临时 DEX（零残留）；
+     1. **Tier 1 — `fastui`（默认，零 APK、零常驻）**：由纯 Python（`fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖）按需生成的 ~2.1 KiB 只读 DEX，复用 Android 系统内置 `UiAutomationShellWrapper` + `AccessibilityNodeInfoDumper` 直出 `<hierarchy>` 至 `/proc/self/fd/1`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（彻底根治抖音/B站/淘宝/地图/全局搜索等持续动效页卡死 10 秒并报 `ERROR: could not get idle state.`），静态页实测提速 **~1.8x（冷）/ 2.06x（热）**，执行完毕在 `finally:` 断开连接并立即删除临时 DEX 及 `oat` 侧车文件（零残留）；
      2. **Tier 2 — 原生 `uiautomator dump --compressed /dev/tty`**：当系统签名或隐藏 API 变更导致 `fastui` 不可用时自动无缝回退；
      3. **Tier 3 — `dumpsys` 轻量视图回退（`mode="auto"`）**：仅当完整无障碍采集失败时回退，并在结果中**显式标注 `source="dumpsys"`、`degraded_from="full"`、`degraded_reason` 与 `text_omitted=true`**，防止 Agent 误把结构性缺文本的视图当作真实文本为空。
    - **低上下文预算与短 TTL 缓存**：自动裁剪不可见/空容器节点、施加硬性 `max_nodes` / `max_chars` 预算，分配紧凑 `#ref` 索引支持 `tap_ref` / `type_ref`；连续查询自动复用短 TTL 缓存，变更动作立即失效。

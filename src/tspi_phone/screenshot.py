@@ -144,6 +144,8 @@ class FastcapSession:
             return self._remote_path
         if self._failed:
             return None
+        if cancel_token is not None:
+            cancel_token.check()
         if caps is not None and caps.abi and not caps.is_arm64:
             self._failed = True
             return None
@@ -169,6 +171,11 @@ class FastcapSession:
             self._remove_remote_best_effort(remote)
             self._failed = True
             return None
+
+    def mark_failed(self) -> None:
+        """Disable `fastcap` for the rest of this session and remove its remote binary immediately."""
+        self._failed = True
+        self.cleanup()
 
     def invalidate_remote(self) -> None:
         """Remove and clear cached remote path so the next capture can re-push cleanly."""
@@ -329,9 +336,12 @@ def capture_screenshot(
                     timeout_sec=15.0,
                     cancel_token=cancel_token,
                 )
-                if stream.strip() == b"TSPI_FASTCAP_MISSING" and attempt == 0:
+                if stream.strip() == b"TSPI_FASTCAP_MISSING":
                     fastcap_session.invalidate_remote()
-                    continue
+                    if attempt == 0:
+                        continue
+                    fastcap_session.mark_failed()
+                    break
                 im, w_out, h_out = _decode_fastcap_rgb(stream)
                 if orig_w == 0 or orig_h == 0:
                     orig_w, orig_h = w_out, h_out

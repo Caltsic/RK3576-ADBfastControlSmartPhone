@@ -1349,19 +1349,23 @@ class PhoneController:
                     shot_info = {"ok": False, "error": str(exc)}
                 finally:
                     tmp_shot.unlink(missing_ok=True)
-                    if self._fastcap is not None:
-                        self._fastcap.cleanup()
 
+            # Always clean up any warm session artifacts before hygiene audit (even if run_screenshot_test=False)
+            if self._fastcap is not None:
+                self._fastcap.cleanup()
             if self._fastui is not None:
                 self._fastui.cleanup()
 
-            # Zero-residue audit on device (fail-closed; bracket globs avoid sh -c self-match)
+            # Zero-residue audit on device (fail-closed; bracket globs avoid sh -c self-match).
+            # `stray_procs` gates `hygiene.clean` on engine-owned processes; external `screenrecord`
+            # processes (never spawned by tspi_phone) are surfaced separately for observability.
             hygiene_res = self.transport.shell(
                 serial,
                 "echo tmp_bins=$(ls /data/local/tmp/[t]spi_fastcap_* 2>/dev/null | wc -l);"
                 "echo tmp_dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex /data/local/tmp/oat/*/[t]spi_fastui_* 2>/dev/null | wc -l);"
                 "echo win_xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0);"
-                "echo stray_procs=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[t]spi_fastcap|[u]iautomator|Tspi[F]astUi' | wc -l )",
+                "echo stray_procs=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[t]spi_fastcap|[u]iautomator|Tspi[F]astUi' | wc -l );"
+                "echo ext_sr=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[s]creenrecord' | wc -l )",
                 timeout_sec=6.0,
                 cancel_token=cancel_token,
             )
@@ -1370,6 +1374,7 @@ class PhoneController:
         leftover_dex = -1
         leftover_xml = -1
         stray_procs = -1
+        ext_screenrecord = -1
         for line in hygiene_res.stdout.splitlines():
             if line.startswith("tmp_bins="):
                 try:
@@ -1391,6 +1396,11 @@ class PhoneController:
                     stray_procs = int(line.split("=", 1)[1].strip())
                 except ValueError:
                     stray_procs = -1
+            elif line.startswith("ext_sr="):
+                try:
+                    ext_screenrecord = int(line.split("=", 1)[1].strip())
+                except ValueError:
+                    ext_screenrecord = -1
 
         hygiene_clean = (
             hygiene_res.ok
@@ -1434,6 +1444,7 @@ class PhoneController:
                 "leftover_fastui_dex": leftover_dex,
                 "leftover_window_dump_xml": leftover_xml,
                 "stray_engine_processes": stray_procs,
+                "external_screenrecord_processes": ext_screenrecord,
                 "clean": hygiene_clean,
             },
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
