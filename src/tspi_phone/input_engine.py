@@ -1,0 +1,483 @@
+"""Touch, gesture, key injection, and zero-APK Chinese/Unicode text input engine."""
+
+from __future__ import annotations
+
+import base64
+import re
+import shlex
+import struct
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from .discovery import PhoneCapabilities
+from .exceptions import AdbTransportError, DeviceLockedError, PermissionMonitorError
+from .state import ScreenState
+from .transport import AdbTransport, CancelLike, ShellResult
+
+# Safe single-token ASCII characters accepted directly by Android `input text` without IME/quoting hazards
+_SAFE_ASCII_RE = re.compile(r"^[A-Za-z0-9._:@/+-]+$")
+
+KEY_ALIASES: dict[str, str] = {
+    "home": "KEYCODE_HOME",
+    "back": "KEYCODE_BACK",
+    "recents": "KEYCODE_APP_SWITCH",
+    "overview": "KEYCODE_APP_SWITCH",
+    "app_switch": "KEYCODE_APP_SWITCH",
+    "enter": "KEYCODE_ENTER",
+    "return": "KEYCODE_ENTER",
+    "del": "KEYCODE_DEL",
+    "delete": "KEYCODE_DEL",
+    "backspace": "KEYCODE_DEL",
+    "tab": "KEYCODE_TAB",
+    "space": "KEYCODE_SPACE",
+    "esc": "KEYCODE_ESCAPE",
+    "escape": "KEYCODE_ESCAPE",
+    "power": "KEYCODE_POWER",
+    "wake": "KEYCODE_WAKEUP",
+    "wakeup": "KEYCODE_WAKEUP",
+    "sleep": "KEYCODE_SLEEP",
+    "volume_up": "KEYCODE_VOLUME_UP",
+    "vol_up": "KEYCODE_VOLUME_UP",
+    "volume_down": "KEYCODE_VOLUME_DOWN",
+    "vol_down": "KEYCODE_VOLUME_DOWN",
+    "mute": "KEYCODE_VOLUME_MUTE",
+    "volume_mute": "KEYCODE_VOLUME_MUTE",
+    "paste": "KEYCODE_PASTE",
+    "copy": "KEYCODE_COPY",
+    "cut": "KEYCODE_CUT",
+    "menu": "KEYCODE_MENU",
+    "search": "KEYCODE_SEARCH",
+    "camera": "KEYCODE_CAMERA",
+    "media_play_pause": "KEYCODE_MEDIA_PLAY_PAUSE",
+    "play_pause": "KEYCODE_MEDIA_PLAY_PAUSE",
+    "media_next": "KEYCODE_MEDIA_NEXT",
+    "next": "KEYCODE_MEDIA_NEXT",
+    "media_prev": "KEYCODE_MEDIA_PREVIOUS",
+    "prev": "KEYCODE_MEDIA_PREVIOUS",
+    "move_end": "KEYCODE_MOVE_END",
+    "move_home": "KEYCODE_MOVE_HOME",
+    "up": "KEYCODE_DPAD_UP",
+    "down": "KEYCODE_DPAD_DOWN",
+    "left": "KEYCODE_DPAD_LEFT",
+    "right": "KEYCODE_DPAD_RIGHT",
+    "center": "KEYCODE_DPAD_CENTER",
+}
+
+# Android IClipboard Binder transaction codes (verified on Android 14–16 / SDK 34–36)
+_ICLIPBOARD_SET_PRIMARY_CLIP = 1
+_ICLIPBOARD_CLEAR_PRIMARY_CLIP = 3
+_ICLIPBOARD_GET_PRIMARY_CLIP = 4
+
+
+@dataclass(frozen=True)
+class InputResult:
+    """Result of a text input operation."""
+
+    strategy: str
+    char_count: int
+    submitted: bool
+    cleared_first: bool
+    elapsed_ms: float
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "strategy": self.strategy,
+            "char_count": self.char_count,
+            "submitted": self.submitted,
+            "cleared_first": self.cleared_first,
+            "elapsed_ms": self.elapsed_ms,
+        }
+
+
+def resolve_keycode(key: str | int) -> str:
+    """Normalize a friendly key alias, integer keycode, or KEYCODE_* constant."""
+    if isinstance(key, int):
+        if not (0 <= key <= 1024):
+            raise ValueError(f"Numeric keycode out of range: {key}")
+        return str(key)
+    raw = str(key).strip()
+    if not raw:
+        raise ValueError("Key must not be empty")
+    if raw.isdigit():
+        val = int(raw)
+        if not (0 <= val <= 1024):
+            raise ValueError(f"Numeric keycode out of range: {val}")
+        return raw
+    low = raw.lower()
+    if low in KEY_ALIASES:
+        return KEY_ALIASES[low]
+    up = raw.upper()
+    if re.match(r"^KEYCODE_[A-Z0-9_]+$", up):
+        return up
+    raise ValueError(f"Unknown Android key name: {key!r}")
+
+
+def _raise_if_injection_blocked(res: ShellResult, action: str) -> None:
+    combined = res.combined
+    if "SecurityException" in combined or "INJECT_EVENTS" in combined:
+        raise PermissionMonitorError(
+            f"Android blocked `{action}` due to missing INJECT_EVENTS permission. "
+            "On ColorOS/realme UI/OPPO enable '禁止权限监控' (Disable permission monitoring) "
+            "in Developer Options; on MIUI/HyperOS enable 'USB调试(安全设置)'.",
+            details={"action": action, "output": combined[:400]},
+        )
+    if not res.ok:
+        raise AdbTransportError(
+            f"Input action `{action}` failed (rc={res.exit_code}): {combined[:300]}",
+            details={"action": action, "exit_code": res.exit_code},
+        )
+
+
+def check_touch_injection(
+    transport: AdbTransport,
+    serial: str,
+    *,
+    cancel_token: CancelLike | None = None,
+) -> dict[str, Any]:
+    """Non-destructive check verifying `INJECT_EVENTS` is accepted by InputManager."""
+    res = transport.shell(serial, "input motionevent CANCEL 0 0", timeout_sec=6.0, cancel_token=cancel_token)
+    combined = res.combined
+    blocked = ("SecurityException" in combined) or ("INJECT_EVENTS" in combined)
+    return {
+        "ok": res.ok and not blocked,
+        "permission_monitor_blocked": blocked,
+        "exit_code": res.exit_code,
+        "elapsed_ms": res.elapsed_ms,
+        "detail": combined[:240] if combined else "INJECT_EVENTS accepted",
+    }
+
+
+def tap(
+    transport: AdbTransport,
+    serial: str,
+    x: int,
+    y: int,
+    *,
+    long_press_ms: int = 0,
+    cancel_token: CancelLike | None = None,
+) -> ShellResult:
+    """Inject a single touchscreen tap or long-press at pixel coordinates (x, y)."""
+    xi, yi = int(x), int(y)
+    if xi < 0 or yi < 0:
+        raise ValueError(f"Coordinates must be non-negative, got ({xi}, {yi})")
+    if long_press_ms > 0:
+        dur = max(100, min(10000, int(long_press_ms)))
+        cmd = f"input swipe {xi} {yi} {xi} {yi} {dur}"
+        action = f"long_press({xi},{yi},{dur}ms)"
+    else:
+        cmd = f"input tap {xi} {yi}"
+        action = f"tap({xi},{yi})"
+    res = transport.shell(serial, cmd, timeout_sec=10.0, cancel_token=cancel_token)
+    _raise_if_injection_blocked(res, action)
+    return res
+
+
+def swipe(
+    transport: AdbTransport,
+    serial: str,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    *,
+    duration_ms: int = 280,
+    cancel_token: CancelLike | None = None,
+) -> ShellResult:
+    """Inject a touchscreen swipe gesture from (x1, y1) to (x2, y2)."""
+    dur = max(30, min(10000, int(duration_ms)))
+    cmd = f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {dur}"
+    res = transport.shell(serial, cmd, timeout_sec=max(10.0, dur / 1000.0 + 5.0), cancel_token=cancel_token)
+    _raise_if_injection_blocked(res, f"swipe({x1},{y1}->{x2},{y2})")
+    return res
+
+
+def compute_direction_swipe(
+    direction: str,
+    width: int,
+    height: int,
+    *,
+    distance_ratio: float = 0.55,
+) -> tuple[int, int, int, int]:
+    """Compute pixel swipe endpoints for natural content scrolling (`up`/`down`/`left`/`right`).
+
+    - `down`: scroll content down (finger swipes upward from lower screen to upper screen)
+    - `up`: scroll content up (finger swipes downward from upper screen to lower screen)
+    - `right`: move to next page on right (finger swipes right-to-left)
+    - `left`: move to previous page on left (finger swipes left-to-right)
+    """
+    w = width if width > 0 else 1080
+    h = height if height > 0 else 2400
+    ratio = max(0.15, min(0.85, float(distance_ratio)))
+    cx, cy = w // 2, h // 2
+    dy = int(h * ratio / 2.0)
+    dx = int(w * ratio / 2.0)
+    d = direction.strip().lower()
+    if d == "down":
+        return (cx, min(h - 40, cy + dy), cx, max(40, cy - dy))
+    if d == "up":
+        return (cx, max(40, cy - dy), cx, min(h - 40, cy + dy))
+    if d == "right":
+        return (min(w - 40, cx + dx), cy, max(40, cx - dx), cy)
+    if d == "left":
+        return (max(40, cx - dx), cy, min(w - 40, cx + dx), cy)
+    raise ValueError(f"direction must be one of up|down|left|right, got {direction!r}")
+
+
+def keyevent(
+    transport: AdbTransport,
+    serial: str,
+    key: str | int,
+    *,
+    long_press: bool = False,
+    cancel_token: CancelLike | None = None,
+) -> ShellResult:
+    """Inject an Android KeyEvent."""
+    kc = resolve_keycode(key)
+    lp = "--longpress " if long_press else ""
+    cmd = f"input keyevent {lp}{kc}"
+    res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)
+    _raise_if_injection_blocked(res, f"keyevent({kc})")
+    return res
+
+
+def pack_parcel_string8_i32_args(text: str) -> list[str]:
+    """Encode a UTF-8 string in Android Parcel `writeString8` wire format as `service call` `i32` args."""
+    raw = text.encode("utf-8")
+    args = ["i32", str(len(raw))]
+    padded = raw + b"\x00"
+    while len(padded) % 4 != 0:
+        padded += b"\x00"
+    for offset in range(0, len(padded), 4):
+        word = struct.unpack("<i", padded[offset : offset + 4])[0]
+        args += ["i32", str(word)]
+    return args
+
+
+def build_android16_set_primary_clip_args(
+    text: str,
+    *,
+    label: str = "tspi",
+    calling_package: str = "com.android.shell",
+    user_id: int = 0,
+    device_id: int = 0,
+) -> list[str]:
+    """Build canonical Android 14–16 `IClipboard.setPrimaryClip` Parcel args for UTF-8 text.
+
+    Verified against real realme RMX5090 (Android 16 / SDK 36, ColorOS V16.1.0):
+    - `ClipData` non-null (`i32 1`)
+    - `ClipDescription`:
+        - `mLabel`: `TextUtils` plain string (`i32 1` + `string8`)
+        - `mMimeTypes`: `["text/plain"]` (`i32 1`, `s16 "text/plain"`)
+        - `mExtras`: null PersistableBundle (`i32 -1`)
+        - `mTimeStamp`: `i64 0`
+        - `mIsStyledText`: `i32 0`
+        - `mClassificationStatus`: `i32 1`
+        - `mEntityConfidence`: empty non-null Bundle (`i32 0`)
+    - `mIcon`: null Bitmap (`i32 0`)
+    - `mItems`: size 1 (`i32 1`), single Item:
+        - `mText`: `TextUtils` plain string (`i32 1` + `string8` UTF-8)
+        - `mHtmlText`: null `string8` (`i32 -1`)
+        - trailing null Item parcel fields (`8 * i32 0`)
+    - `callingPackage` (`s16`), `attributionTag` (`i32 -1`), `userId`, `deviceId`
+    """
+    return (
+        [str(_ICLIPBOARD_SET_PRIMARY_CLIP), "i32", "1"]
+        + ["i32", "1"]
+        + pack_parcel_string8_i32_args(label)
+        + ["i32", "1", "s16", "text/plain"]
+        + ["i32", "-1"]
+        + ["i64", "0"]
+        + ["i32", "0"]
+        + ["i32", "1"]
+        + ["i32", "0"]
+        + ["i32", "0"]
+        + ["i32", "1"]
+        + ["i32", "1"]
+        + pack_parcel_string8_i32_args(text)
+        + ["i32", "-1"]
+        + ["i32", "0"] * 8
+        + ["s16", calling_package, "i32", "-1", "i32", str(user_id), "i32", str(device_id)]
+    )
+
+
+def _parcel_succeeded(output: str) -> bool:
+    if "Error:" in output or "Exception" in output:
+        return False
+    # Successful void Binder transaction returns `Result: Parcel(\t00000000    '....')`
+    return bool(re.search(r"Parcel\(\s*00000000\s+'", output))
+
+
+def set_clipboard_text(
+    transport: AdbTransport,
+    serial: str,
+    text: str,
+    *,
+    cancel_token: CancelLike | None = None,
+) -> bool:
+    """Write arbitrary UTF-8/Chinese text to the Android clipboard via `IClipboard`."""
+    args = build_android16_set_primary_clip_args(text)
+    cmd = "service call clipboard " + " ".join(shlex.quote(a) for a in args)
+    res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)
+    if _parcel_succeeded(res.stdout):
+        return True
+    raise AdbTransportError(
+        "Failed to write text to Android clipboard via IClipboard service call",
+        details={"output": res.combined[:300]},
+    )
+
+
+def clear_clipboard(
+    transport: AdbTransport,
+    serial: str,
+    *,
+    cancel_token: CancelLike | None = None,
+) -> bool:
+    """Clear Android primary clipboard via `IClipboard.clearPrimaryClip`."""
+    cmd = f"service call clipboard {_ICLIPBOARD_CLEAR_PRIMARY_CLIP} s16 com.android.shell i32 -1 i32 0 i32 0"
+    res = transport.shell(serial, cmd, timeout_sec=6.0, cancel_token=cancel_token)
+    return _parcel_succeeded(res.stdout)
+
+
+def probe_clipboard_write(
+    transport: AdbTransport,
+    serial: str,
+    *,
+    cancel_token: CancelLike | None = None,
+) -> dict[str, Any]:
+    """Non-destructive diagnostic verifying UTF-8 Chinese clipboard write + clear works."""
+    t0 = time.perf_counter()
+    try:
+        set_clipboard_text(transport, serial, "你好RK3576", cancel_token=cancel_token)
+        clear_clipboard(transport, serial, cancel_token=cancel_token)
+        return {
+            "ok": True,
+            "method": "android16_iclipboard_parcel",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "method": "android16_iclipboard_parcel",
+            "error": str(exc),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+
+def clear_focused_field(
+    transport: AdbTransport,
+    serial: str,
+    *,
+    cancel_token: CancelLike | None = None,
+) -> None:
+    """Select all and delete in the currently focused Android text input field."""
+    # Ctrl+A (KEYCODE_CTRL_LEFT=113 + KEYCODE_A=29) followed by KEYCODE_DEL=67
+    cmd = "input keycombination 113 29 && input keyevent KEYCODE_DEL"
+    res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)
+    _raise_if_injection_blocked(res, "clear_focused_field")
+
+
+def input_text(
+    transport: AdbTransport,
+    serial: str,
+    text: str,
+    *,
+    strategy: str = "auto",
+    capabilities: PhoneCapabilities | None = None,
+    state: ScreenState | None = None,
+    clear_first: bool = False,
+    submit: bool = False,
+    clear_clipboard_after: bool = False,
+    cancel_token: CancelLike | None = None,
+) -> InputResult:
+    """Input ASCII, Chinese, or Emoji text using a zero-APK multi-strategy cascade.
+
+    Cascade order when `strategy="auto"`:
+    1. `adb_keyboard` — if ADBKeyboard IME is installed & enabled (`ADB_INPUT_B64`).
+    2. `ascii_input` — if text is simple safe ASCII (`[A-Za-z0-9._:@/+-]+`), avoiding clipboard touch.
+    3. `clipboard_paste` — canonical Android 14–16 UTF-8 `IClipboard` write + `KEYCODE_PASTE (279)`.
+    """
+    if not isinstance(text, str):
+        raise ValueError("text must be a string")
+    if strategy not in ("auto", "adb_keyboard", "clipboard", "ascii"):
+        raise ValueError(f"Unsupported input strategy: {strategy!r}")
+
+    if state is not None and state.locked:
+        raise DeviceLockedError(
+            "Phone is currently locked (keyguard showing); unlock the device before text input.",
+            details={"focused_window": state.focused_window},
+        )
+
+    t0 = time.perf_counter()
+    if clear_first:
+        clear_focused_field(transport, serial, cancel_token=cancel_token)
+
+    has_adb_kb = bool(capabilities and capabilities.has_adb_keyboard)
+    is_safe_ascii = bool(text) and bool(_SAFE_ASCII_RE.match(text))
+
+    chosen = strategy
+    if chosen == "auto":
+        if has_adb_kb:
+            chosen = "adb_keyboard"
+        elif is_safe_ascii:
+            chosen = "ascii"
+        else:
+            chosen = "clipboard"
+
+    if not text:
+        if submit:
+            keyevent(transport, serial, "enter", cancel_token=cancel_token)
+        return InputResult(
+            strategy="noop",
+            char_count=0,
+            submitted=submit,
+            cleared_first=clear_first,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        )
+
+    if chosen == "adb_keyboard":
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        res = transport.shell(
+            serial,
+            f"am broadcast -a ADB_INPUT_B64 --es msg {shlex.quote(b64)}",
+            timeout_sec=8.0,
+            cancel_token=cancel_token,
+        )
+        if not res.ok:
+            raise AdbTransportError(f"ADBKeyboard broadcast failed: {res.combined[:200]}")
+        used = "adb_keyboard"
+    elif chosen == "ascii":
+        if not text.isascii():
+            raise ValueError(
+                "strategy='ascii' cannot send non-ASCII/Chinese text (Android `input text` crashes with NPE). "
+                "Use strategy='auto' or strategy='clipboard'."
+            )
+        encoded = text.replace(" ", "%s")
+        res = transport.shell(
+            serial,
+            f"input text {shlex.quote(encoded)}",
+            timeout_sec=10.0,
+            cancel_token=cancel_token,
+        )
+        _raise_if_injection_blocked(res, "input_text")
+        used = "ascii_input"
+    else:
+        # Native zero-APK UTF-8/Chinese clipboard write + KEYCODE_PASTE (279)
+        set_clipboard_text(transport, serial, text, cancel_token=cancel_token)
+        try:
+            keyevent(transport, serial, "paste", cancel_token=cancel_token)
+        finally:
+            if clear_clipboard_after:
+                clear_clipboard(transport, serial, cancel_token=cancel_token)
+        used = "clipboard_paste"
+
+    if submit:
+        keyevent(transport, serial, "enter", cancel_token=cancel_token)
+
+    return InputResult(
+        strategy=used,
+        char_count=len(text),
+        submitted=submit,
+        cleared_first=clear_first,
+        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+    )

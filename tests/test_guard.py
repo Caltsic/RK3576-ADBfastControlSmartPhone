@@ -1,0 +1,120 @@
+"""Unit tests for ActionGuard payment/sensitive-screen human confirmation guardrails."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from tspi_phone.config import GuardConfig
+from tspi_phone.exceptions import GuardBlockedError
+from tspi_phone.guard import ActionGuard
+from tspi_phone.state import ScreenState
+from tspi_phone.ui_tree import UiElement, UiSnapshot
+
+
+def _normal_state() -> ScreenState:
+    return ScreenState(
+        wakefulness="awake",
+        screen_on=True,
+        locked=False,
+        package="com.android.settings",
+        activity="com.android.settings/.Settings",
+        focused_window="com.android.settings/com.android.settings.Settings",
+        flag_secure=False,
+        width=1264,
+        height=2780,
+    )
+
+
+def test_guard_allows_normal_settings_tap() -> None:
+    guard = ActionGuard()
+    dec = guard.check_or_raise(action_kind="tap", action_target="500,600", state=_normal_state())
+    assert dec.allowed is True
+    assert dec.risk_level == "none"
+
+
+def test_guard_blocks_flag_secure_and_allows_escape_keys() -> None:
+    guard = ActionGuard()
+    secure_state = ScreenState(
+        wakefulness="awake",
+        screen_on=True,
+        locked=False,
+        package="com.example.bank",
+        activity="com.example.bank/.MainActivity",
+        focused_window="com.example.bank/com.example.bank.MainActivity",
+        flag_secure=True,
+    )
+
+    # Escape keys MUST always remain unblocked
+    for esc in ("back", "KEYCODE_BACK", "home", "sleep"):
+        assert guard.check_or_raise(action_kind="key", action_target=esc, state=secure_state).allowed is True
+
+    # Tap MUST block and issue a single-use confirm_token
+    with pytest.raises(GuardBlockedError) as exc_info:
+        guard.check_or_raise(action_kind="tap", action_target="500,800", state=secure_state)
+
+    conf = exc_info.value.confirmation
+    assert conf["blocked"] is True
+    assert conf["risk_level"] == "critical"
+    token = conf["confirm_token"]
+    assert token.startswith("confirm_")
+
+    # Token MUST NOT work for a different target
+    with pytest.raises(GuardBlockedError):
+        guard.check_or_raise(action_kind="tap", action_target="900,900", state=secure_state, confirm_token=token)
+
+    # Token works ONCE for the exact matching action & screen
+    dec = guard.check_or_raise(action_kind="tap", action_target="500,800", state=secure_state, confirm_token=token)
+    assert dec.allowed is True
+
+    # Replay MUST be rejected (single-use)
+    with pytest.raises(GuardBlockedError):
+        guard.check_or_raise(action_kind="tap", action_target="500,800", state=secure_state, confirm_token=token)
+
+
+def test_guard_blocks_wechat_pay_and_chinese_payment_keywords() -> None:
+    guard = ActionGuard()
+    wx_pay = ScreenState(
+        wakefulness="awake",
+        screen_on=True,
+        package="com.tencent.mm",
+        activity="com.tencent.mm/.plugin.wallet_core.ui.WalletCheckPwdUI",
+        flag_secure=False,
+    )
+    with pytest.raises(GuardBlockedError) as exc1:
+        guard.check_or_raise(action_kind="tap", action_target="600,1500", state=wx_pay)
+    assert "wallet" in " ".join(exc1.value.confirmation["reasons"]).lower()
+
+    # Even on an unknown app without FLAG_SECURE, a "确认支付" button triggers critical block
+    pay_btn = UiElement(ref=1, text="确认支付 ¥99.00", desc="", res_id="btn_pay", cls="Button", bounds=(100, 1000, 900, 1150), clickable=True)
+    snap = UiSnapshot(mode="full", elements=(pay_btn,), total_raw_nodes=1, pruned_nodes=0, truncated=False, elapsed_ms=1.0, timestamp=0.0)
+    with pytest.raises(GuardBlockedError) as exc2:
+        guard.check_or_raise(
+            action_kind="tap",
+            action_target="ref:1",
+            state=_normal_state(),
+            target_element=pay_btn,
+            ui_snapshot=snap,
+        )
+    assert any("确认支付" in r for r in exc2.value.confirmation["reasons"])
+
+
+def test_guard_confirm_token_ttl_and_stage2_callback() -> None:
+    guard = ActionGuard(GuardConfig(confirm_ttl_sec=0.08))
+    wallet_state = ScreenState(wakefulness="awake", screen_on=True, package="com.finshell.wallet", activity="com.finshell.wallet/.Main")
+
+    with pytest.raises(GuardBlockedError) as exc_info:
+        guard.check_or_raise(action_kind="tap", action_target="100,100", state=wallet_state)
+    token = exc_info.value.confirmation["confirm_token"]
+
+    time.sleep(0.12)
+    with pytest.raises(GuardBlockedError):
+        guard.check_or_raise(action_kind="tap", action_target="100,100", state=wallet_state, confirm_token=token)
+
+    # Interactive Stage-2 voice/UI callback approval
+    seen: list[str] = []
+    guard.set_confirm_callback(lambda d: (seen.append(d.action_summary), True)[1])
+    dec = guard.check_or_raise(action_kind="tap", action_target="100,100", state=wallet_state)
+    assert dec.allowed is True
+    assert seen == ["tap(100,100)"]

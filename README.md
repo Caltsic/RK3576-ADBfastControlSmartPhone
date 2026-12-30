@@ -1,0 +1,134 @@
+# RK3576-ADBfastControlSmartPhone (`tspi-phone`)
+
+面向 **立创·泰山派 3M（RK3576，Debian 12 arm64）** 板端 AI Agent 的高效、稳定、低上下文 **ADB 手机操控引擎**（CLI + Python SDK + MCP Server），并原生预留 **可中断任务（`TaskController` / `CancellationToken`）** 与 **L0 快通道（`FastPathRouter`）** 接口，便于第二阶段无缝接入全双工 Live 语音模型。
+
+---
+
+## 核心特性
+
+1. **防误连与真机非 Root 工程保障**
+   - 原生强制注入 `ADB_LOCAL_TRANSPORT_MAX_PORT=0` 并优先调用 `/usr/local/bin/adb`，从协议层和发现层硬性拦截 `emulator-*` / `127.0.0.1:5555`（防止误连泰山派本机 Linux `adbd`）。
+   - 全流程面向非 root 用户 `lckfb`（`plugdev` 组）设计，直接复用板端已配好的 `adb`、`udev` 规则、授权密钥与 `python3-pil`，无需重配或 `sudo`。
+   - 内置直连 ADB Server TCP 协议客户端（`127.0.0.1:5037`）与跨进程每设备 `flock`，杜绝多 Agent 并发打架与僵尸进程。
+2. **极速截屏与低上下文感知（实测提速 ~9x）**
+   - **端侧 C 盒式滤波下采样器（`fastcap.c`）**：纯源码（~140 行 C，无第三方库），在 RK3576 上按需调用预装 `gcc -O3 -static` 编译为 arm64 静态二进制，流式接收 `screencap` 原始 RGBA 并实时完成抗锯齿盒式缩放后再经 USB 2.0 回传，结束立即删除手机端临时文件（零残留）；在不支持或无 `gcc` 环境自动回退至直连 Socket 原始 RGBA `exec:screencap`。
+   - **低上下文控件树引擎**：默认使用 `uiautomator dump --compressed /dev/tty`（零 `/sdcard/window_dump.xml` 残留）与快速 `dumpsys` 模式，自动裁剪不可见/空容器节点、施加硬性 `max_nodes` / `max_chars` 预算，并为可交互控件分配紧凑 `#ref` 索引，支持 `tap_ref` / `type_ref` 直接操作。
+   - **智能短 TTL 缓存**：连续查询不重复触发 2 秒级 dump，任意变更动作自动失效缓存。
+3. **免 APK 中文输入多策略级联**
+   - 针对 Android 16 原生 `input text "中文"` 直接触发 `NullPointerException` 崩溃的问题，内置多级无痛策略：
+     1. 检测到 `ADBKeyboard` 时优先使用 `ADB_INPUT_B64` 广播；
+     2. **原生零 APK 方案**：通过实测验证的 Android 14–16 规范 `IClipboard.setPrimaryClip` UTF-8 (`string8`) Parcel 写入剪贴板（`~80 ms`）+ `KEYCODE_PASTE (279)`，无需安装第三方 APK 或切换输入法，并自动检测锁屏状态；
+     3. 纯安全 ASCII 短串直通 `input text` 快速路径。
+4. **支付与敏感页面强制人工确认护栏（`ActionGuard`）**
+   - 所有变更动作执行前自动检测前台包名/Activity（支付宝/微信支付/云闪付/银行钱包/系统密码与生物识别/权限授权/安装卸载/恢复出厂）、聚焦窗口 `FLAG_SECURE`（`fl=... SECURE`）及敏感控件文案（确认支付、立即支付、转账、密码、卸载、恢复出厂等）。
+   - 命中风险时强制拦截并返回结构化 `ConfirmationRequired` 及 **单次有效、60s 过期、绑定动作与页面指纹的 `confirm_token`**；安全只读查询与逃生键（`back` / `home` / `sleep`）永不阻塞。
+5. **第二阶段全双工 Live 语音就绪接口（核心与上层严格解耦）**
+   - `TaskController` + `CancellationToken`：支持语音打断（barge-in）瞬间抢占当前任务，立即中断在途 ADB Socket/子进程并安全退出，并通过无依赖 `TaskEvent` 回调向外广播状态。
+   - `FastPathRouter`（L0 快通道）：确定性低延迟（`<150 ms`）指令直通（返回、桌面、上下翻页、音量、暂停、打开常用 App、紧急停止），无需绕经 LLM 规划循环。
+
+---
+
+## 真机实测基准（泰山派 RK3576 + 真我 GT7 Pro 竞速版）
+
+实测环境：泰山派 3M（RK3576，Debian 12 arm64，`lckfb` 非 root）经 USB 2.0 Hub 连接 `realme RMX5090`（SM8750，Android 16 / SDK 36，ColorOS V16.1.0，`1264x2780`，`3B157Q00CAX00000`）。
+
+| 能力项 | 实测基线 | 本引擎方案 | 实测表现 |
+| :--- | :--- | :--- | :--- |
+| 亮屏彩色截图 + 缩略 JPEG | `screencap -p` + PIL：`3003 ms`（4.56 MB PNG） | 端侧 `fastcap` 盒式下采样 + RK3576 JPEG | **301 ms（MCP 热会话）/ 470 ms（单次 CLI 含推送清理）**，提速 **6.4–10x** |
+| 无 C 工具回退截图 | `screencap -p` + PIL：`3003 ms` | 直连 Socket 原始 RGBA `exec:screencap` | **1079 ms** 端到端 JPEG（提速 **2.8x**） |
+| 设备/窗口/锁屏/`FLAG_SECURE` 状态 | 多次 `adb shell` 子进程 | 单次直连 Socket `shell,v2` 合并查询 | **~185–215 ms** |
+| 控件树（完整 / 快速） | `uiautomator dump`：`2.2–3.4 s`（17 KB XML） | `--compressed /dev/tty` 裁剪 + 缓存 / `dumpsys` 快速模式 | 缓存 `<1 ms` / 快速 **71 ms** / 完整裁剪 `<=4.5 KB` |
+| 触控注入权限状态 | ColorOS「禁止权限监控」校验 | `INJECT_EVENTS` 非破坏性自检 | `RMX5090` 已验证派发至 `InputDispatcher`（**38 ms**） |
+| 中文输入（零第三方 APK） | `input text "你好"` 触发 Android 16 NPE 崩溃 | `ADBKeyboard` → Android 14–16 `IClipboard` UTF-8 + `PASTE` | **67 ms** 写入剪贴板 + 粘贴，免装 APK |
+
+---
+
+## 板端安装（复用现有环境，无需重配）
+
+```bash
+bash scripts/install_on_board.sh
+```
+
+安装完成后，非 root 用户 `lckfb` 可直接运行 `tspi-phone`（无需 `sudo`）。
+
+---
+
+## 快速上手
+
+### 1. CLI（全部支持 `--json`）
+
+```bash
+# 完整环境与真机体检（防 emulator-5554、触控权限监控、剪贴板、截屏基准）
+tspi-phone doctor --json
+
+# 极速查询设备状态（亮屏/锁屏/前台包名/Activity/FLAG_SECURE）
+tspi-phone state --json
+
+# 一站式低上下文感知（状态 + #ref 控件列表 + 压缩截图）
+tspi-phone observe -o /tmp/phone_view.jpg --max-width 540 --json
+
+# 极速截屏（自动启用 fastcap，退出清理零残留）
+tspi-phone screenshot -o /tmp/screen.jpg --max-width 540 --json
+
+# 触控 / 滑动 / 按键 / 中文输入
+tspi-phone tap --x 632 --y 1390 --json
+tspi-phone swipe --direction up --json
+tspi-phone key home --json
+tspi-phone input "你好，泰山派RK3576！" --json
+
+# L0 快通道直达指令（Stage 2 语音直通同款接口）
+tspi-phone fastpath "scroll_down" --json
+tspi-phone fastpath "open:settings" --json
+
+# 启动低上下文 MCP Server（stdio）
+tspi-phone mcp
+```
+
+### 2. Python SDK
+
+```python
+from tspi_phone import PhoneConfig, PhoneController, FastPathRouter, TaskController
+
+with PhoneController(PhoneConfig()) as phone:
+    # 1) 快速状态与一站式低上下文感知
+    obs = phone.observe(include_screenshot=True, ui_mode="full")
+    print(obs.state.package, obs.state.locked, len(obs.elements))
+
+    # 2) 按 #ref 点击并输入中文（自动经过 ActionGuard 护栏检查）
+    phone.tap_ref(1)
+    phone.input_text("打开蓝牙设置")
+
+    # 3) Stage-2 就绪：L0 快通道 + 可抢占中断任务
+    tasks = TaskController()
+    router = FastPathRouter(phone, task_controller=tasks)
+    router.execute("back")
+# 退出 with 时自动清理手机端 fastcap 临时文件并释放文件锁
+```
+
+### 3. 接入板端 Agent（MCP Server）
+
+- **Antigravity CLI (`agy`)**：
+  ```bash
+  agy mcp add tspi_phone tspi-phone mcp
+  agy mcp list
+  ```
+- **Codex (`~/.codex/config.toml`)**：
+  ```toml
+  [mcp_servers.tspi_phone]
+  command = "tspi-phone"
+  args = ["mcp"]
+  ```
+
+提供 9 个精简 MCP 工具：`phone_status`、`phone_observe`、`phone_tap`、`phone_swipe`、`phone_input`、`phone_key`、`phone_app`、`phone_fastpath`、`phone_doctor`。详见 [docs/mcp_instructions.md](docs/mcp_instructions.md)。
+
+---
+
+## 开发与严苛审阅规范
+
+本项目严格遵循 [AGENTS.md](AGENTS.md) 中的开发与审阅流程：
+- 初版基线位于 `main`；后续超过几十行的改动一律新建分支并提 PR；
+- 每个 PR 必须拉起**全新独立 Gemini 4 Neon 线程**（仅给简明低偏置上下文）进行对抗式审计，全部修复复验通过后由审阅方 **Squash 合并并关闭**。
+
+## 开源协议
+
+MIT License — 详见 [LICENSE](LICENSE)。

@@ -1,0 +1,159 @@
+"""Configuration dataclasses and runtime directory helpers for `tspi_phone`."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+PACKAGE_VERSION = "0.1.0"
+
+DEFAULT_ADB_HOST = "127.0.0.1"
+DEFAULT_ADB_PORT = 5037
+DEFAULT_COMMAND_TIMEOUT_SEC = 15.0
+DEFAULT_LOCK_TIMEOUT_SEC = 5.0
+
+DEFAULT_SCREENSHOT_MAX_WIDTH = 540
+DEFAULT_SCREENSHOT_JPEG_QUALITY = 75
+DEFAULT_MAX_INLINE_BYTES = 98_304  # 96 KiB cap for low-context MCP image blocks
+
+DEFAULT_UI_MAX_NODES = 60
+DEFAULT_UI_MAX_CHARS = 4500
+DEFAULT_UI_CACHE_TTL_SEC = 1.5
+
+DEFAULT_GUARD_CONFIRM_TTL_SEC = 60.0
+DEFAULT_MCP_IDLE_TIMEOUT_SEC = 20.0
+
+
+def get_runtime_dir(explicit: str | None = None) -> Path:
+    """Return a private per-user runtime directory (safe against sticky-bit protected_regular)."""
+    if explicit:
+        p = Path(explicit)
+    else:
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if xdg and os.path.isdir(xdg) and os.access(xdg, os.W_OK):
+            p = Path(xdg) / "tspi-phone"
+        else:
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            p = Path(tempfile.gettempdir()) / f"tspi-phone-{uid}"
+    p.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(p, 0o700)
+    except OSError:
+        pass
+    return p
+
+
+def get_cache_dir(explicit: str | None = None) -> Path:
+    """Return persistent user cache directory for compiled native helper binaries."""
+    if explicit:
+        p = Path(explicit)
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        if xdg:
+            p = Path(xdg) / "tspi-phone"
+        else:
+            p = Path.home() / ".cache" / "tspi-phone"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+@dataclass(frozen=True)
+class ScreenshotConfig:
+    """Screenshot acceleration and inline token-budget settings."""
+
+    max_width: int = DEFAULT_SCREENSHOT_MAX_WIDTH
+    image_format: Literal["jpeg", "png"] = "jpeg"
+    jpeg_quality: int = DEFAULT_SCREENSHOT_JPEG_QUALITY
+    max_inline_bytes: int = DEFAULT_MAX_INLINE_BYTES
+    use_fastcap: bool = True
+    prefer_raw_fallback: bool = True
+
+    def validated(self) -> "ScreenshotConfig":
+        if self.max_width < 0 or self.max_width > 4096:
+            raise ValueError(f"max_width must be in 0..4096, got {self.max_width}")
+        if self.image_format not in ("jpeg", "png"):
+            raise ValueError(f"image_format must be 'jpeg' or 'png', got {self.image_format!r}")
+        if not (10 <= self.jpeg_quality <= 95):
+            raise ValueError(f"jpeg_quality must be in 10..95, got {self.jpeg_quality}")
+        if self.max_inline_bytes < 4096:
+            raise ValueError(f"max_inline_bytes must be >= 4096, got {self.max_inline_bytes}")
+        return self
+
+
+@dataclass(frozen=True)
+class UiBudgetConfig:
+    """Low-context UI hierarchy pruning and cache budget settings."""
+
+    max_nodes: int = DEFAULT_UI_MAX_NODES
+    max_chars: int = DEFAULT_UI_MAX_CHARS
+    cache_ttl_sec: float = DEFAULT_UI_CACHE_TTL_SEC
+    include_non_interactive_text: bool = True
+    default_mode: Literal["auto", "full", "fast", "none"] = "auto"
+
+    def validated(self) -> "UiBudgetConfig":
+        if not (1 <= self.max_nodes <= 500):
+            raise ValueError(f"max_nodes must be in 1..500, got {self.max_nodes}")
+        if not (256 <= self.max_chars <= 65536):
+            raise ValueError(f"max_chars must be in 256..65536, got {self.max_chars}")
+        if self.cache_ttl_sec < 0.0:
+            raise ValueError(f"cache_ttl_sec must be >= 0, got {self.cache_ttl_sec}")
+        if self.default_mode not in ("auto", "full", "fast", "none"):
+            raise ValueError(f"invalid default_mode: {self.default_mode!r}")
+        return self
+
+
+@dataclass(frozen=True)
+class GuardConfig:
+    """Payment and sensitive-screen confirmation guardrail settings."""
+
+    enabled: bool = True
+    confirm_ttl_sec: float = DEFAULT_GUARD_CONFIRM_TTL_SEC
+    block_flag_secure: bool = True
+    block_sensitive_packages: bool = True
+    block_sensitive_keywords: bool = True
+    extra_blocked_packages: tuple[str, ...] = ()
+    extra_sensitive_keywords: tuple[str, ...] = ()
+
+    def validated(self) -> "GuardConfig":
+        if self.confirm_ttl_sec <= 0.0 or self.confirm_ttl_sec > 600.0:
+            raise ValueError(f"confirm_ttl_sec must be in (0, 600], got {self.confirm_ttl_sec}")
+        return self
+
+
+@dataclass(frozen=True)
+class PhoneConfig:
+    """Top-level configuration for `PhoneController`."""
+
+    serial: str | None = None
+    adb_path: str | None = None
+    adb_host: str = DEFAULT_ADB_HOST
+    adb_port: int = DEFAULT_ADB_PORT
+    command_timeout_sec: float = DEFAULT_COMMAND_TIMEOUT_SEC
+    lock_timeout_sec: float = DEFAULT_LOCK_TIMEOUT_SEC
+    runtime_dir: str | None = None
+    cache_dir: str | None = None
+    screenshot: ScreenshotConfig = field(default_factory=ScreenshotConfig)
+    ui: UiBudgetConfig = field(default_factory=UiBudgetConfig)
+    guard: GuardConfig = field(default_factory=GuardConfig)
+
+    def resolved_serial(self) -> str | None:
+        raw = self.serial if self.serial is not None else os.environ.get("TSPI_PHONE_SERIAL")
+        if raw is None:
+            return None
+        s = raw.strip()
+        return s or None
+
+    def validated(self) -> "PhoneConfig":
+        if self.command_timeout_sec <= 0.0:
+            raise ValueError(f"command_timeout_sec must be > 0, got {self.command_timeout_sec}")
+        if self.lock_timeout_sec < 0.0:
+            raise ValueError(f"lock_timeout_sec must be >= 0, got {self.lock_timeout_sec}")
+        if not (1 <= self.adb_port <= 65535):
+            raise ValueError(f"adb_port must be in 1..65535, got {self.adb_port}")
+        self.screenshot.validated()
+        self.ui.validated()
+        self.guard.validated()
+        return self
