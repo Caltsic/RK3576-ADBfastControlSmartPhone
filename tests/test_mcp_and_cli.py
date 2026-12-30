@@ -68,7 +68,7 @@ class _FakeMcpTransport(AdbTransport):
         return ShellResult("Status: ok\n", "", 0, 5.0)
 
 
-def test_mcp_initialize_observe_and_guard_confirm_roundtrip(tmp_path: Path) -> None:
+def test_mcp_initialize_observe_and_guard_confirm_roundtrip(tmp_path: Path, monkeypatch) -> None:
     tr = _FakeMcpTransport(flag_secure=False)
     cfg = PhoneConfig(
         serial="3B157Q00CAX00000",
@@ -161,6 +161,22 @@ def test_mcp_initialize_observe_and_guard_confirm_roundtrip(tmp_path: Path) -> N
         )
         assert json.loads(r_cb["result"]["content"][0]["text"])["ok"] is True
 
+        # Low-context clipboard_get max_chars budget enforcement
+        monkeypatch.setattr("tspi_phone.controller._get_clipboard_text", lambda *a, **kw: "甲" * 600)
+        r_cbg = handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 261,
+                "method": "tools/call",
+                "params": {"name": "phone_clipboard", "arguments": {"action": "get", "max_chars": 200}},
+            },
+            session,
+        )
+        cbg_data = json.loads(r_cbg["result"]["content"][0]["text"])
+        assert cbg_data["truncated"] is True
+        assert cbg_data["total_chars"] == 600
+        assert len(cbg_data["text"]) == 200
+
         r_set = handle_jsonrpc_message(
             {
                 "jsonrpc": "2.0",
@@ -182,6 +198,62 @@ def test_mcp_initialize_observe_and_guard_confirm_roundtrip(tmp_path: Path) -> N
             session,
         )
         assert json.loads(r_wait["result"]["content"][0]["text"])["found"] is True
+
+        # Regression: strict MCP type coercion (None text, bool("false"), bool-as-int, missing required args)
+        for bad_name, bad_args in (
+            ("phone_input", {"text": None}),
+            ("phone_input", {}),
+            ("phone_tap", {"x": 10, "y": 10, "double_tap": "false"}),
+            ("phone_tap", {"x": True, "y": False, "normalized": True}),
+            ("phone_key", {"key": True}),
+            ("phone_app", {}),
+            ("phone_fastpath", {}),
+        ):
+            r_err = handle_jsonrpc_message(
+                {"jsonrpc": "2.0", "id": 29, "method": "tools/call", "params": {"name": bad_name, "arguments": bad_args}},
+                session,
+            )
+            assert r_err is not None and r_err["result"]["isError"] is True
+            err_body = json.loads(r_err["result"]["content"][0]["text"])
+            assert err_body["error"] == "invalid_argument", f"Unexpected error for {bad_name}({bad_args}): {err_body}"
+
+        # Regression: phone_wait releases MCPPhoneSession._mu so concurrent phone_status observes active_task unblocked
+        import threading
+        import time as _time
+
+        wait_holder: dict = {}
+
+        def _run_wait() -> None:
+            wait_holder["resp"] = handle_jsonrpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "tools/call",
+                    "params": {"name": "phone_wait", "arguments": {"package": "com.never.matches", "timeout_sec": 2.0, "poll_interval_sec": 0.4}},
+                },
+                session,
+            )
+
+        t_wait = threading.Thread(target=_run_wait, daemon=True)
+        t_wait.start()
+        _time.sleep(0.08)
+        t0_st = _time.perf_counter()
+        r_conc_status = handle_jsonrpc_message(
+            {"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "phone_status", "arguments": {}}},
+            session,
+        )
+        dt_status = _time.perf_counter() - t0_st
+        assert dt_status < 0.35, f"phone_status blocked during phone_wait ({dt_status:.3f}s)"
+        conc_data = json.loads(r_conc_status["result"]["content"][0]["text"])
+        assert conc_data["active_task"] is not None
+        assert conc_data["active_task"]["name"] == "mcp:phone_wait"
+        # Interrupt wait immediately via lock-free fastpath stop
+        handle_jsonrpc_message(
+            {"jsonrpc": "2.0", "id": 32, "method": "tools/call", "params": {"name": "phone_fastpath", "arguments": {"command": "stop"}}},
+            session,
+        )
+        t_wait.join(timeout=1.5)
+        assert not t_wait.is_alive()
 
         # Observe with inline image -> respects max_inline_bytes cap
         obs = handle_jsonrpc_message(

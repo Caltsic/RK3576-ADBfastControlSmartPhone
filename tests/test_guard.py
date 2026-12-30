@@ -128,19 +128,50 @@ def test_guard_blocks_sensitive_uris_settings_and_secure_clipboard_or_gestures()
     assert guard.check_or_raise(action_kind="open_url", action_target="https://example.com", state=normal).allowed is True
     assert guard.check_or_raise(action_kind="open_setting", action_target="android.settings.WIFI_SETTINGS", state=normal).allowed is True
 
-    # Sensitive URI schemes & sensitive settings require confirmation even on normal screen
-    for bad_uri in ("alipays://platformapi/startapp", "weixin://dl/pay", "tel:10086", "sms:10086"):
+    # Sensitive URI schemes, non-http(s) schemes, and payment universal links MUST block
+    for bad_uri in (
+        "alipays://platformapi/startapp",
+        "alipayqr://platformapi/startapp?saId=10000007",
+        "unionpay://uppay",
+        "upwrp://uppayservice",
+        "weixin://dl/pay",
+        "tel:10086",
+        "sms:10086",
+        "mmsto:10086",
+        "intent:#Intent;scheme=alipays;end",
+        "file:///sdcard/secret.txt",
+        "content://settings/secure",
+        "package:com.android.settings",
+        "market://details?id=com.example",
+        "https://qr.alipay.com/fkx12345",
+        "https://wx.tenpay.com/cgi-bin/mmpayweb-bin/checkmweb",
+        "https://payapp.weixin.qq.com/sjt/qr",
+    ):
         with pytest.raises(GuardBlockedError):
             guard.check_or_raise(action_kind="open_url", action_target=bad_uri, state=normal)
 
+    # Safe-allowlist for open_setting: high-risk and unlisted android.settings.* MUST block
     for bad_setting in (
         "android.settings.ACCESSIBILITY_SETTINGS",
         "android.settings.APPLICATION_DEVELOPMENT_SETTINGS",
         "android.settings.SECURITY_SETTINGS",
-        "android.settings.APPLICATION_DETAILS_SETTINGS",
+        "android.settings.APPLICATION_DETAILS_SETTINGS:com.example.app",
+        "android.settings.MANAGE_UNKNOWN_APP_SOURCES",
+        "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS",
+        "android.settings.BIOMETRIC_ENROLL",
+        "android.settings.PRIVACY_SETTINGS",
     ):
         with pytest.raises(GuardBlockedError):
             guard.check_or_raise(action_kind="open_setting", action_target=bad_setting, state=normal)
+
+    # Regression: launch_app / stop_app with pkg/.Activity component string MUST still block sensitive pkgs/activities
+    for bad_comp in (
+        "com.icbc/.MainActivity",
+        "com.android.packageinstaller/.UninstallerActivity",
+        "com.tencent.mm/.plugin.remittance.ui.RemittanceUI",
+    ):
+        with pytest.raises(GuardBlockedError):
+            guard.check_or_raise(action_kind="launch_app", action_target=bad_comp, state=normal)
 
     # On FLAG_SECURE screen, double_tap, drag_and_drop, key_combo, and clipboard_get MUST all block
     secure = ScreenState(

@@ -8,6 +8,7 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from .config import GuardConfig
 from .exceptions import GuardBlockedError
@@ -129,26 +130,35 @@ SAFE_ESCAPE_KEYS: frozenset[str] = frozenset(
 )
 
 
-# Sensitive URI schemes / deep-links that require explicit human confirmation
-SENSITIVE_URI_SCHEMES: tuple[str, ...] = (
-    "tel:",
-    "sms:",
-    "smsto:",
-    "mms:",
-    "alipays:",
-    "alipay:",
-    "weixin:",
-    "wxpay:",
-    "upi:",
+# Payment / cashier universal-link hosts that require confirmation even over http(s)
+SENSITIVE_PAYMENT_HOST_SUFFIXES: tuple[str, ...] = (
+    "qr.alipay.com",
+    "d.alipay.com",
+    "render.alipay.com",
+    "mclient.alipay.com",
+    "cashier.alipay.com",
+    "wx.tenpay.com",
+    "payapp.weixin.qq.com",
+    "pay.weixin.qq.com",
+    "cashier.95516.com",
+    "pay.95516.com",
+    "paypal.me",
+    "paypal.com",
 )
 
-# Sensitive Android Settings actions that modify system security/accessibility/dev options
-SENSITIVE_SETTING_ACTIONS: frozenset[str] = frozenset(
+# Safe-allowlist for `open_setting`: all other settings actions require human confirmation by default
+SAFE_SETTING_ACTIONS: frozenset[str] = frozenset(
     {
-        "android.settings.ACCESSIBILITY_SETTINGS",
-        "android.settings.APPLICATION_DEVELOPMENT_SETTINGS",
-        "android.settings.SECURITY_SETTINGS",
-        "android.settings.APPLICATION_DETAILS_SETTINGS",
+        "android.settings.SETTINGS",
+        "android.settings.WIFI_SETTINGS",
+        "android.settings.BLUETOOTH_SETTINGS",
+        "android.settings.SOUND_SETTINGS",
+        "android.settings.DISPLAY_SETTINGS",
+        "android.intent.action.POWER_USAGE_SUMMARY",
+        "android.settings.BATTERY_SAVER_SETTINGS",
+        "android.settings.INTERNAL_STORAGE_SETTINGS",
+        "android.settings.APPLICATION_SETTINGS",
+        "android.settings.LOCATION_SOURCE_SETTINGS",
     }
 )
 
@@ -284,18 +294,35 @@ class ActionGuard:
                     _escalate("critical", f"sensitive activity/window detected ({tok}): {state.activity or state.focused_window}")
                     break
 
-            # Special handling for launch_app / stop_app / open_url / open_setting
+            # Special handling for launch_app / stop_app / open_url / open_setting (safe-by-default)
+            target_clean = (action_target or "").strip()
+            target_low = target_clean.lower()
             if action_kind in ("launch_app", "stop_app"):
-                target_low = action_target.lower()
-                if target_low in blocked_pkgs or any(tok in target_low for tok in ("wallet", "alipay", "unionpay", "bank")):
-                    _escalate("high", f"{action_kind} targets sensitive app: {action_target}")
+                target_pkg = target_low.split("/", 1)[0]
+                if (
+                    target_pkg in blocked_pkgs
+                    or any(tok in target_pkg for tok in ("wallet", "alipay", "unionpay", "bank"))
+                ):
+                    _escalate("high", f"{action_kind} targets sensitive app: {target_clean}")
+                else:
+                    for tok in SENSITIVE_ACTIVITY_TOKENS:
+                        if tok in target_low:
+                            _escalate("critical", f"{action_kind} targets sensitive component ({tok}): {target_clean}")
+                            break
             elif action_kind == "open_url":
-                target_low = action_target.lower()
-                if any(target_low.startswith(s) for s in SENSITIVE_URI_SCHEMES):
-                    _escalate("critical", f"open_url targets sensitive URI scheme: {action_target}")
+                parsed = urlsplit(target_clean)
+                scheme = parsed.scheme.lower()
+                host = (parsed.hostname or "").lower()
+                if scheme not in ("http", "https"):
+                    _escalate("critical", f"open_url targets non-http(s) URI scheme ({scheme or 'unknown'}): {target_clean}")
+                elif host and any(
+                    host == suf or host.endswith("." + suf) for suf in SENSITIVE_PAYMENT_HOST_SUFFIXES
+                ):
+                    _escalate("critical", f"open_url targets payment/cashier host ({host}): {target_clean}")
             elif action_kind == "open_setting":
-                if action_target in SENSITIVE_SETTING_ACTIONS:
-                    _escalate("high", f"open_setting targets sensitive system setting: {action_target}")
+                base_action = target_clean.split(":", 1)[0]
+                if base_action not in SAFE_SETTING_ACTIONS:
+                    _escalate("high", f"open_setting targets sensitive/unlisted setting: {target_clean}")
 
         # 3. Password fields & sensitive UI keywords
         if self.config.block_sensitive_keywords:

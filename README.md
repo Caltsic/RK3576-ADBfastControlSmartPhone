@@ -104,7 +104,7 @@ from tspi_phone import PhoneConfig, PhoneController, FastPathRouter, TaskControl
 with PhoneController(PhoneConfig()) as phone:
     # 1) 快速状态与一站式低上下文感知
     obs = phone.observe(include_screenshot=True, ui_mode="full")
-    print(obs.state.package, obs.state.locked, len(obs.elements))
+    print(obs.state.package, obs.state.locked, len(obs.ui.elements) if obs.ui else 0)
 
     # 2) 按 #ref 点击并输入中文（自动经过 ActionGuard 护栏检查）
     phone.tap_ref(1)

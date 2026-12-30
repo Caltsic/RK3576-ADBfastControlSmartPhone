@@ -445,7 +445,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else:
                     res = phone.clipboard_clear(confirm_token=ns.confirm_token, cancel_token=token)
                 _emit(res, as_json=as_json)
-                return 0
+                return 0 if res.get("ok", True) else 1
 
             if ns.cmd == "input":
                 res = phone.input_text(

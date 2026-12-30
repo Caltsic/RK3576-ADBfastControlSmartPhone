@@ -28,7 +28,7 @@ from tspi_phone.transport import AdbTransport, ShellResult
 
 
 def _build_parcel_hex_dump(raw: bytes) -> str:
-    """Render raw little-endian bytes into Android `service call` hex dump format."""
+    """Render raw little-endian bytes into realistic Android `service call` hex+ASCII dump format."""
     while len(raw) % 4 != 0:
         raw += b"\x00"
     words = [struct.unpack_from("<I", raw, i)[0] for i in range(0, len(raw), 4)]
@@ -36,7 +36,9 @@ def _build_parcel_hex_dump(raw: bytes) -> str:
     for off in range(0, len(words), 4):
         chunk = words[off : off + 4]
         hex_part = " ".join(f"{w:08x}" for w in chunk)
-        lines.append(f"0x{off * 4:08x}: {hex_part} '....'")
+        raw_chunk = raw[off * 4 : (off + len(chunk)) * 4]
+        ascii_part = "".join(chr(b) if 32 <= b < 127 and chr(b) != "'" else "." for b in raw_chunk)
+        lines.append(f"0x{off * 4:08x}: {hex_part:<35s} '{ascii_part}'")
     lines[-1] += ")"
     return "\n".join(lines)
 
@@ -57,7 +59,7 @@ def _pack_s16_bytes(s: str) -> bytes:
     return struct.pack("<i", len(s)) + pad
 
 
-def _build_clip_reply(text: str, label: str = "tspi") -> str:
+def _build_clip_reply(text: str, label: str = "tspi", *, spannable: bool = False) -> str:
     buf = bytearray()
     buf += struct.pack("<ii", 0, 1)  # exc_code=0, ClipData present=1
     # ClipDescription
@@ -69,7 +71,11 @@ def _build_clip_reply(text: str, label: str = "tspi") -> str:
     buf += struct.pack("<i", 0)  # mEntityConfidence = empty bundle
     # ClipData
     buf += struct.pack("<ii", 0, 1)  # mIcon=0, N=1 item
-    buf += struct.pack("<i", 1) + _pack_s8_bytes(text)  # Item[0].mText
+    if spannable:
+        # kind=0 (Spannable) + UTF-8 text + trailing style span (span_kind=2, start=0, end=4, flags=0, end_marker=0)
+        buf += struct.pack("<i", 0) + _pack_s8_bytes(text) + struct.pack("<iiiii", 2, 0, 4, 0, 0)
+    else:
+        buf += struct.pack("<i", 1) + _pack_s8_bytes(text)  # Item[0].mText
     buf += struct.pack("<i", -1)  # mHtmlText = null
     return _build_parcel_hex_dump(bytes(buf))
 
@@ -78,6 +84,18 @@ def test_parse_android16_get_primary_clip_utf8_and_empty() -> None:
     text = "你好，剪贴板测试 RK3576 🚀"
     dump = _build_clip_reply(text)
     assert parse_get_primary_clip_text(dump) == text
+
+    # Regression: realistic ASCII preview containing Error:/Exception or fake hex `0x0: deadbeef` must NOT break parser
+    for tricky in (
+        "ValueError: invalid NullPointerException",
+        "0x0: deadbeef   0x10: cafebabe   ",
+    ):
+        tricky_dump = _build_clip_reply(tricky)
+        assert parse_get_primary_clip_text(tricky_dump) == tricky
+
+    # Regression: Spannable styled text (kind=0 with trailing spans from Chrome/WeChat) preserves text
+    styled = "https://example.com 微信复制链接"
+    assert parse_get_primary_clip_text(_build_clip_reply(styled, spannable=True)) == styled
 
     # Locked / empty clipboard reply
     empty = "Result: Parcel(\t00000000 00000000   '........')"
@@ -111,7 +129,15 @@ def test_double_tap_drag_and_key_combo_commands_and_validation() -> None:
     with pytest.raises(ValueError):
         key_combo(tr, "3B157Q00CAX00000", ["ctrl", 0])
     with pytest.raises(ValueError):
+        key_combo(tr, "3B157Q00CAX00000", "ca")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        key_combo(tr, "3B157Q00CAX00000", ["ctrl", True])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
         drag_and_drop(tr, "3B157Q00CAX00000", -1, 0, 10, 10)
+    with pytest.raises(ValueError):
+        double_tap(tr, "3B157Q00CAX00000", 10, 10, interval_ms=-5)
+    with pytest.raises(ValueError):
+        drag_and_drop(tr, "3B157Q00CAX00000", 10, 10, 20, 20, duration_ms=-10)
 
     class BlockedTr(AdbTransport):
         def shell(self, serial: str, shell_cmd: str, **kwargs):  # type: ignore[override]
@@ -121,12 +147,18 @@ def test_double_tap_drag_and_key_combo_commands_and_validation() -> None:
         drag_and_drop(BlockedTr(auto_start_server=False), "3B157Q00CAX00000", 10, 10, 50, 50)
 
 
-def test_input_text_restore_clipboard() -> None:
+def test_input_text_restore_clipboard_and_cancellation() -> None:
+    from tspi_phone.exceptions import TaskCancelledError
+    from tspi_phone.tasks import CancellationToken
+
     cmds: list[str] = []
     prev_reply = _build_clip_reply("原始剪贴板内容")
 
     class ClipTr(AdbTransport):
         def shell(self, serial: str, shell_cmd: str, **kwargs):  # type: ignore[override]
+            cancel_tok = kwargs.get("cancel_token")
+            if cancel_tok is not None:
+                cancel_tok.check()
             cmds.append(shell_cmd)
             if "service call clipboard 4 " in shell_cmd:
                 return ShellResult(prev_reply, "", 0, 10.0)
@@ -145,6 +177,28 @@ def test_input_text_restore_clipboard() -> None:
     assert len(set_calls) == 2
     assert get_idx < set_calls[0] < paste_idx < set_calls[1]
 
+    # Regression: cancelled token before get_clipboard_text MUST propagate TaskCancelledError (never swallowed)
+    tok_pre = CancellationToken()
+    tok_pre.cancel("barge_in")
+    with pytest.raises(TaskCancelledError):
+        input_text(tr, "3B157Q00CAX00000", "新输入中文", state=unlocked, restore_clipboard=True, cancel_token=tok_pre)
+
+    # Regression: cancellation during paste still runs best-effort clipboard restore with cancel_token=None
+    cmds.clear()
+    tok_mid = CancellationToken()
+
+    class MidCancelTr(ClipTr):
+        def shell(self, serial: str, shell_cmd: str, **kwargs):  # type: ignore[override]
+            if "KEYCODE_PASTE" in shell_cmd:
+                tok_mid.cancel("mid_paste_cancel")
+                tok_mid.check()
+            return super().shell(serial, shell_cmd, **kwargs)
+
+    with pytest.raises(TaskCancelledError):
+        input_text(MidCancelTr(auto_start_server=False), "3B157Q00CAX00000", "新输入中文", state=unlocked, restore_clipboard=True, cancel_token=tok_mid)
+    # Two clipboard set calls: set new + finally best-effort restore even after cancellation!
+    assert sum(1 for c in cmds if "service call clipboard 1 " in c) == 2
+
 
 def test_system_ops_parsers_and_validators() -> None:
     assert resolve_setting_action("bluetooth") == "android.settings.BLUETOOTH_SETTINGS"
@@ -152,6 +206,14 @@ def test_system_ops_parsers_and_validators() -> None:
     assert resolve_setting_action("android.settings.WIFI_SETTINGS") == "android.settings.WIFI_SETTINGS"
     with pytest.raises(ValueError):
         resolve_setting_action("unknown_setting_xyz")
+    # Regression: arbitrary android.intent.action.* (like FACTORY_RESET / CALL / UNINSTALL) rejected
+    for dangerous_intent in (
+        "android.intent.action.FACTORY_RESET",
+        "android.intent.action.UNINSTALL_PACKAGE",
+        "android.intent.action.CALL",
+    ):
+        with pytest.raises(ValueError):
+            resolve_setting_action(dangerous_intent)
 
     assert validate_url_uri("https://example.com/a?b=1") == "https://example.com/a?b=1"
     with pytest.raises(ValueError):
@@ -232,7 +294,47 @@ def test_controller_normalized_gestures_system_ops_and_fast_package_wait() -> No
         with pytest.raises(ValueError):
             phone.tap(x=float("nan"), y=0.5, normalized=True)
         with pytest.raises(ValueError):
+            phone.tap(x=True, y=False, normalized=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
             phone.swipe(x1=1.2, y1=0.5, x2=0.5, y2=0.5, normalized=True)
+        with pytest.raises(ValueError):
+            phone.key_combo("ca")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            phone.clipboard_set(None)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            phone.statusbar("invalid_panel")
+
+        # Regression: clamped interval_ms / duration_ms returned accurately; negative rejected
+        assert phone.double_tap(x=10, y=10, interval_ms=5)["interval_ms"] == 20
+        assert phone.drag_and_drop(10, 10, 20, 20, duration_ms=10)["duration_ms"] == 100
+        with pytest.raises(ValueError):
+            phone.tap(x=10, y=10, long_press_ms=-1)
+
+        # Regression: app_details validates package BEFORE guard and binds confirm_token to exact package
+        with pytest.raises(ValueError):
+            phone.open_setting("app_details", package=None)
+        with pytest.raises(GuardBlockedError) as g_app:
+            phone.open_setting("app_details", package="com.example.benign")
+        tok_benign = g_app.value.confirmation["confirm_token"]
+        # Token for benign package MUST NOT replay for Alipay!
+        with pytest.raises(GuardBlockedError):
+            phone.open_setting("app_details", package="com.eg.android.AlipayGphone", confirm_token=tok_benign)
+        assert phone.open_setting("app_details", package="com.example.benign", confirm_token=tok_benign)["ok"] is True
+
+        # Regression: wait_for rejects empty/whitespace strings, bool/inf/out-of-range timeouts
+        for bad_kwargs in (
+            {"package": ""},
+            {"package": "   "},
+            {"text": ""},
+            {"desc": "   "},
+            {"res_id": ""},
+            {"package": "com.android.settings", "timeout_sec": float("inf")},
+            {"package": "com.android.settings", "timeout_sec": 9999},
+            {"package": "com.android.settings", "timeout_sec": True},
+            {"package": "com.android.settings", "poll_interval_sec": 0},
+        ):
+            with pytest.raises(ValueError):
+                phone.wait_for(**bad_kwargs)  # type: ignore[arg-type]
 
         # wait_for(package=...) uses fast state polling and NEVER invokes uiautomator
         tr.pkg = "com.android.settings"

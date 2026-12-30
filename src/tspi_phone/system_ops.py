@@ -47,6 +47,23 @@ SETTING_ACTIONS: dict[str, str] = {
 
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _SAFE_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$")
+_EXPLICIT_SETTINGS_ACTION_RE = re.compile(r"^android\.settings\.[A-Z0-9_]+$")
+_AM_START_ERROR_TOKENS: tuple[str, ...] = (
+    "Error type",
+    "Error:",
+    "SecurityException",
+    "Permission Denial",
+    "unable to resolve Intent",
+    "Exception occurred",
+)
+_STATUSBAR_SUBCOMMANDS: dict[str, tuple[str, str]] = {
+    "notifications": ("notifications", "expand-notifications"),
+    "expand": ("notifications", "expand-notifications"),
+    "settings": ("settings", "expand-settings"),
+    "quick_settings": ("settings", "expand-settings"),
+    "collapse": ("collapse", "collapse"),
+    "close": ("collapse", "collapse"),
+}
 _BATTERY_STATUS_MAP: dict[int, str] = {
     1: "unknown",
     2: "charging",
@@ -89,23 +106,42 @@ class SystemInfo:
 
 
 def resolve_setting_action(name: str) -> str:
-    """Resolve a friendly setting name (English/Chinese) or explicit `android.settings.*` action."""
-    raw = (name or "").strip()
+    """Resolve a friendly setting name (English/Chinese) or explicit `android.settings.*` action.
+
+    Arbitrary `android.intent.action.*` strings outside `SETTING_ACTIONS` are rejected so
+    dangerous intents (e.g. FACTORY_RESET, CALL, UNINSTALL_PACKAGE) cannot be invoked here.
+    """
+    if not isinstance(name, str):
+        raise ValueError("setting name must be a string")
+    raw = name.strip()
     if not raw:
         raise ValueError("setting name must not be empty")
     low = raw.lower()
     if low in SETTING_ACTIONS:
         return SETTING_ACTIONS[low]
-    if re.match(r"^android\.(?:settings|intent\.action)\.[A-Z0-9_]+$", raw):
+    if _EXPLICIT_SETTINGS_ACTION_RE.match(raw):
         return raw
     raise ValueError(
-        f"Unknown setting {name!r}. Supported: {', '.join(sorted(k for k in SETTING_ACTIONS if k.isascii()))}"
+        f"Unknown or disallowed setting {name!r}. Supported aliases: "
+        f"{', '.join(sorted(k for k in SETTING_ACTIONS if k.isascii()))} or explicit android.settings.*"
     )
+
+
+def validate_package_name(package: str | None) -> str:
+    """Validate an Android package identifier (e.g. `com.android.settings`)."""
+    if not isinstance(package, str):
+        raise ValueError("package must be a non-empty valid Android package string")
+    pkg = package.strip()
+    if not pkg or not _SAFE_PACKAGE_RE.match(pkg):
+        raise ValueError(f"Invalid Android package name: {package!r}")
+    return pkg
 
 
 def validate_url_uri(uri: str) -> str:
     """Validate an http(s) URL or Android deep-link URI before invoking `am start -a VIEW`."""
-    clean = (uri or "").strip()
+    if not isinstance(uri, str):
+        raise ValueError("url/uri must be a string")
+    clean = uri.strip()
     if not clean:
         raise ValueError("url/uri must not be empty")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
@@ -113,6 +149,22 @@ def validate_url_uri(uri: str) -> str:
     if not _URI_SCHEME_RE.match(clean):
         raise ValueError(f"url/uri must start with a valid scheme (e.g. https://...): {uri!r}")
     return clean
+
+
+def normalize_statusbar_panel(panel: str) -> tuple[str, str]:
+    """Validate statusbar panel and return `(canonical_panel, cmd_statusbar_subcommand)`."""
+    if not isinstance(panel, str):
+        raise ValueError("statusbar panel must be a string")
+    p = panel.strip().lower()
+    if p not in _STATUSBAR_SUBCOMMANDS:
+        raise ValueError(f"statusbar panel must be notifications|settings|collapse, got {panel!r}")
+    return _STATUSBAR_SUBCOMMANDS[p]
+
+
+def _check_am_start_failed(res_ok: bool, combined: str) -> bool:
+    if not res_ok:
+        return True
+    return any(tok in combined for tok in _AM_START_ERROR_TOKENS)
 
 
 def open_url(
@@ -127,7 +179,7 @@ def open_url(
     t0 = time.perf_counter()
     cmd = f"am start -W -a android.intent.action.VIEW -d {shlex.quote(clean)}"
     res = transport.shell(serial, cmd, timeout_sec=12.0, cancel_token=cancel_token)
-    if not res.ok or "Error type" in res.combined or "Activity not started, unable to resolve Intent" in res.combined:
+    if _check_am_start_failed(res.ok, res.combined):
         raise AdbTransportError(
             f"Failed to open URI {clean!r}: {res.combined[:260]}",
             details={"url": clean},
@@ -152,25 +204,27 @@ def open_setting(
     intent_action = resolve_setting_action(setting)
     t0 = time.perf_counter()
     cmd_parts = ["am", "start", "-W", "-a", intent_action]
+    resolved_pkg: str | None = None
     if intent_action == "android.settings.APPLICATION_DETAILS_SETTINGS":
-        pkg = (package or "").strip()
-        if not pkg or not _SAFE_PACKAGE_RE.match(pkg):
-            raise ValueError("open_setting('app_details') requires a valid Android package name")
-        cmd_parts += ["-d", f"package:{pkg}"]
+        resolved_pkg = validate_package_name(package)
+        cmd_parts += ["-d", f"package:{resolved_pkg}"]
     cmd = " ".join(shlex.quote(p) for p in cmd_parts)
     res = transport.shell(serial, cmd, timeout_sec=12.0, cancel_token=cancel_token)
-    if not res.ok or "Error type" in res.combined or "unable to resolve Intent" in res.combined:
+    if _check_am_start_failed(res.ok, res.combined):
         raise AdbTransportError(
             f"Failed to open setting {setting!r} ({intent_action}): {res.combined[:260]}",
             details={"setting": setting, "intent_action": intent_action},
         )
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "action": "open_setting",
         "setting": setting,
         "intent_action": intent_action,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
+    if resolved_pkg is not None:
+        out["package"] = resolved_pkg
+    return out
 
 
 def open_global_search(
@@ -187,7 +241,7 @@ def open_global_search(
         timeout_sec=12.0,
         cancel_token=cancel_token,
     )
-    if not res.ok or "Error type" in res.combined or "unable to resolve Intent" in res.combined:
+    if _check_am_start_failed(res.ok, res.combined):
         raise AdbTransportError(
             f"Failed to launch global search: {res.combined[:260]}",
             details={"intent_action": "android.search.action.GLOBAL_SEARCH"},
@@ -208,25 +262,14 @@ def control_statusbar(
     cancel_token: CancelLike | None = None,
 ) -> dict[str, Any]:
     """Expand notifications, expand quick settings, or collapse status bar."""
-    p = (panel or "").strip().lower()
-    mapping = {
-        "notifications": "expand-notifications",
-        "expand": "expand-notifications",
-        "settings": "expand-settings",
-        "quick_settings": "expand-settings",
-        "collapse": "collapse",
-        "close": "collapse",
-    }
-    if p not in mapping:
-        raise ValueError(f"statusbar panel must be notifications|settings|collapse, got {panel!r}")
-    sub = mapping[p]
+    canonical, sub = normalize_statusbar_panel(panel)
     res = transport.shell(serial, f"cmd statusbar {sub}", timeout_sec=6.0, cancel_token=cancel_token)
     if not res.ok:
         raise AdbTransportError(f"cmd statusbar {sub} failed: {res.combined[:200]}")
     return {
         "ok": True,
         "action": "statusbar",
-        "panel": p,
+        "panel": canonical,
         "command": sub,
         "elapsed_ms": res.elapsed_ms,
     }

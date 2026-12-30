@@ -55,11 +55,13 @@ from .state import ScreenState, query_screen_state
 from .system_ops import (
     SystemInfo,
     control_statusbar as _control_statusbar,
+    normalize_statusbar_panel,
     open_global_search as _open_global_search,
     open_setting as _open_setting,
     open_url as _open_url,
     query_system_info,
     resolve_setting_action,
+    validate_package_name,
     validate_url_uri,
 )
 from .transport import AdbTransport, CancelLike
@@ -413,6 +415,14 @@ class PhoneController:
             return self._ui_cache
         return None
 
+    @staticmethod
+    def _require_non_neg_int(val: Any, name: str) -> int:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"{name} must be an integer, got {val!r}")
+        if val < 0:
+            raise ValueError(f"{name} must be >= 0, got {val}")
+        return val
+
     def _resolve_pixel_point(
         self,
         x: float,
@@ -422,6 +432,8 @@ class PhoneController:
         state: ScreenState,
         cancel_token: CancelLike | None = None,
     ) -> tuple[int, int]:
+        if isinstance(x, bool) or isinstance(y, bool) or not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+            raise ValueError(f"Coordinates must be finite numbers (not bool), got ({x!r}, {y!r})")
         xf, yf = float(x), float(y)
         if not (math.isfinite(xf) and math.isfinite(yf)):
             raise ValueError(f"Coordinates must be finite numbers, got ({x!r}, {y!r})")
@@ -454,6 +466,8 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Tap or long-press by `#ref`, locator (`text`/`desc`/`res_id`), or `(x, y)` coordinates."""
+        raw_lp = self._require_non_neg_int(long_press_ms, "long_press_ms")
+        eff_lp = max(100, min(10000, raw_lp)) if raw_lp > 0 else 0
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
@@ -480,7 +494,7 @@ class PhoneController:
                 raise ValueError("tap requires either (x, y), ref, or text/desc/res_id locator")
 
             self.guard.check_or_raise(
-                action_kind="long_press" if long_press_ms > 0 else "tap",
+                action_kind="long_press" if eff_lp > 0 else "tap",
                 action_target=target_str,
                 state=st,
                 target_element=target_el,
@@ -488,15 +502,17 @@ class PhoneController:
                 confirm_token=confirm_token,
             )
 
-            res = _tap(self.transport, serial, px, py, long_press_ms=long_press_ms, cancel_token=cancel_token)
+            res = _tap(self.transport, serial, px, py, long_press_ms=eff_lp, cancel_token=cancel_token)
             self.invalidate_ui_cache()
             out: dict[str, Any] = {
                 "ok": True,
-                "action": "long_press" if long_press_ms > 0 else "tap",
+                "action": "long_press" if eff_lp > 0 else "tap",
                 "x": px,
                 "y": py,
                 "elapsed_ms": res.elapsed_ms,
             }
+            if eff_lp > 0:
+                out["long_press_ms"] = eff_lp
             if target_el is not None:
                 out["element"] = target_el.compact_dict()
             return out
@@ -517,6 +533,8 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Double-tap by `#ref`, UI locator, or `(x, y)` coordinates within Android DoubleTapTimeout."""
+        raw_gap = self._require_non_neg_int(interval_ms, "interval_ms")
+        eff_gap = max(20, min(400, raw_gap))
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
@@ -551,14 +569,14 @@ class PhoneController:
                 confirm_token=confirm_token,
             )
 
-            res = _double_tap(self.transport, serial, px, py, interval_ms=interval_ms, cancel_token=cancel_token)
+            res = _double_tap(self.transport, serial, px, py, interval_ms=eff_gap, cancel_token=cancel_token)
             self.invalidate_ui_cache()
             out: dict[str, Any] = {
                 "ok": True,
                 "action": "double_tap",
                 "x": px,
                 "y": py,
-                "interval_ms": interval_ms,
+                "interval_ms": eff_gap,
                 "elapsed_ms": res.elapsed_ms,
             }
             if target_el is not None:
@@ -590,6 +608,8 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Swipe by explicit endpoints (pixel or normalized 0..1) or semantic direction."""
+        raw_dur = self._require_non_neg_int(duration_ms, "duration_ms")
+        eff_dur = max(30, min(10000, raw_dur))
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
@@ -620,7 +640,7 @@ class PhoneController:
                 sy1,
                 sx2,
                 sy2,
-                duration_ms=duration_ms,
+                duration_ms=eff_dur,
                 cancel_token=cancel_token,
             )
             self.invalidate_ui_cache()
@@ -629,7 +649,7 @@ class PhoneController:
                 "action": "swipe",
                 "from": [sx1, sy1],
                 "to": [sx2, sy2],
-                "duration_ms": duration_ms,
+                "duration_ms": eff_dur,
                 "elapsed_ms": res.elapsed_ms,
             }
 
@@ -646,6 +666,8 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Drag and drop from (x1, y1) to (x2, y2) via native Android `input draganddrop`."""
+        raw_dur = self._require_non_neg_int(duration_ms, "duration_ms")
+        eff_dur = max(100, min(15000, raw_dur))
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
@@ -670,7 +692,7 @@ class PhoneController:
                 sy1,
                 sx2,
                 sy2,
-                duration_ms=duration_ms,
+                duration_ms=eff_dur,
                 cancel_token=cancel_token,
             )
             self.invalidate_ui_cache()
@@ -679,7 +701,7 @@ class PhoneController:
                 "action": "drag_and_drop",
                 "from": [sx1, sy1],
                 "to": [sx2, sy2],
-                "duration_ms": duration_ms,
+                "duration_ms": eff_dur,
                 "elapsed_ms": res.elapsed_ms,
             }
 
@@ -721,8 +743,10 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Inject a simultaneous multi-key chord via `input keycombination` (guard-checked)."""
-        if not keys or len(keys) < 2:
-            raise ValueError("key_combo requires at least 2 keys (e.g. ['ctrl', 'a'])")
+        if isinstance(keys, (str, bytes)) or not keys or len(keys) < 2:
+            raise ValueError("key_combo requires a list/tuple of at least 2 keys (e.g. ['ctrl', 'a'])")
+        raw_hold = self._require_non_neg_int(hold_ms, "hold_ms")
+        eff_hold = max(10, min(5000, raw_hold)) if raw_hold > 0 else 0
         resolved = [resolve_keycode(k) for k in keys]
         with self._mu:
             serial = self.serial
@@ -734,14 +758,17 @@ class PhoneController:
                 ui_snapshot=self._fresh_cached_ui_for_guard(),
                 confirm_token=confirm_token,
             )
-            res = _key_combo(self.transport, serial, resolved, hold_ms=hold_ms, cancel_token=cancel_token)
+            res = _key_combo(self.transport, serial, resolved, hold_ms=eff_hold, cancel_token=cancel_token)
             self.invalidate_ui_cache()
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
                 "action": "key_combo",
                 "keycodes": resolved,
                 "elapsed_ms": res.elapsed_ms,
             }
+            if eff_hold > 0:
+                out["hold_ms"] = eff_hold
+            return out
 
     def clipboard_get(
         self,
@@ -773,6 +800,8 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Write UTF-8/Chinese text to Android primary clipboard (guard-checked)."""
+        if not isinstance(text, str):
+            raise ValueError(f"clipboard_set text must be a string, got {type(text).__name__}")
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
@@ -1029,17 +1058,23 @@ class PhoneController:
     ) -> dict[str, Any]:
         """Open an Android Settings screen directly via standard Intent action (guard-checked)."""
         intent_action = resolve_setting_action(setting)
+        validated_pkg: str | None = None
+        guard_target = intent_action
+        if intent_action == "android.settings.APPLICATION_DETAILS_SETTINGS":
+            validated_pkg = validate_package_name(package)
+            guard_target = f"{intent_action}:{validated_pkg}"
+
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="open_setting",
-                action_target=intent_action,
+                action_target=guard_target,
                 state=st,
                 ui_snapshot=self._fresh_cached_ui_for_guard(),
                 confirm_token=confirm_token,
             )
-            res = _open_setting(self.transport, serial, setting, package=package, cancel_token=cancel_token)
+            res = _open_setting(self.transport, serial, setting, package=validated_pkg, cancel_token=cancel_token)
             self.invalidate_ui_cache()
             return res
 
@@ -1072,19 +1107,19 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Control notification shade (`notifications` | `settings` | `collapse`)."""
-        p = (panel or "").strip().lower()
+        canonical, _ = normalize_statusbar_panel(panel)
         with self._mu:
             serial = self.serial
-            if p not in ("collapse", "close"):
+            if canonical != "collapse":
                 st = self.state(cancel_token=cancel_token)
                 self.guard.check_or_raise(
                     action_kind="statusbar",
-                    action_target=p,
+                    action_target=canonical,
                     state=st,
                     ui_snapshot=self._fresh_cached_ui_for_guard(),
                     confirm_token=confirm_token,
                 )
-            res = _control_statusbar(self.transport, serial, panel=p, cancel_token=cancel_token)
+            res = _control_statusbar(self.transport, serial, panel=canonical, cancel_token=cancel_token)
             self.invalidate_ui_cache()
             return res
 
@@ -1116,12 +1151,40 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Interruptibly wait for a foreground package change and/or matching UI element."""
-        if text is None and desc is None and res_id is None and package is None:
-            raise ValueError("wait_for requires at least one of text, desc, res_id, or package")
-        deadline = time.monotonic() + max(0.1, float(timeout_sec))
+        def _clean_opt_query(val: str | None, name: str) -> str | None:
+            if val is None:
+                return None
+            if not isinstance(val, str):
+                raise ValueError(f"{name} must be a string, got {type(val).__name__}")
+            s = val.strip()
+            if not s:
+                raise ValueError(f"{name} must not be empty or whitespace-only")
+            return s
+
+        c_text = _clean_opt_query(text, "text")
+        c_desc = _clean_opt_query(desc, "desc")
+        c_res_id = _clean_opt_query(res_id, "res_id")
+        c_pkg = _clean_opt_query(package, "package")
+
+        if c_text is None and c_desc is None and c_res_id is None and c_pkg is None:
+            raise ValueError("wait_for requires at least one non-empty text, desc, res_id, or package")
+
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
+            raise ValueError(f"timeout_sec must be a finite number, got {timeout_sec!r}")
+        t_sec = float(timeout_sec)
+        if not math.isfinite(t_sec) or t_sec <= 0.0 or t_sec > 300.0:
+            raise ValueError(f"timeout_sec must be in (0, 300], got {timeout_sec!r}")
+
+        if isinstance(poll_interval_sec, bool) or not isinstance(poll_interval_sec, (int, float)):
+            raise ValueError(f"poll_interval_sec must be a finite number, got {poll_interval_sec!r}")
+        p_sec = float(poll_interval_sec)
+        if not math.isfinite(p_sec) or p_sec <= 0.0 or p_sec > 30.0:
+            raise ValueError(f"poll_interval_sec must be in (0, 30], got {poll_interval_sec!r}")
+
+        deadline = time.monotonic() + t_sec
         attempts = 0
-        pkg_only = package is not None and text is None and desc is None and res_id is None
-        pkg_q = package.strip().lower() if package else None
+        pkg_only = c_pkg is not None and c_text is None and c_desc is None and c_res_id is None
+        pkg_q = c_pkg.lower() if c_pkg is not None else None
 
         while True:
             if cancel_token is not None:
@@ -1136,12 +1199,11 @@ class PhoneController:
                 pkg_ok = (cur_pkg == pkg_q) if exact else (pkg_q in cur_pkg)
 
             if pkg_only:
-                if pkg_ok:
-                    assert st is not None
+                if pkg_ok and st is not None:
                     return {"found": True, "attempts": attempts, "state": st.as_dict()}
             elif pkg_ok:
                 snap = self.ui_tree(mode="full", force_refresh=True, cancel_token=cancel_token)
-                matches = snap.find_matches(text=text, desc=desc, res_id=res_id, exact=exact)
+                matches = snap.find_matches(text=c_text, desc=c_desc, res_id=c_res_id, exact=exact)
                 if matches:
                     out: dict[str, Any] = {
                         "found": True,
@@ -1154,8 +1216,8 @@ class PhoneController:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                return {"found": False, "attempts": attempts, "timeout_sec": timeout_sec}
-            wait_s = min(max(0.05, float(poll_interval_sec)), remaining)
+                return {"found": False, "attempts": attempts, "timeout_sec": t_sec}
+            wait_s = min(max(0.05, p_sec), remaining)
             if cancel_token is not None and hasattr(cancel_token, "sleep"):
                 cancel_token.sleep(wait_s)
             else:
