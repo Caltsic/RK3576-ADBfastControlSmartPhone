@@ -15,10 +15,14 @@ from typing import Any, Mapping, Protocol
 from .config import DEFAULT_ADB_HOST, DEFAULT_ADB_PORT, DEFAULT_COMMAND_TIMEOUT_SEC
 from .exceptions import AdbTransportError, EmulatorBlockedError, TaskCancelledError
 
-# ADB shell,v2 packet IDs
+# ADB shell,v2 packet IDs (AOSP shell_protocol.h)
+_SHELL_V2_STDIN = 0
 _SHELL_V2_STDOUT = 1
 _SHELL_V2_STDERR = 2
 _SHELL_V2_EXIT = 3
+_SHELL_V2_CLOSE_STDIN = 4
+_SHELL_V2_MAX_STDIN_CHUNK = 32_768
+_SHELL_V2_MAX_PACKET_BYTES = 16 * 1024 * 1024
 
 _BLOCKED_SERIAL_RE = re.compile(
     r"^(?:emulator-\d+|(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):5555)$",
@@ -137,6 +141,292 @@ def _read_adb_len_payload(sock: socket.socket) -> bytes:
     return _recv_exact(sock, ln) if ln > 0 else b""
 
 
+class ShellV2Stream:
+    """Persistent bidirectional ADB `shell,v2` stream with cancellation, framing, and memory caps."""
+
+    def __init__(self, sock: socket.socket, *, max_stderr_bytes: int = 32_768) -> None:
+        self._sock = sock
+        self._closed = False
+        self._eof = False
+        self._exit_code: int | None = None
+        self._stdout_buf = bytearray()
+        self._stderr_buf = bytearray()
+        self._max_stderr_bytes = max(1024, int(max_stderr_bytes))
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def eof(self) -> bool:
+        return self._eof
+
+    @property
+    def exit_code(self) -> int | None:
+        return self._exit_code
+
+    def abort(self) -> None:
+        """Unconditionally shut down and close the underlying TCP socket (thread-safe/idempotent)."""
+        self._closed = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self.abort()
+
+    def _append_stderr(self, payload: bytes) -> None:
+        if not payload:
+            return
+        self._stderr_buf.extend(payload)
+        overflow = len(self._stderr_buf) - self._max_stderr_bytes
+        if overflow > 0:
+            del self._stderr_buf[:overflow]
+
+    def take_stderr(self) -> str:
+        """Return accumulated stderr text since last drain and clear the internal buffer."""
+        if not self._stderr_buf:
+            return ""
+        text = self._stderr_buf.decode("utf-8", errors="replace")
+        self._stderr_buf.clear()
+        return text
+
+    def write_stdin(
+        self,
+        data: bytes,
+        *,
+        timeout_sec: float = 5.0,
+        cancel_token: CancelLike | None = None,
+        close_stdin: bool = False,
+    ) -> None:
+        """Send raw bytes to the remote process stdin via `shell,v2` `ID_STDIN` packets."""
+        if cancel_token is not None:
+            cancel_token.check()
+        if self._closed or self._eof:
+            raise AdbTransportError("Cannot write stdin to closed shell,v2 stream")
+        if not data and not close_stdin:
+            return
+        hook_handle = None
+        try:
+            if cancel_token is not None:
+                hook_handle = cancel_token.register_cancel_hook(self.abort)
+                if cancel_token.is_cancelled:
+                    self.abort()
+                    cancel_token.check()
+            self._sock.settimeout(max(0.05, float(timeout_sec)))
+            if not data and close_stdin:
+                self._sock.sendall(struct.pack("<BI", _SHELL_V2_CLOSE_STDIN, 0))
+            else:
+                for off in range(0, len(data), _SHELL_V2_MAX_STDIN_CHUNK):
+                    chunk = data[off : off + _SHELL_V2_MAX_STDIN_CHUNK]
+                    frame = struct.pack("<BI", _SHELL_V2_STDIN, len(chunk)) + chunk
+                    if close_stdin and off + _SHELL_V2_MAX_STDIN_CHUNK >= len(data):
+                        frame += struct.pack("<BI", _SHELL_V2_CLOSE_STDIN, 0)
+                    self._sock.sendall(frame)
+            if cancel_token is not None:
+                cancel_token.check()
+        except TaskCancelledError:
+            raise
+        except socket.timeout as exc:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise TaskCancelledError("ADB shell,v2 stdin write cancelled") from exc
+            raise AdbTransportError(f"ADB shell,v2 stdin write timed out after {timeout_sec}s") from exc
+        except OSError as exc:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise TaskCancelledError("ADB shell,v2 stdin write cancelled") from exc
+            raise AdbTransportError(f"ADB shell,v2 stdin write failed: {exc}") from exc
+        finally:
+            if cancel_token is not None and hook_handle is not None:
+                cancel_token.unregister_cancel_hook(hook_handle)
+
+    def close_stdin(self, *, timeout_sec: float = 1.0) -> None:
+        """Best-effort send `ID_CLOSE_STDIN` to deliver immediate EOF to the remote process."""
+        if self._closed or self._eof:
+            return
+        try:
+            self._sock.settimeout(max(0.05, float(timeout_sec)))
+            self._sock.sendall(struct.pack("<BI", _SHELL_V2_CLOSE_STDIN, 0))
+        except OSError:
+            pass
+
+    def _read_one_packet(self, *, deadline: float) -> tuple[int, bytes] | None:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise socket.timeout("deadline expired")
+        self._sock.settimeout(rem)
+        hdr = bytearray()
+        while len(hdr) < 5:
+            chunk = self._sock.recv(5 - len(hdr))
+            if not chunk:
+                if not hdr:
+                    self._eof = True
+                    return None
+                raise AdbTransportError(
+                    f"Unexpected EOF from ADB shell,v2 stream (expected 5 header bytes, got {len(hdr)})"
+                )
+            hdr.extend(chunk)
+            if len(hdr) < 5:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise socket.timeout("deadline expired")
+                self._sock.settimeout(rem)
+
+        pkt_id = hdr[0]
+        pkt_len = struct.unpack("<I", hdr[1:5])[0]
+        if pkt_len > _SHELL_V2_MAX_PACKET_BYTES:
+            raise AdbTransportError(f"Malformed ADB shell,v2 packet length: {pkt_len}")
+
+        payload = bytearray()
+        while len(payload) < pkt_len:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise socket.timeout("deadline expired")
+            self._sock.settimeout(rem)
+            chunk = self._sock.recv(min(65536, pkt_len - len(payload)))
+            if not chunk:
+                raise AdbTransportError(
+                    f"Unexpected EOF from ADB shell,v2 payload (expected {pkt_len} bytes, got {len(payload)})"
+                )
+            payload.extend(chunk)
+
+        if pkt_id == _SHELL_V2_EXIT:
+            self._exit_code = payload[0] if payload else 0
+            self._eof = True
+        return pkt_id, bytes(payload)
+
+    @staticmethod
+    def _scan_marker_line(
+        buf: bytearray,
+        markers: tuple[bytes, ...],
+        start_pos: int,
+    ) -> tuple[tuple[bytes, int, int, int] | None, int]:
+        pos = start_pos
+        while True:
+            nl = buf.find(b"\n", pos)
+            if nl == -1:
+                return None, pos
+            line_end = nl - 1 if (nl > pos and buf[nl - 1] == 0x0D) else nl
+            for mk in markers:
+                mk_len = len(mk)
+                if line_end - pos >= mk_len and buf[pos : pos + mk_len] == mk:
+                    rest = pos + mk_len
+                    if rest == line_end or buf[rest] == 0x20:
+                        return (mk, pos, line_end, nl + 1), nl + 1
+            pos = nl + 1
+
+    def read_until_any_marker(
+        self,
+        markers: tuple[bytes, ...],
+        *,
+        timeout_sec: float = 10.0,
+        max_bytes: int = 4 * 1024 * 1024,
+        cancel_token: CancelLike | None = None,
+    ) -> tuple[bytes | None, bytes, bytes, str]:
+        """Read stdout/stderr packets until a line starts with any marker in `markers` or EOF.
+
+        Returns `(matched_marker, body_before_marker, marker_line_bytes, stderr_text)`.
+        When EOF / `ID_EXIT` arrives before any marker, `matched_marker` is `None`.
+        """
+        if cancel_token is not None:
+            cancel_token.check()
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        scan_pos = 0
+
+        # Check already-buffered stdout before hitting the socket
+        hit, scan_pos = self._scan_marker_line(self._stdout_buf, markers, scan_pos)
+        if hit is not None:
+            mk, line_start, line_end, next_pos = hit
+            body = bytes(self._stdout_buf[:line_start])
+            mk_line = bytes(self._stdout_buf[line_start:line_end])
+            del self._stdout_buf[:next_pos]
+            return mk, body, mk_line, self.take_stderr()
+
+        if self._closed or self._eof:
+            body = bytes(self._stdout_buf)
+            self._stdout_buf.clear()
+            return None, body, b"", self.take_stderr()
+
+        hook_handle = None
+        try:
+            if cancel_token is not None:
+                hook_handle = cancel_token.register_cancel_hook(self.abort)
+                if cancel_token.is_cancelled:
+                    self.abort()
+                    cancel_token.check()
+
+            while True:
+                pkt = self._read_one_packet(deadline=deadline)
+                if pkt is None:
+                    break
+                pkt_id, payload = pkt
+                if pkt_id == _SHELL_V2_STDOUT:
+                    if payload:
+                        self._stdout_buf.extend(payload)
+                        if len(self._stdout_buf) > max_bytes:
+                            raise AdbTransportError(
+                                f"ADB shell,v2 frame exceeded max_bytes={max_bytes}",
+                                details={"bytes": len(self._stdout_buf)},
+                            )
+                        hit, scan_pos = self._scan_marker_line(self._stdout_buf, markers, scan_pos)
+                        if hit is not None:
+                            mk, line_start, line_end, next_pos = hit
+                            body = bytes(self._stdout_buf[:line_start])
+                            mk_line = bytes(self._stdout_buf[line_start:line_end])
+                            del self._stdout_buf[:next_pos]
+                            return mk, body, mk_line, self.take_stderr()
+                elif pkt_id == _SHELL_V2_STDERR:
+                    self._append_stderr(payload)
+                elif pkt_id == _SHELL_V2_EXIT:
+                    break
+
+            if cancel_token is not None:
+                cancel_token.check()
+            body = bytes(self._stdout_buf)
+            self._stdout_buf.clear()
+            return None, body, b"", self.take_stderr()
+        except TaskCancelledError:
+            raise
+        except AdbTransportError:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                cancel_token.check()
+            raise
+        except socket.timeout as exc:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise TaskCancelledError("ADB shell,v2 read cancelled") from exc
+            raise AdbTransportError(f"ADB shell,v2 stream timed out after {timeout_sec}s") from exc
+        except OSError as exc:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise TaskCancelledError("ADB shell,v2 read cancelled") from exc
+            raise AdbTransportError(f"ADB shell,v2 stream failed: {exc}") from exc
+        finally:
+            if cancel_token is not None and hook_handle is not None:
+                cancel_token.unregister_cancel_hook(hook_handle)
+
+    def wait_exit(self, *, timeout_sec: float = 0.6) -> int | None:
+        """Best-effort drain until `ID_EXIT` or EOF within `timeout_sec` (used on graceful shutdown)."""
+        if self._closed or self._eof:
+            return self._exit_code
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        try:
+            while not self._eof:
+                pkt = self._read_one_packet(deadline=deadline)
+                if pkt is None:
+                    break
+                pkt_id, payload = pkt
+                if pkt_id == _SHELL_V2_STDERR:
+                    self._append_stderr(payload)
+                elif pkt_id == _SHELL_V2_EXIT:
+                    break
+        except (socket.timeout, OSError, AdbTransportError):
+            pass
+        return self._exit_code
+
+
 class AdbTransport:
     """Fast direct-TCP ADB server client (`127.0.0.1:5037`) with safe subprocess fallback."""
 
@@ -158,6 +448,60 @@ class AdbTransport:
     @property
     def adb_binary(self) -> str:
         return resolve_adb_binary(self._adb_path)
+
+    @property
+    def supports_shell_v2_stream(self) -> bool:
+        """True when `open_shell_v2_stream()` is backed by a real or overridden stream transport."""
+        cls = type(self)
+        if cls.open_shell_v2_stream is not AdbTransport.open_shell_v2_stream:
+            return True
+        return cls.shell is AdbTransport.shell
+
+    def open_shell_v2_stream(
+        self,
+        serial: str,
+        shell_cmd: str,
+        *,
+        timeout_sec: float | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> ShellV2Stream:
+        """Open a persistent bidirectional `shell,v2,raw:<shell_cmd>` stream."""
+        clean_serial = ensure_allowed_serial(serial)
+        eff_timeout = self.default_timeout_sec if timeout_sec is None else timeout_sec
+        try:
+            sock, hook_handle = self._open_service(
+                f"shell,v2,raw:{shell_cmd}",
+                serial=clean_serial,
+                timeout_sec=eff_timeout,
+                cancel_token=cancel_token,
+            )
+        except AdbTransportError as exc:
+            adb_err = str(exc.details.get("adb_error") or "").lower()
+            if any(tok in adb_err for tok in ("raw", "unknown", "invalid", "unsupported")):
+                sock, hook_handle = self._open_service(
+                    f"shell,v2:{shell_cmd}",
+                    serial=clean_serial,
+                    timeout_sec=eff_timeout,
+                    cancel_token=cancel_token,
+                )
+            else:
+                raise
+        try:
+            if cancel_token is not None and hook_handle is not None:
+                cancel_token.unregister_cancel_hook(hook_handle)
+            if cancel_token is not None and cancel_token.is_cancelled:
+                cancel_token.check()
+            return ShellV2Stream(sock)
+        except BaseException:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
 
     def ensure_server_running(self, timeout_sec: float = 8.0) -> None:
         """Start the local ADB daemon safely with `ADB_LOCAL_TRANSPORT_MAX_PORT=0`."""

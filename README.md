@@ -12,11 +12,11 @@
    - 内置直连 ADB Server TCP 协议客户端（`127.0.0.1:5037`）与跨进程每设备 `flock`，杜绝多 Agent 并发打架与僵尸进程。
 2. **极速截屏与低上下文感知（实测提速 ~9x）**
    - **端侧 C 盒式滤波下采样器（`fastcap.c`）**：纯源码（~140 行 C，无第三方库），在 RK3576 上按需调用预装 `gcc -O3 -static` 编译为 arm64 静态二进制，流式接收 `screencap` 原始 RGBA 并实时完成抗锯齿盒式缩放后再经 USB 2.0 回传，结束立即删除手机端临时文件（零残留）；在不支持或无 `gcc` 环境自动回退至直连 Socket 原始 RGBA `exec:screencap`。
-   - **零空闲等待控件树引擎（`fastui` 三级级联 + 显式降级元数据）**：
-     1. **Tier 1 — `fastui`（默认，零 APK、零常驻）**：由纯 Python（`fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖）按需生成的 ~2.1 KiB 只读 DEX，复用 Android 系统内置 `UiAutomationShellWrapper` + `AccessibilityNodeInfoDumper` 直出 `<hierarchy>` 至 `/proc/self/fd/1`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（彻底根治抖音/B站/淘宝/地图/全局搜索等持续动效页卡死 10 秒并报 `ERROR: could not get idle state.`），静态页实测提速 **~1.8x（冷）/ 2.06x（热）**，执行完毕在 `finally:` 断开连接并立即删除临时 DEX 及 `oat` 侧车文件（零残留）；
+   - **零空闲等待控件树引擎（`fastui` 突发常驻循环 + 三级级联 + 显式降级元数据）**：
+     1. **Tier 1 — `fastui`（默认，零 APK、突发会话自动退出）**：由纯 Python（`fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖）按需生成的 ~2.8 KiB 只读 DEX，复用 Android 系统内置 `UiAutomationShellWrapper` + `AccessibilityNodeInfoDumper` 直出 `<hierarchy>` 至 `/proc/self/fd/1`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（彻底根治抖音/B站/淘宝/地图/全局搜索等持续动效页卡死 10 秒并报 `ERROR: could not get idle state.`）。默认开启短生命周期突发常驻模式（`fastui_daemon=True`，空闲 `8.0 s` 自动发送 `QUIT` 并执行 `wrapper.disconnect()` + `System.exit(0)`，断流/崩溃由 stdin EOF `< 1.1 s` 自动退出，支持 `fastui_daemon=False` 一键回退单次模式），热态单次控件树压至 **~83–127 ms**（较 PR #3 单次模式提速 **10–15x**，较原生 `uiautomator` 提速 **20–28x**），退出会话无条件清理进程、临时 DEX 及 `oat` 侧车文件（零残留）；
      2. **Tier 2 — 原生 `uiautomator dump --compressed /dev/tty`**：当系统签名或隐藏 API 变更导致 `fastui` 不可用时自动无缝回退；
      3. **Tier 3 — `dumpsys` 轻量视图回退（`mode="auto"`）**：仅当完整无障碍采集失败时回退，并在结果中**显式标注 `source="dumpsys"`、`degraded_from="full"`、`degraded_reason` 与 `text_omitted=true`**，防止 Agent 误把结构性缺文本的视图当作真实文本为空。
-   - **低上下文预算、语义折叠与可选 Set-of-Mark（`annotate_som=True`）**：递归将无交互子文本无损折叠进可点击父容器（保留可交互/密码子节点与 `ActionGuard` 关键词）、省去 JSON 冗余 `center` 像素，压缩 ~35–50% 上下文 token；支持在 `observe()` 中并行拉取 `state` + `fastui` + `fastcap`（热态 `~1.18–1.24 s`，较串行立省 ~640 ms），并可选单遍绘制 `#ref` SoM 视觉标号（严格 `<= 96 KiB`）。
+   - **低上下文预算、语义折叠与可选 Set-of-Mark（`annotate_som=True`）**：递归将无交互子文本无损折叠进可点击父容器（保留可交互/密码子节点、`exact=True` 分段精确匹配与 `ActionGuard` 关键词）、省去 JSON 冗余 `center` 像素，压缩 ~35–50% 上下文 token；支持在 `observe()` 中并行拉取 `state` + 突发 `fastui` + `fastcap`（热态全量感知 **`~310–370 ms`**，纯状态+控件树 **`~188 ms`**），并可选单遍绘制 `#ref` SoM 视觉标号（严格 `<= 96 KiB`）。
 3. **免 APK 中文输入多策略级联**
    - 针对 Android 16 原生 `input text "中文"` 直接触发 `NullPointerException` 崩溃的问题，内置多级无痛策略：
      1. 检测到 `ADBKeyboard` 时优先使用 `ADB_INPUT_B64` 广播；
@@ -40,7 +40,7 @@
 | 亮屏彩色截图 + 缩略 JPEG | `screencap -p` + PIL：`3003 ms`（4.56 MB PNG） | 端侧 `fastcap` 盒式下采样 + RK3576 JPEG | **301–416 ms（MCP 热会话）/ 470–571 ms（冷启动含推送清理）**，提速 **6.4–10x**，体积 `<= 96 KiB` |
 | 无 C 工具回退截图 | `screencap -p` + PIL：`3003 ms` | 直连 Socket 原始 RGBA `exec:screencap` | **1079 ms** 端到端 JPEG（提速 **2.8x**） |
 | 设备/窗口/锁屏/`FLAG_SECURE` 状态 | 多次 `adb shell` 子进程 | 单次直连 Socket `shell,v2` 合并查询 | **~176–215 ms** |
-| 一站式低上下文感知（`observe` 含截屏 + 控件树） | 串行 `state + fastui + fastcap`：`~1885 ms` | 并发多 Socket `state + fastui + fastcap` + 语义折叠 + 可选单遍 `annotate_som` | 桌面热均值 **1.18–1.24 s**（立省 ~640 ms）；**抖音直播流 `1110 ms` / B 站 `1123 ms` / 淘宝 `1117 ms`** 均全量 `fastui/full` + SoM 零超时 |
+| 一站式低上下文感知（`observe` 含截屏 + 控件树） | 串行 `state + fastui + fastcap`：`~1885 ms` | 并发多 Socket `state` + 突发常驻 `fastui --daemon` + `fastcap` + 语义折叠 + 可选 `annotate_som` | 桌面热均值 **`341 ms`（普通）/ `370 ms`（SoM）**（提速 **5.5x**），纯 UI `observe` **`188 ms`**（提速 **10x**）；单次 `fastui` 控件树热均值 **`83–127 ms`**（`oneshot` 模式亦因 `System.exit(0)` 降至 **`403–469 ms`**） |
 | 触控注入权限状态 | ColorOS「禁止权限监控」校验 | `INJECT_EVENTS` 非破坏性自检 | `RMX5090` 已验证派发至 `InputDispatcher`（**38 ms**） |
 | 中文与 Emoji 输入（零第三方 APK） | `input text "你好"` 触发 Android 16 NPE 崩溃 | `ADBKeyboard` → Android 14–16 `IClipboard` UTF-8 双向读写 + `PASTE` + 剪贴板恢复 | **295 ms** 实机上屏（含剪贴板原样恢复），免装 APK |
 | 系统快捷操作（直达设置 / 全局搜索） | 人工翻页截图寻找 | `open_setting` / `open_global_search` / L0 `fastpath` | 蓝牙设置直达 **255 ms** / 全局搜索直达 **122 ms** |

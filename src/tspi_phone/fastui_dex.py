@@ -23,13 +23,14 @@ import hashlib
 import os
 import secrets
 import struct
+import threading
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import get_cache_dir
+from .config import DEFAULT_FASTUI_DAEMON_IDLE_SEC, get_cache_dir
 from .exceptions import AdbTransportError, TaskCancelledError
-from .transport import AdbTransport, CancelLike
+from .transport import AdbTransport, CancelLike, ShellV2Stream
 
 DEX_MAGIC_035 = b"dex\n035\x00"
 ENDIAN_CONSTANT = 0x12345678
@@ -51,6 +52,7 @@ _TYPE_MAP_LIST = 0x1000
 
 # Access flags
 _ACC_PUBLIC = 0x0001
+_ACC_PRIVATE = 0x0002
 _ACC_STATIC = 0x0008
 _ACC_FINAL = 0x0010
 
@@ -170,6 +172,10 @@ class _DexMethodAssembler:
     def return_void(self) -> None:
         self.emit(0x0E)
 
+    def return_int(self, reg: int) -> None:
+        assert 0 <= reg <= 255
+        self.emit(0x0F | (reg << 8))
+
     def throw(self, reg: int) -> None:
         assert 0 <= reg <= 255
         self.emit(0x27 | (reg << 8))
@@ -259,58 +265,31 @@ class _DexMethodAssembler:
 def build_fastui_dex() -> bytes:
     """Assemble the standalone `TspiFastUi` DEX 035 binary purely in Python stdlib.
 
-    Equivalent Java implementation:
-        public final class TspiFastUi {
-            public static void main(String[] args) throws Throwable {
-                boolean compressed = true;
-                String outPath = "/dev/tty";
-                for (int i = 0; i < args.length; i++) {
-                    String arg = args[i];
-                    if ("--uncompressed".equals(arg)) {
-                        compressed = false;
-                    } else if ("--compressed".equals(arg)) {
-                        compressed = true;
-                    } else if (arg != null && !arg.startsWith("-")) {
-                        outPath = arg;
-                    }
-                }
-                UiAutomationShellWrapper wrapper = new UiAutomationShellWrapper();
-                wrapper.connect();
-                try {
-                    wrapper.setCompressedLayoutHierarchy(compressed);
-                    UiAutomation ua = wrapper.getUiAutomation();
-                    AccessibilityNodeInfo root = null;
-                    for (int attempt = 0; attempt < 4; attempt++) {
-                        root = ua.getRootInActiveWindow();
-                        if (root != null) break;
-                        Thread.sleep(60L);
-                    }
-                    if (root == null) {
-                        System.err.println("ERROR: null root node returned by TspiFastUi.");
-                        return;
-                    }
-                    Display display = DisplayManagerGlobal.getInstance().getRealDisplay(0);
-                    int rot = display.getRotation();
-                    Point size = new Point();
-                    display.getRealSize(size);
-                    AccessibilityNodeInfoDumper.dumpWindowToFile(
-                        root, new File(outPath), rot, size.x, size.y
-                    );
-                } finally {
-                    wrapper.disconnect();
-                }
-            }
-        }
+    Supports both one-shot mode (`--compressed` / `--uncompressed <outPath>`) and short-lived
+    burst daemon mode (`--daemon <nonce> <outPath>`), reading `DUMP_C` / `DUMP_U` / `QUIT`
+    lines from stdin and framing responses with per-session unspoofable nonce markers:
+      - Startup: `TSPI_READY_<nonce> <pid>\\n`
+      - XML frame: `<xml>\\nTSPI_END_<nonce>\\n`
+      - Null root: `TSPI_NULL_<nonce>\\n`
+      - Request error: stack trace on stderr + `\\nTSPI_ERR_<nonce>\\n` followed by clean exit
+
+    Always disconnects `UiAutomationShellWrapper` in `finally` on `QUIT`, stdin EOF, or error.
     """
     # --- Declare all symbols ---
     cls_self = "LTspiFastUi;"
     cls_obj = "Ljava/lang/Object;"
     cls_str = "Ljava/lang/String;"
     cls_str_arr = "[Ljava/lang/String;"
+    cls_thr = "Ljava/lang/Throwable;"
     cls_file = "Ljava/io/File;"
+    cls_is = "Ljava/io/InputStream;"
+    cls_reader = "Ljava/io/Reader;"
+    cls_isr = "Ljava/io/InputStreamReader;"
+    cls_br = "Ljava/io/BufferedReader;"
     cls_sys = "Ljava/lang/System;"
     cls_ps = "Ljava/io/PrintStream;"
     cls_thread = "Ljava/lang/Thread;"
+    cls_proc = "Landroid/os/Process;"
     cls_ua = "Landroid/app/UiAutomation;"
     cls_ani = "Landroid/view/accessibility/AccessibilityNodeInfo;"
     cls_dmg = "Landroid/hardware/display/DisplayManagerGlobal;"
@@ -323,20 +302,35 @@ def build_fastui_dex() -> bytes:
         "/dev/tty",
         "--uncompressed",
         "--compressed",
+        "--daemon",
         "-",
+        " ",
+        "QUIT",
+        "DUMP_C",
+        "DUMP_U",
+        "TSPI_READY_",
+        "TSPI_END_",
+        "TSPI_NULL_",
+        "TSPI_ERR_",
         "ERROR: null root node returned by TspiFastUi.",
         "TspiFastUi.java",
     ]
 
     p_main = _ProtoKey("V", (cls_str_arr,))
+    p_dump_once = _ProtoKey("I", (cls_wrap, cls_ua, "Z", cls_str))
     p_v = _ProtoKey("V", ())
+    p_vi = _ProtoKey("V", ("I",))
     p_vz = _ProtoKey("V", ("Z",))
     p_vj = _ProtoKey("V", ("J",))
     p_vs = _ProtoKey("V", (cls_str,))
+    p_vis = _ProtoKey("V", (cls_is,))
+    p_vr = _ProtoKey("V", (cls_reader,))
+    p_vps = _ProtoKey("V", (cls_ps,))
     p_vpt = _ProtoKey("V", (cls_pt,))
     p_zo = _ProtoKey("Z", (cls_obj,))
     p_zs = _ProtoKey("Z", (cls_str,))
     p_i = _ProtoKey("I", ())
+    p_s = _ProtoKey(cls_str, ())
     p_ua = _ProtoKey(cls_ua, ())
     p_ani = _ProtoKey(cls_ani, ())
     p_dmg = _ProtoKey(cls_dmg, ())
@@ -344,6 +338,8 @@ def build_fastui_dex() -> bytes:
     p_dump = _ProtoKey("V", (cls_ani, cls_file, "I", "I", "I"))
 
     fields = [
+        _FieldKey(cls_sys, "in", cls_is),
+        _FieldKey(cls_sys, "out", cls_ps),
         _FieldKey(cls_sys, "err", cls_ps),
         _FieldKey(cls_pt, "x", "I"),
         _FieldKey(cls_pt, "y", "I"),
@@ -351,8 +347,20 @@ def build_fastui_dex() -> bytes:
 
     methods = [
         _MethodKey(cls_self, "main", p_main),
+        _MethodKey(cls_self, "dumpOnce", p_dump_once),
         _MethodKey(cls_str, "equals", p_zo),
         _MethodKey(cls_str, "startsWith", p_zs),
+        _MethodKey(cls_thr, "printStackTrace", p_vps),
+        _MethodKey(cls_isr, "<init>", p_vis),
+        _MethodKey(cls_br, "<init>", p_vr),
+        _MethodKey(cls_br, "readLine", p_s),
+        _MethodKey(cls_ps, "print", p_vs),
+        _MethodKey(cls_ps, "println", p_v),
+        _MethodKey(cls_ps, "println", p_vi),
+        _MethodKey(cls_ps, "println", p_vs),
+        _MethodKey(cls_ps, "flush", p_v),
+        _MethodKey(cls_sys, "exit", p_vi),
+        _MethodKey(cls_proc, "myPid", p_i),
         _MethodKey(cls_wrap, "<init>", p_v),
         _MethodKey(cls_wrap, "connect", p_v),
         _MethodKey(cls_wrap, "disconnect", p_v),
@@ -360,7 +368,6 @@ def build_fastui_dex() -> bytes:
         _MethodKey(cls_wrap, "getUiAutomation", p_ua),
         _MethodKey(cls_ua, "getRootInActiveWindow", p_ani),
         _MethodKey(cls_thread, "sleep", p_vj),
-        _MethodKey(cls_ps, "println", p_vs),
         _MethodKey(cls_dmg, "getInstance", p_dmg),
         _MethodKey(cls_dmg, "getRealDisplay", p_disp_i),
         _MethodKey(cls_disp, "getRotation", p_i),
@@ -413,115 +420,232 @@ def build_fastui_dex() -> bytes:
     )
     m_idx = {m: i for i, m in enumerate(methods_sorted)}
 
-    # --- Assemble `TspiFastUi.main(String[] args)` ---
-    # registers=12 (v0..v11), ins=1 (v11=args), outs=5
-    asm = _DexMethodAssembler()
-    v_comp, v_path, v_len, v_i, v_arg, v_tmp = 0, 1, 2, 3, 4, 5
-    v_args = 11
+    # --- Assemble `TspiFastUi.dumpOnce(wrapper, ua, compressed, outPath) -> int` ---
+    # registers=11 (v0..v10), ins=4 (v7=wrapper, v8=ua, v9=compressed, v10=outPath), outs=5, tries=0
+    asm_d = _DexMethodAssembler()
+    d_root, d_att, d_max = 0, 1, 2
+    d_wrap, d_ua, d_comp, d_path = 7, 8, 9, 10
 
-    asm.const4(v_comp, 1)  # compressed = true
-    asm.const_string(v_path, s_idx["/dev/tty"])
-    asm.array_length(v_len, v_args)
-    asm.const4(v_i, 0)
+    asm_d.invoke_virtual(m_idx[_MethodKey(cls_wrap, "setCompressedLayoutHierarchy", p_vz)], d_wrap, d_comp)
+    asm_d.const4(d_root, 0)
+    asm_d.const4(d_att, 0)
+    asm_d.const4(d_max, 4)
 
-    asm.label("loop_args")
-    asm.if_ge(v_i, v_len, "after_args")
-    asm.aget_object(v_arg, v_args, v_i)
+    asm_d.label("loop_root")
+    asm_d.invoke_virtual(m_idx[_MethodKey(cls_ua, "getRootInActiveWindow", p_ani)], d_ua)
+    asm_d.move_result_object(d_root)
+    asm_d.if_nez(d_root, "have_root")
+    asm_d.add_int_lit8(d_att, d_att, 1)
+    asm_d.if_ge(d_att, d_max, "ret_null")
+    asm_d.const_wide16(3, 60)  # 60ms in v3:v4
+    asm_d.invoke_static(m_idx[_MethodKey(cls_thread, "sleep", p_vj)], 3, 4)
+    asm_d.goto16("loop_root")
 
-    asm.const_string(v_tmp, s_idx["--uncompressed"])
-    asm.invoke_virtual(m_idx[_MethodKey(cls_str, "equals", p_zo)], v_tmp, v_arg)
-    asm.move_result(v_tmp)
-    asm.if_eqz(v_tmp, "check_compressed")
-    asm.const4(v_comp, 0)
-    asm.goto16("next_arg")
+    asm_d.label("ret_null")
+    asm_d.const4(d_root, 0)
+    asm_d.return_int(d_root)
 
-    asm.label("check_compressed")
-    asm.const_string(v_tmp, s_idx["--compressed"])
-    asm.invoke_virtual(m_idx[_MethodKey(cls_str, "equals", p_zo)], v_tmp, v_arg)
-    asm.move_result(v_tmp)
-    asm.if_eqz(v_tmp, "check_path")
-    asm.const4(v_comp, 1)
-    asm.goto16("next_arg")
-
-    asm.label("check_path")
-    asm.if_eqz(v_arg, "next_arg")
-    asm.const_string(v_tmp, s_idx["-"])
-    asm.invoke_virtual(m_idx[_MethodKey(cls_str, "startsWith", p_zs)], v_arg, v_tmp)
-    asm.move_result(v_tmp)
-    asm.if_nez(v_tmp, "next_arg")
-    asm.move_object(v_path, v_arg)
-
-    asm.label("next_arg")
-    asm.add_int_lit8(v_i, v_i, 1)
-    asm.goto16("loop_args")
-
-    # Connect UiAutomationShellWrapper and fetch root immediately without waitForIdle
-    v_wrap, v_ua, v_root, v_att, v_max = 2, 3, 4, 5, 6
-    asm.label("after_args")
-    asm.new_instance(v_wrap, t_idx[cls_wrap])
-    asm.invoke_direct(m_idx[_MethodKey(cls_wrap, "<init>", p_v)], v_wrap)
-    asm.invoke_virtual(m_idx[_MethodKey(cls_wrap, "connect", p_v)], v_wrap)
-
-    asm.label("try_start")
-    asm.invoke_virtual(m_idx[_MethodKey(cls_wrap, "setCompressedLayoutHierarchy", p_vz)], v_wrap, v_comp)
-    asm.invoke_virtual(m_idx[_MethodKey(cls_wrap, "getUiAutomation", p_ua)], v_wrap)
-    asm.move_result_object(v_ua)
-
-    asm.const4(v_root, 0)
-    asm.const4(v_att, 0)
-    asm.const4(v_max, 4)
-
-    asm.label("loop_root")
-    asm.invoke_virtual(m_idx[_MethodKey(cls_ua, "getRootInActiveWindow", p_ani)], v_ua)
-    asm.move_result_object(v_root)
-    asm.if_nez(v_root, "have_root")
-    asm.add_int_lit8(v_att, v_att, 1)
-    asm.if_ge(v_att, v_max, "null_root")
-    asm.const_wide16(7, 60)  # 60ms in v7:v8
-    asm.invoke_static(m_idx[_MethodKey(cls_thread, "sleep", p_vj)], 7, 8)
-    asm.goto16("loop_root")
-
-    asm.label("null_root")
-    asm.sget_object(5, f_idx[_FieldKey(cls_sys, "err", cls_ps)])
-    asm.const_string(6, s_idx["ERROR: null root node returned by TspiFastUi."])
-    asm.invoke_virtual(m_idx[_MethodKey(cls_ps, "println", p_vs)], 5, 6)
-    asm.goto16("finish_ok")
-
-    asm.label("have_root")
-    asm.invoke_static(m_idx[_MethodKey(cls_dmg, "getInstance", p_dmg)])
-    asm.move_result_object(5)
-    asm.const4(6, 0)
-    asm.invoke_virtual(m_idx[_MethodKey(cls_dmg, "getRealDisplay", p_disp_i)], 5, 6)
-    asm.move_result_object(5)  # Display
-    asm.invoke_virtual(m_idx[_MethodKey(cls_disp, "getRotation", p_i)], 5)
-    asm.move_result(6)  # rotation
-    asm.new_instance(7, t_idx[cls_pt])
-    asm.invoke_direct(m_idx[_MethodKey(cls_pt, "<init>", p_v)], 7)
-    asm.invoke_virtual(m_idx[_MethodKey(cls_disp, "getRealSize", p_vpt)], 5, 7)
-    asm.iget(8, 7, f_idx[_FieldKey(cls_pt, "x", "I")])
-    asm.iget(9, 7, f_idx[_FieldKey(cls_pt, "y", "I")])
-    asm.new_instance(5, t_idx[cls_file])
-    asm.invoke_direct(m_idx[_MethodKey(cls_file, "<init>", p_vs)], 5, v_path)
-    asm.invoke_static(
+    asm_d.label("have_root")
+    asm_d.invoke_static(m_idx[_MethodKey(cls_dmg, "getInstance", p_dmg)])
+    asm_d.move_result_object(3)
+    asm_d.const4(4, 0)
+    asm_d.invoke_virtual(m_idx[_MethodKey(cls_dmg, "getRealDisplay", p_disp_i)], 3, 4)
+    asm_d.move_result_object(3)  # Display
+    asm_d.invoke_virtual(m_idx[_MethodKey(cls_disp, "getRotation", p_i)], 3)
+    asm_d.move_result(4)  # rotation
+    asm_d.new_instance(5, t_idx[cls_pt])
+    asm_d.invoke_direct(m_idx[_MethodKey(cls_pt, "<init>", p_v)], 5)
+    asm_d.invoke_virtual(m_idx[_MethodKey(cls_disp, "getRealSize", p_vpt)], 3, 5)
+    asm_d.iget(6, 5, f_idx[_FieldKey(cls_pt, "y", "I")])  # size.y before overwriting v5
+    asm_d.iget(5, 5, f_idx[_FieldKey(cls_pt, "x", "I")])  # size.x
+    asm_d.new_instance(3, t_idx[cls_file])
+    asm_d.invoke_direct(m_idx[_MethodKey(cls_file, "<init>", p_vs)], 3, d_path)
+    asm_d.invoke_static(
         m_idx[_MethodKey(cls_dumper, "dumpWindowToFile", p_dump)],
-        v_root,
+        d_root,
+        3,
+        4,
         5,
         6,
-        8,
-        9,
     )
-    asm.label("try_end")
+    asm_d.const4(d_root, 1)
+    asm_d.return_int(d_root)
+    dump_insns, _ = asm_d.finalize()
 
-    asm.label("finish_ok")
-    asm.invoke_virtual(m_idx[_MethodKey(cls_wrap, "disconnect", p_v)], v_wrap)
-    asm.return_void()
+    # --- Assemble `TspiFastUi.main(String[] args)` ---
+    # registers=13 (v0..v12), ins=1 (v12=args), outs=4, tries=3
+    asm_m = _DexMethodAssembler()
+    v_comp, v_path, v_nonce = 0, 1, 2
+    v_wrap, v_ua, v_out, v_br, v_line, v_reqc = 3, 4, 5, 6, 7, 8
+    v_t1, v_t2 = 9, 10
+    v_args = 12
+    # Scratch aliases during arg parsing only (reassigned cleanly at after_args)
+    v_len, v_i, v_arg, v_tmp = 9, 10, 3, 4
 
-    asm.label("catch_all")
-    asm.move_exception(4)
-    asm.invoke_virtual(m_idx[_MethodKey(cls_wrap, "disconnect", p_v)], v_wrap)
-    asm.throw(4)
+    asm_m.const4(v_comp, 1)  # compressed = true
+    asm_m.const_string(v_path, s_idx["/dev/tty"])
+    asm_m.const4(v_nonce, 0)  # daemonNonce = null
+    asm_m.array_length(v_len, v_args)
+    asm_m.const4(v_i, 0)
 
-    insns, labels = asm.finalize()
+    asm_m.label("loop_args")
+    asm_m.if_ge(v_i, v_len, "after_args")
+    asm_m.aget_object(v_arg, v_args, v_i)
+
+    asm_m.const_string(v_tmp, s_idx["--uncompressed"])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_str, "equals", p_zo)], v_tmp, v_arg)
+    asm_m.move_result(v_tmp)
+    asm_m.if_eqz(v_tmp, "check_compressed")
+    asm_m.const4(v_comp, 0)
+    asm_m.goto16("next_arg")
+
+    asm_m.label("check_compressed")
+    asm_m.const_string(v_tmp, s_idx["--compressed"])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_str, "equals", p_zo)], v_tmp, v_arg)
+    asm_m.move_result(v_tmp)
+    asm_m.if_eqz(v_tmp, "check_daemon")
+    asm_m.const4(v_comp, 1)
+    asm_m.goto16("next_arg")
+
+    asm_m.label("check_daemon")
+    asm_m.const_string(v_tmp, s_idx["--daemon"])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_str, "equals", p_zo)], v_tmp, v_arg)
+    asm_m.move_result(v_tmp)
+    asm_m.if_eqz(v_tmp, "check_path")
+    asm_m.add_int_lit8(v_i, v_i, 1)
+    asm_m.if_ge(v_i, v_len, "after_args")
+    asm_m.aget_object(v_nonce, v_args, v_i)
+    asm_m.goto16("next_arg")
+
+    asm_m.label("check_path")
+    asm_m.if_eqz(v_arg, "next_arg")
+    asm_m.const_string(v_tmp, s_idx["-"])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_str, "startsWith", p_zs)], v_arg, v_tmp)
+    asm_m.move_result(v_tmp)
+    asm_m.if_nez(v_tmp, "next_arg")
+    asm_m.move_object(v_path, v_arg)
+
+    asm_m.label("next_arg")
+    asm_m.add_int_lit8(v_i, v_i, 1)
+    asm_m.goto16("loop_args")
+
+    # Connect UiAutomationShellWrapper once for one-shot or burst daemon loop
+    asm_m.label("after_args")
+    asm_m.new_instance(v_wrap, t_idx[cls_wrap])
+    asm_m.invoke_direct(m_idx[_MethodKey(cls_wrap, "<init>", p_v)], v_wrap)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_wrap, "connect", p_v)], v_wrap)
+
+    asm_m.label("outer_try_1_start")
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_wrap, "getUiAutomation", p_ua)], v_wrap)
+    asm_m.move_result_object(v_ua)
+    asm_m.if_nez(v_nonce, "daemon_start")
+
+    # --- One-shot path ---
+    asm_m.invoke_static(m_idx[_MethodKey(cls_self, "dumpOnce", p_dump_once)], v_wrap, v_ua, v_comp, v_path)
+    asm_m.move_result(v_t1)
+    asm_m.if_nez(v_t1, "finish_ok")
+    asm_m.sget_object(v_t1, f_idx[_FieldKey(cls_sys, "err", cls_ps)])
+    asm_m.const_string(v_t2, s_idx["ERROR: null root node returned by TspiFastUi."])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "println", p_vs)], v_t1, v_t2)
+    asm_m.goto16("finish_ok")
+
+    # --- Persistent burst-daemon path ---
+    asm_m.label("daemon_start")
+    asm_m.sget_object(v_out, f_idx[_FieldKey(cls_sys, "out", cls_ps)])
+    asm_m.const_string(v_t1, s_idx["TSPI_READY_"])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "print", p_vs)], v_out, v_t1)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "print", p_vs)], v_out, v_nonce)
+    asm_m.const_string(v_t1, s_idx[" "])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "print", p_vs)], v_out, v_t1)
+    asm_m.invoke_static(m_idx[_MethodKey(cls_proc, "myPid", p_i)])
+    asm_m.move_result(v_t1)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "println", p_vi)], v_out, v_t1)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "flush", p_v)], v_out)
+
+    asm_m.sget_object(v_t1, f_idx[_FieldKey(cls_sys, "in", cls_is)])
+    asm_m.new_instance(v_t2, t_idx[cls_isr])
+    asm_m.invoke_direct(m_idx[_MethodKey(cls_isr, "<init>", p_vis)], v_t2, v_t1)
+    asm_m.new_instance(v_br, t_idx[cls_br])
+    asm_m.invoke_direct(m_idx[_MethodKey(cls_br, "<init>", p_vr)], v_br, v_t2)
+
+    asm_m.label("daemon_loop")
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_br, "readLine", p_s)], v_br)
+    asm_m.move_result_object(v_line)
+    asm_m.if_eqz(v_line, "finish_ok")  # stdin EOF -> disconnect & exit cleanly
+
+    asm_m.const_string(v_t1, s_idx["QUIT"])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_str, "equals", p_zo)], v_t1, v_line)
+    asm_m.move_result(v_t1)
+    asm_m.if_nez(v_t1, "finish_ok")
+
+    asm_m.const_string(v_t1, s_idx["DUMP_C"])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_str, "equals", p_zo)], v_t1, v_line)
+    asm_m.move_result(v_t1)
+    asm_m.if_eqz(v_t1, "check_dump_u")
+    asm_m.const4(v_reqc, 1)
+    asm_m.goto16("req_try_start")
+
+    asm_m.label("check_dump_u")
+    asm_m.const_string(v_t1, s_idx["DUMP_U"])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_str, "equals", p_zo)], v_t1, v_line)
+    asm_m.move_result(v_t1)
+    asm_m.if_eqz(v_t1, "daemon_loop")
+    asm_m.const4(v_reqc, 0)
+
+    # Inner per-request try block (range 1 -> req_catch)
+    asm_m.label("req_try_start")
+    asm_m.invoke_static(m_idx[_MethodKey(cls_self, "dumpOnce", p_dump_once)], v_wrap, v_ua, v_reqc, v_path)
+    asm_m.move_result(v_t1)
+    asm_m.if_nez(v_t1, "dump_ok")
+    asm_m.const_string(v_t1, s_idx["TSPI_NULL_"])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "print", p_vs)], v_out, v_t1)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "println", p_vs)], v_out, v_nonce)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "flush", p_v)], v_out)
+    asm_m.goto16("daemon_loop")
+
+    asm_m.label("dump_ok")
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "println", p_v)], v_out)
+    asm_m.const_string(v_t1, s_idx["TSPI_END_"])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "print", p_vs)], v_out, v_t1)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "println", p_vs)], v_out, v_nonce)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "flush", p_v)], v_out)
+    asm_m.goto16("daemon_loop")
+
+    # End of inner request try; req_catch itself is protected by outer_catch (range 2)
+    asm_m.label("req_try_end")
+    asm_m.label("req_catch")
+    asm_m.move_exception(v_t1)
+    asm_m.sget_object(v_t2, f_idx[_FieldKey(cls_sys, "err", cls_ps)])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_thr, "printStackTrace", p_vps)], v_t1, v_t2)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "println", p_v)], v_out)
+    asm_m.const_string(v_t2, s_idx["TSPI_ERR_"])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "print", p_vs)], v_out, v_t2)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "println", p_vs)], v_out, v_nonce)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "flush", p_v)], v_out)
+    asm_m.goto16("finish_ok")
+    asm_m.label("outer_try_end")
+
+    asm_m.label("finish_ok")
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_wrap, "disconnect", p_v)], v_wrap)
+    asm_m.sget_object(v_t1, f_idx[_FieldKey(cls_sys, "out", cls_ps)])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "flush", p_v)], v_t1)
+    asm_m.sget_object(v_t1, f_idx[_FieldKey(cls_sys, "err", cls_ps)])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "flush", p_v)], v_t1)
+    asm_m.const4(v_t1, 0)
+    asm_m.invoke_static(m_idx[_MethodKey(cls_sys, "exit", p_vi)], v_t1)
+    asm_m.return_void()
+
+    asm_m.label("outer_catch")
+    asm_m.move_exception(v_t1)
+    asm_m.sget_object(v_t2, f_idx[_FieldKey(cls_sys, "err", cls_ps)])
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_thr, "printStackTrace", p_vps)], v_t1, v_t2)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_ps, "flush", p_v)], v_t2)
+    asm_m.invoke_virtual(m_idx[_MethodKey(cls_wrap, "disconnect", p_v)], v_wrap)
+    asm_m.const4(v_t1, 1)
+    asm_m.invoke_static(m_idx[_MethodKey(cls_sys, "exit", p_vi)], v_t1)
+    asm_m.return_void()
+
+    main_insns, main_labels = asm_m.finalize()
 
     # --- Compute fixed table offsets ---
     header_size = 0x70
@@ -564,38 +688,55 @@ def build_fastui_dex() -> bytes:
                 data.extend(struct.pack("<H", t_idx[t]))
         map_entries.append((_TYPE_TYPE_LIST, len(unique_param_lists), type_lists_section_off))
 
-    # 2. code_item (1 method: TspiFastUi.main)
+    # 2. code_item entries (2 static methods: dumpOnce and main)
     _align4(data)
-    code_item_off = data_off + len(data)
-    registers_size = 12
-    ins_size = 1
-    outs_size = 5
-    tries_size = 1
-    data.extend(
-        struct.pack(
-            "<HHHHI I",
-            registers_size,
-            ins_size,
-            outs_size,
-            tries_size,
-            0,  # debug_info_off
-            len(insns),
-        )
-    )
-    for u in insns:
+    code_items_section_off = data_off + len(data)
+
+    # 2a. dumpOnce code_item (tries_size=0)
+    dump_code_off = data_off + len(data)
+    data.extend(struct.pack("<HHHHII", 11, 4, 5, 0, 0, len(dump_insns)))
+    for u in dump_insns:
         data.extend(struct.pack("<H", u))
-    if len(insns) % 2 == 1:
+
+    # 2b. main code_item (tries_size=3, strictly ascending non-overlapping ranges)
+    _align4(data)
+    main_code_off = data_off + len(data)
+    handlers_buf = bytearray()
+    handlers_buf.extend(_uleb128(2))
+    off_outer = len(handlers_buf)
+    handlers_buf.extend(_sleb128(0))
+    handlers_buf.extend(_uleb128(main_labels["outer_catch"]))
+    off_req = len(handlers_buf)
+    handlers_buf.extend(_sleb128(0))
+    handlers_buf.extend(_uleb128(main_labels["req_catch"]))
+
+    main_tries = (
+        (
+            main_labels["outer_try_1_start"],
+            main_labels["req_try_start"] - main_labels["outer_try_1_start"],
+            off_outer,
+        ),
+        (
+            main_labels["req_try_start"],
+            main_labels["req_try_end"] - main_labels["req_try_start"],
+            off_req,
+        ),
+        (
+            main_labels["req_try_end"],
+            main_labels["outer_try_end"] - main_labels["req_try_end"],
+            off_outer,
+        ),
+    )
+    data.extend(struct.pack("<HHHHII", 13, 1, 4, len(main_tries), 0, len(main_insns)))
+    for u in main_insns:
+        data.extend(struct.pack("<H", u))
+    if len(main_insns) % 2 == 1:
         data.extend(b"\x00\x00")
-    try_start = labels["try_start"]
-    try_count = labels["try_end"] - try_start
-    # encoded_catch_handler_list: list size=1 (1 byte: 0x01), so handler 0 starts at offset 1
-    data.extend(struct.pack("<IHH", try_start, try_count, 1))
-    # encoded_catch_handler_list
-    data.extend(_uleb128(1))
-    # encoded_catch_handler: size=0 (catch_all only), catch_all_addr
-    data.extend(_sleb128(0))
-    data.extend(_uleb128(labels["catch_all"]))
-    map_entries.append((_TYPE_CODE_ITEM, 1, code_item_off))
+    for start_addr, insn_cnt, handler_off in main_tries:
+        assert insn_cnt > 0
+        data.extend(struct.pack("<IHH", start_addr, insn_cnt, handler_off))
+    data.extend(handlers_buf)
+    map_entries.append((_TYPE_CODE_ITEM, 2, code_items_section_off))
 
     # 3. string_data_item entries
     string_data_section_off = data_off + len(data)
@@ -609,16 +750,25 @@ def build_fastui_dex() -> bytes:
         data.append(0)
     map_entries.append((_TYPE_STRING_DATA_ITEM, len(strings_sorted), string_data_section_off))
 
-    # 4. class_data_item (1 direct method: TspiFastUi.main)
+    # 4. class_data_item (2 direct methods sorted strictly by ascending method_idx)
     class_data_off = data_off + len(data)
-    main_method_idx = m_idx[_MethodKey(cls_self, "main", p_main)]
+    direct_methods = sorted(
+        [
+            (m_idx[_MethodKey(cls_self, "dumpOnce", p_dump_once)], _ACC_PRIVATE | _ACC_STATIC, dump_code_off),
+            (m_idx[_MethodKey(cls_self, "main", p_main)], _ACC_PUBLIC | _ACC_STATIC, main_code_off),
+        ],
+        key=lambda item: item[0],
+    )
     data.extend(_uleb128(0))  # static_fields_size
     data.extend(_uleb128(0))  # instance_fields_size
-    data.extend(_uleb128(1))  # direct_methods_size
+    data.extend(_uleb128(len(direct_methods)))  # direct_methods_size
     data.extend(_uleb128(0))  # virtual_methods_size
-    data.extend(_uleb128(main_method_idx))
-    data.extend(_uleb128(_ACC_PUBLIC | _ACC_STATIC))
-    data.extend(_uleb128(code_item_off))
+    prev_midx = 0
+    for midx, acc, coff in direct_methods:
+        data.extend(_uleb128(midx - prev_midx))
+        data.extend(_uleb128(acc))
+        data.extend(_uleb128(coff))
+        prev_midx = midx
     map_entries.append((_TYPE_CLASS_DATA_ITEM, 1, class_data_off))
 
     # 5. map_list (must be 4-byte aligned and include itself)
@@ -734,7 +884,13 @@ def ensure_local_fastui_dex(cache_dir: str | None = None) -> Path:
 
 
 class FastUiSession:
-    """Manages a transient read-only (`chmod 444`) on-phone `TspiFastUi` DEX with zero-residue cleanup."""
+    """Manages a transient read-only (`chmod 444`) on-phone `TspiFastUi` DEX with burst-daemon reuse.
+
+    When `use_daemon=True` and the transport supports bidirectional `shell,v2` streams, keeps a
+    single `TspiFastUi --daemon` `app_process` warm across back-to-back UI dumps (~35–80 ms/dump
+    vs ~1.2 s cold ART boot) and automatically disconnects `UiAutomation` + exits after
+    `daemon_idle_sec` of inactivity (or immediately on `stop_daemon()` / `cleanup()` / stdin EOF).
+    """
 
     def __init__(
         self,
@@ -742,12 +898,24 @@ class FastUiSession:
         serial: str,
         *,
         cache_dir: str | None = None,
+        use_daemon: bool = True,
+        daemon_idle_sec: float = DEFAULT_FASTUI_DAEMON_IDLE_SEC,
     ) -> None:
         self._transport = transport
         self._serial = serial
         self._cache_dir = cache_dir
+        self._use_daemon = bool(use_daemon)
+        self._daemon_idle_sec = max(0.05, float(daemon_idle_sec))
         self._remote_path: str | None = None
         self._failed: bool = False
+        self._daemon_unsupported: bool = False
+        self._op_lock = threading.Lock()
+        self._daemon: ShellV2Stream | None = None
+        self._daemon_nonce: str = ""
+        self._daemon_pid: int | None = None
+        self._idle_timer: threading.Timer | None = None
+        self._idle_gen: int = 0
+        self._last_dump_mode: str = ""
 
     @property
     def remote_path(self) -> str | None:
@@ -757,12 +925,99 @@ class FastUiSession:
     def failed(self) -> bool:
         return self._failed
 
-    def mark_failed(self) -> None:
-        """Disable `fastui` for the rest of this session and remove its remote DEX immediately."""
-        self._failed = True
-        self.cleanup()
+    @property
+    def daemon_active(self) -> bool:
+        d = self._daemon
+        return d is not None and not d.closed and not d.eof
 
-    def ensure_ready(self, *, cancel_token: CancelLike | None = None) -> str | None:
+    @property
+    def daemon_pid(self) -> int | None:
+        return self._daemon_pid
+
+    @property
+    def last_dump_mode(self) -> str:
+        return self._last_dump_mode
+
+    def _cancel_idle_timer_locked(self) -> None:
+        t = self._idle_timer
+        self._idle_timer = None
+        self._idle_gen += 1
+        if t is not None:
+            t.cancel()
+
+    def _schedule_idle_timer_locked(self) -> None:
+        self._cancel_idle_timer_locked()
+        if self._daemon is None or self._daemon.closed or self._daemon.eof:
+            return
+        gen = self._idle_gen
+        t = threading.Timer(self._daemon_idle_sec, self._on_idle_timeout, args=(gen,))
+        t.daemon = True
+        self._idle_timer = t
+        t.start()
+
+    def _on_idle_timeout(self, expected_gen: int) -> None:
+        if not self._op_lock.acquire(blocking=False):
+            return
+        try:
+            if expected_gen != self._idle_gen or self._daemon is None:
+                return
+            self._stop_daemon_locked(graceful=True)
+        finally:
+            self._op_lock.release()
+
+    def _stop_daemon_locked(self, *, graceful: bool) -> None:
+        self._cancel_idle_timer_locked()
+        stream = self._daemon
+        pid = self._daemon_pid
+        self._daemon = None
+        self._daemon_nonce = ""
+        self._daemon_pid = None
+        if stream is None:
+            return
+
+        clean_exited = stream.eof
+        if graceful and not stream.closed and not stream.eof:
+            try:
+                stream.write_stdin(b"QUIT\n", timeout_sec=1.0, close_stdin=True)
+                rc = stream.wait_exit(timeout_sec=1.5)
+                if stream.eof or rc is not None:
+                    clean_exited = True
+            except Exception:
+                pass
+        elif not stream.closed:
+            try:
+                stream.close_stdin(timeout_sec=0.2)
+            except Exception:
+                pass
+
+        stream.close()
+
+        if not clean_exited and pid is not None and pid > 1:
+            # PID-reuse-safe best-effort terminate so cancelled/timed-out daemons never linger
+            try:
+                self._transport.shell(
+                    self._serial,
+                    f"grep -qa TspiFastUi /proc/{pid}/cmdline 2>/dev/null && kill -TERM {pid} 2>/dev/null || true",
+                    timeout_sec=2.0,
+                )
+            except Exception:
+                pass
+
+    def stop_daemon(self, *, graceful: bool = True) -> None:
+        """Explicitly disconnect `UiAutomation` and stop any active burst daemon (keeps DEX)."""
+        with self._op_lock:
+            self._stop_daemon_locked(graceful=graceful)
+
+    def _mark_failed_locked(self) -> None:
+        self._failed = True
+        self._cleanup_locked()
+
+    def mark_failed(self) -> None:
+        """Disable `fastui` for the rest of this session, stop daemon, and remove remote DEX."""
+        with self._op_lock:
+            self._mark_failed_locked()
+
+    def _ensure_ready_locked(self, *, cancel_token: CancelLike | None = None) -> str | None:
         if self._remote_path is not None:
             return self._remote_path
         if self._failed:
@@ -794,22 +1049,180 @@ class FastUiSession:
             self._failed = True
             return None
 
-    def dump_xml(
+    def ensure_ready(self, *, cancel_token: CancelLike | None = None) -> str | None:
+        with self._op_lock:
+            return self._ensure_ready_locked(cancel_token=cancel_token)
+
+    def _start_daemon_locked(
+        self,
+        remote: str,
+        *,
+        timeout_sec: float,
+        cancel_token: CancelLike | None,
+    ) -> tuple[bool, str]:
+        nonce = secrets.token_hex(8)
+        ready_mk = f"TSPI_READY_{nonce}".encode("ascii")
+        cmd = (
+            f"[ -r {remote} ] || {{ echo TSPI_FASTUI_MISSING >&2; exit 42; }}; "
+            f"(CLASSPATH=/system/framework/uiautomator.jar:{remote} "
+            f"exec app_process /system/bin TspiFastUi --daemon {nonce} /proc/self/fd/1) | exec cat"
+        )
+        try:
+            stream = self._transport.open_shell_v2_stream(
+                self._serial,
+                cmd,
+                timeout_sec=timeout_sec,
+                cancel_token=cancel_token,
+            )
+        except AdbTransportError as exc:
+            adb_err = str(exc.details.get("adb_error") or "").lower()
+            if any(tok in adb_err for tok in ("unknown", "unsupported", "invalid", "shell,v2")):
+                self._daemon_unsupported = True
+                return False, "__UNSUPPORTED__"
+            raise
+
+        try:
+            mk, body, mk_line, stderr = stream.read_until_any_marker(
+                (ready_mk,),
+                timeout_sec=min(max(1.0, timeout_sec), 10.0),
+                cancel_token=cancel_token,
+            )
+        except BaseException:
+            stream.close()
+            raise
+
+        if mk is None:
+            exit_code = stream.exit_code
+            stream.close()
+            if exit_code == 42 or "TSPI_FASTUI_MISSING" in stderr:
+                return False, "TSPI_FASTUI_MISSING"
+            body_txt = body.decode("utf-8", errors="replace").strip()
+            combined = f"{body_txt}\n{stderr.strip()}".strip() if body_txt and stderr.strip() else (body_txt or stderr.strip())
+            return False, combined
+
+        parts = mk_line.decode("ascii", errors="ignore").split()
+        pid = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
+        self._daemon = stream
+        self._daemon_nonce = nonce
+        self._daemon_pid = pid
+        return True, ""
+
+    def _dump_xml_daemon_locked(
         self,
         *,
-        compressed: bool = True,
-        timeout_sec: float = 10.0,
-        cancel_token: CancelLike | None = None,
-    ) -> str:
-        """Run `TspiFastUi` via `shell,v2` (`app_process`) streaming XML from `/proc/self/fd/1`.
+        compressed: bool,
+        timeout_sec: float,
+        cancel_token: CancelLike | None,
+    ) -> str | None:
+        """Execute a dump over the burst daemon. Returns `None` only when falling back to one-shot."""
+        req_cmd = b"DUMP_C\n" if compressed else b"DUMP_U\n"
+        restarted = False
+        dex_repushed = False
 
-        Uses `shell,v2` rather than `exec:` so `stdout` (pure XML) and `stderr` (ART warnings or
-        fatal linkage/null-root errors) remain cleanly separated. Automatically re-pushes once if
-        the transient remote DEX disappeared mid-session (e.g. after phone reboot/cleanup).
-        """
+        for _ in range(3):
+            fresh_start = False
+            if self._daemon is None or self._daemon.closed or self._daemon.eof:
+                self._stop_daemon_locked(graceful=False)
+                remote = self._ensure_ready_locked(cancel_token=cancel_token)
+                if remote is None:
+                    raise AdbTransportError(
+                        "fastui DEX is unavailable for this session",
+                        details={"stage": "fastui_unavailable"},
+                    )
+                ok, err_txt = self._start_daemon_locked(
+                    remote,
+                    timeout_sec=timeout_sec,
+                    cancel_token=cancel_token,
+                )
+                if not ok:
+                    if err_txt == "__UNSUPPORTED__":
+                        return None
+                    if err_txt == "TSPI_FASTUI_MISSING":
+                        self._remote_path = None
+                        self._remove_remote_best_effort(remote)
+                        if not dex_repushed:
+                            dex_repushed = True
+                            continue
+                        self._mark_failed_locked()
+                        raise AdbTransportError(
+                            "fastui DEX is unavailable after re-push",
+                            details={"stage": "fastui_unavailable"},
+                        )
+                    return err_txt
+                fresh_start = True
+
+            stream = self._daemon
+            assert stream is not None
+            nonce = self._daemon_nonce
+            end_mk = f"TSPI_END_{nonce}".encode("ascii")
+            null_mk = f"TSPI_NULL_{nonce}".encode("ascii")
+            err_mk = f"TSPI_ERR_{nonce}".encode("ascii")
+            stream.take_stderr()  # Discard stale startup warnings before this request
+
+            try:
+                stream.write_stdin(req_cmd, timeout_sec=min(timeout_sec, 5.0), cancel_token=cancel_token)
+                mk, body, _, stderr = stream.read_until_any_marker(
+                    (end_mk, null_mk, err_mk),
+                    timeout_sec=timeout_sec,
+                    cancel_token=cancel_token,
+                )
+            except TaskCancelledError:
+                self._stop_daemon_locked(graceful=False)
+                raise
+            except AdbTransportError as exc:
+                self._stop_daemon_locked(graceful=False)
+                low_err = str(exc).lower()
+                if not fresh_start and not restarted and "timed out" not in low_err and "max_bytes" not in low_err:
+                    restarted = True
+                    continue
+                raise
+            except BaseException:
+                self._stop_daemon_locked(graceful=False)
+                raise
+
+            if mk is None:
+                body_txt = body.decode("utf-8", errors="replace").strip()
+                err_out = f"{body_txt}\n{stderr.strip()}".strip() if body_txt and stderr.strip() else (body_txt or stderr.strip())
+                self._stop_daemon_locked(graceful=False)
+                if not fresh_start and not restarted and not err_out:
+                    restarted = True
+                    continue
+                return err_out
+
+            if mk == null_mk:
+                self._last_dump_mode = "daemon"
+                self._schedule_idle_timer_locked()
+                return "ERROR: null root node returned by TspiFastUi."
+
+            if mk == err_mk:
+                # Daemon exits cleanly right after TSPI_ERR; drain exit and reset handle
+                stream.wait_exit(timeout_sec=0.4)
+                self._stop_daemon_locked(graceful=False)
+                body_txt = body.decode("utf-8", errors="replace").strip()
+                return stderr.strip() or body_txt or "ERROR: TspiFastUi daemon request failed."
+
+            self._last_dump_mode = "daemon"
+            self._schedule_idle_timer_locked()
+            xml_text = body.decode("utf-8", errors="replace")
+            if "<hierarchy" in xml_text and "</hierarchy>" in xml_text:
+                return xml_text
+            return f"{xml_text}\n{stderr}".strip() if stderr else xml_text.strip()
+
+        raise AdbTransportError(
+            "fastui daemon failed after restart attempts",
+            details={"stage": "fastui_unavailable"},
+        )
+
+    def _dump_xml_oneshot_locked(
+        self,
+        *,
+        compressed: bool,
+        timeout_sec: float,
+        cancel_token: CancelLike | None,
+    ) -> str:
         flag = "--compressed" if compressed else "--uncompressed"
         for attempt in range(2):
-            remote = self.ensure_ready(cancel_token=cancel_token)
+            remote = self._ensure_ready_locked(cancel_token=cancel_token)
             if remote is None:
                 raise AdbTransportError(
                     "fastui DEX is unavailable for this session",
@@ -835,11 +1248,12 @@ class FastUiSession:
                 self._remove_remote_best_effort(remote)
                 if attempt == 0:
                     continue
-                self.mark_failed()
+                self._mark_failed_locked()
                 raise AdbTransportError(
                     "fastui DEX is unavailable after re-push",
                     details={"stage": "fastui_unavailable"},
                 )
+            self._last_dump_mode = "oneshot"
             if "<hierarchy" in res.stdout and "</hierarchy>" in res.stdout:
                 return res.stdout
             return res.combined
@@ -847,6 +1261,37 @@ class FastUiSession:
             "fastui DEX is unavailable after re-push",
             details={"stage": "fastui_unavailable"},
         )
+
+    def dump_xml(
+        self,
+        *,
+        compressed: bool = True,
+        timeout_sec: float = 10.0,
+        cancel_token: CancelLike | None = None,
+    ) -> str:
+        """Capture UI hierarchy XML via burst-daemon `TspiFastUi` (falling back to one-shot)."""
+        if cancel_token is not None:
+            cancel_token.check()
+        with self._op_lock:
+            self._cancel_idle_timer_locked()
+            want_daemon = (
+                self._use_daemon
+                and not self._daemon_unsupported
+                and self._transport.supports_shell_v2_stream
+            )
+            if want_daemon:
+                res = self._dump_xml_daemon_locked(
+                    compressed=compressed,
+                    timeout_sec=timeout_sec,
+                    cancel_token=cancel_token,
+                )
+                if res is not None:
+                    return res
+            return self._dump_xml_oneshot_locked(
+                compressed=compressed,
+                timeout_sec=timeout_sec,
+                cancel_token=cancel_token,
+            )
 
     def _remove_remote_best_effort(self, path: str) -> None:
         stem = Path(path).stem
@@ -859,11 +1304,16 @@ class FastUiSession:
         except Exception:
             pass
 
-    def cleanup(self) -> bool:
-        """Delete transient on-phone `TspiFastUi` DEX unconditionally. Returns True if removed."""
+    def _cleanup_locked(self) -> bool:
+        self._stop_daemon_locked(graceful=True)
         path = self._remote_path
         self._remote_path = None
         if not path:
             return False
         self._remove_remote_best_effort(path)
         return True
+
+    def cleanup(self) -> bool:
+        """Stop any burst daemon and delete transient on-phone `TspiFastUi` DEX unconditionally."""
+        with self._op_lock:
+            return self._cleanup_locked()
