@@ -62,6 +62,19 @@ KEY_ALIASES: dict[str, str] = {
     "left": "KEYCODE_DPAD_LEFT",
     "right": "KEYCODE_DPAD_RIGHT",
     "center": "KEYCODE_DPAD_CENTER",
+    "page_up": "KEYCODE_PAGE_UP",
+    "page_down": "KEYCODE_PAGE_DOWN",
+    "ctrl": "KEYCODE_CTRL_LEFT",
+    "ctrl_left": "KEYCODE_CTRL_LEFT",
+    "ctrl_right": "KEYCODE_CTRL_RIGHT",
+    "shift": "KEYCODE_SHIFT_LEFT",
+    "shift_left": "KEYCODE_SHIFT_LEFT",
+    "alt": "KEYCODE_ALT_LEFT",
+    "a": "KEYCODE_A",
+    "c": "KEYCODE_C",
+    "v": "KEYCODE_V",
+    "x": "KEYCODE_X",
+    "z": "KEYCODE_Z",
 }
 
 # Android IClipboard Binder transaction codes (verified on Android 14–16 / SDK 34–36)
@@ -173,6 +186,49 @@ def tap(
     return res
 
 
+def double_tap(
+    transport: AdbTransport,
+    serial: str,
+    x: int,
+    y: int,
+    *,
+    interval_ms: int = 80,
+    cancel_token: CancelLike | None = None,
+) -> ShellResult:
+    """Inject a double-tap in a single shell invocation to stay within Android DoubleTapTimeout."""
+    xi, yi = int(x), int(y)
+    if xi < 0 or yi < 0:
+        raise ValueError(f"Coordinates must be non-negative, got ({xi}, {yi})")
+    gap_ms = max(20, min(400, int(interval_ms)))
+    gap_sec = gap_ms / 1000.0
+    cmd = f"input tap {xi} {yi} && sleep {gap_sec:.3f} && input tap {xi} {yi}"
+    res = transport.shell(serial, cmd, timeout_sec=10.0, cancel_token=cancel_token)
+    _raise_if_injection_blocked(res, f"double_tap({xi},{yi})")
+    return res
+
+
+def drag_and_drop(
+    transport: AdbTransport,
+    serial: str,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    *,
+    duration_ms: int = 600,
+    cancel_token: CancelLike | None = None,
+) -> ShellResult:
+    """Inject a native Android drag-and-drop gesture (long-press lift + drag) via `input draganddrop`."""
+    ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
+    if min(ix1, iy1, ix2, iy2) < 0:
+        raise ValueError(f"Drag coordinates must be non-negative, got ({ix1},{iy1})->({ix2},{iy2})")
+    dur = max(100, min(15000, int(duration_ms)))
+    cmd = f"input draganddrop {ix1} {iy1} {ix2} {iy2} {dur}"
+    res = transport.shell(serial, cmd, timeout_sec=max(12.0, dur / 1000.0 + 5.0), cancel_token=cancel_token)
+    _raise_if_injection_blocked(res, f"drag_and_drop({ix1},{iy1}->{ix2},{iy2})")
+    return res
+
+
 def swipe(
     transport: AdbTransport,
     serial: str,
@@ -238,6 +294,27 @@ def keyevent(
     cmd = f"input keyevent {lp}{kc}"
     res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)
     _raise_if_injection_blocked(res, f"keyevent({kc})")
+    return res
+
+
+def key_combo(
+    transport: AdbTransport,
+    serial: str,
+    keys: list[str | int] | tuple[str | int, ...],
+    *,
+    hold_ms: int = 0,
+    cancel_token: CancelLike | None = None,
+) -> ShellResult:
+    """Inject a simultaneous multi-key chord via `input keycombination [-t hold_ms] k1 k2 ...`."""
+    if not keys or len(keys) < 2:
+        raise ValueError("key_combo requires at least 2 keys (e.g. ['ctrl', 'a'])")
+    resolved = [resolve_keycode(k) for k in keys]
+    if any(k in ("0", "KEYCODE_UNKNOWN") for k in resolved):
+        raise ValueError("key_combo cannot include KEYCODE_UNKNOWN (0)")
+    t_opt = f"-t {max(10, min(5000, int(hold_ms)))} " if hold_ms > 0 else ""
+    cmd = f"input keycombination {t_opt}{' '.join(resolved)}"
+    res = transport.shell(serial, cmd, timeout_sec=10.0, cancel_token=cancel_token)
+    _raise_if_injection_blocked(res, f"key_combo({'+'.join(resolved)})")
     return res
 
 
@@ -339,6 +416,137 @@ def clear_clipboard(
     return _parcel_succeeded(res.stdout)
 
 
+def parse_service_call_parcel_bytes(output: str) -> bytes:
+    """Reconstruct raw little-endian Parcel bytes from `service call` hex dump output."""
+    if "Error:" in output or "Exception" in output:
+        raise AdbTransportError(f"Binder service call returned error: {output[:240]}")
+
+    words: list[int] = []
+    # Multi-line hex dump format: `0x00000000: 00000000 00000001 ... '...'`
+    multiline = re.findall(r"0x[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{8}\s*)+)", output)
+    if multiline:
+        for group in multiline:
+            for tok in group.split():
+                if len(tok) == 8:
+                    words.append(int(tok, 16))
+    else:
+        # Single-line compact format: `Result: Parcel(\t00000000 00000000   '........')`
+        m = re.search(r"Parcel\(\s*((?:[0-9a-fA-F]{8}\s*)+)", output)
+        if m:
+            for tok in m.group(1).split():
+                if len(tok) == 8:
+                    words.append(int(tok, 16))
+
+    return b"".join(struct.pack("<I", w) for w in words)
+
+
+def _read_i32(buf: bytes, pos: int) -> tuple[int, int]:
+    if pos + 4 > len(buf):
+        raise ValueError("Truncated Parcel int32")
+    return struct.unpack_from("<i", buf, pos)[0], pos + 4
+
+
+def _read_string8(buf: bytes, pos: int) -> tuple[str | None, int]:
+    ln, pos = _read_i32(buf, pos)
+    if ln < 0:
+        return None, pos
+    padded = ((ln + 1 + 3) // 4) * 4
+    if pos + padded > len(buf):
+        raise ValueError("Truncated Parcel string8")
+    text = buf[pos : pos + ln].decode("utf-8", errors="replace")
+    return text, pos + padded
+
+
+def _read_string16(buf: bytes, pos: int) -> tuple[str | None, int]:
+    ln, pos = _read_i32(buf, pos)
+    if ln < 0:
+        return None, pos
+    byte_len = ln * 2
+    padded = ((byte_len + 2 + 3) // 4) * 4
+    if pos + padded > len(buf):
+        raise ValueError("Truncated Parcel string16")
+    text = buf[pos : pos + byte_len].decode("utf-16-le", errors="replace")
+    return text, pos + padded
+
+
+def _skip_bundle(buf: bytes, pos: int) -> int:
+    ln, pos = _read_i32(buf, pos)
+    if ln <= 0:
+        return pos
+    # Non-empty Parcel Bundle has 4-byte magic (`BUNDLE_MAGIC`) followed by `ln` payload bytes
+    skip = 4 + ((ln + 3) // 4) * 4
+    if pos + skip > len(buf):
+        raise ValueError("Truncated Parcel bundle")
+    return pos + skip
+
+
+def _read_textutils_charsequence(buf: bytes, pos: int) -> tuple[str | None, int]:
+    kind, pos = _read_i32(buf, pos)
+    text, pos = _read_string8(buf, pos)
+    if text is None or kind == 1:
+        return text, pos
+    # For Spannable (kind == 0), drain span terminator if simple; otherwise return extracted text
+    while pos + 4 <= len(buf):
+        span_kind, pos = _read_i32(buf, pos)
+        if span_kind == 0:
+            break
+        raise ValueError(f"Unsupported Spannable span_kind={span_kind} in clipboard Parcel")
+    return text, pos
+
+
+def parse_get_primary_clip_text(output: str) -> str | None:
+    """Decode plain text from Android 14–16 `IClipboard.getPrimaryClip` (`service call clipboard 4`).
+
+    Returns `None` when the clipboard is empty or hidden by lockscreen.
+    """
+    raw = parse_service_call_parcel_bytes(output)
+    if len(raw) < 8:
+        return None
+    exc_code, pos = _read_i32(raw, 0)
+    if exc_code != 0:
+        raise AdbTransportError(f"IClipboard.getPrimaryClip raised Binder exception code {exc_code}")
+    present, pos = _read_i32(raw, pos)
+    if present == 0:
+        return None
+
+    try:
+        # ClipDescription: mLabel, mMimeTypes, mExtras, mTimeStamp, mIsStyledText, mClassificationStatus, mEntityConfidence
+        _, pos = _read_textutils_charsequence(raw, pos)
+        mime_count, pos = _read_i32(raw, pos)
+        if mime_count > 0:
+            for _ in range(mime_count):
+                _, pos = _read_string16(raw, pos)
+        pos = _skip_bundle(raw, pos)
+        pos += 8  # mTimeStamp (i64)
+        _, pos = _read_i32(raw, pos)  # mIsStyledText
+        _, pos = _read_i32(raw, pos)  # mClassificationStatus
+        pos = _skip_bundle(raw, pos)  # mEntityConfidence
+
+        # ClipData: mIcon, mItems count, Item[0].mText
+        has_icon, pos = _read_i32(raw, pos)
+        if has_icon != 0:
+            return None
+        item_count, pos = _read_i32(raw, pos)
+        if item_count <= 0:
+            return None
+        text, _ = _read_textutils_charsequence(raw, pos)
+        return text
+    except ValueError:
+        return None
+
+
+def get_clipboard_text(
+    transport: AdbTransport,
+    serial: str,
+    *,
+    cancel_token: CancelLike | None = None,
+) -> str | None:
+    """Read current primary clipboard text via `IClipboard.getPrimaryClip` (None if empty/locked)."""
+    cmd = f"service call clipboard {_ICLIPBOARD_GET_PRIMARY_CLIP} s16 com.android.shell i32 -1 i32 0 i32 0"
+    res = transport.shell(serial, cmd, timeout_sec=6.0, cancel_token=cancel_token)
+    return parse_get_primary_clip_text(res.stdout)
+
+
 def probe_clipboard_write(
     transport: AdbTransport,
     serial: str,
@@ -371,8 +579,7 @@ def clear_focused_field(
     cancel_token: CancelLike | None = None,
 ) -> None:
     """Select all and delete in the currently focused Android text input field."""
-    # Ctrl+A (KEYCODE_CTRL_LEFT=113 + KEYCODE_A=29) followed by KEYCODE_DEL=67
-    cmd = "input keycombination 113 29 && input keyevent KEYCODE_DEL"
+    cmd = "input keycombination KEYCODE_CTRL_LEFT KEYCODE_A && input keyevent KEYCODE_DEL"
     res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)
     _raise_if_injection_blocked(res, "clear_focused_field")
 
@@ -388,6 +595,7 @@ def input_text(
     clear_first: bool = False,
     submit: bool = False,
     clear_clipboard_after: bool = False,
+    restore_clipboard: bool = False,
     cancel_token: CancelLike | None = None,
 ) -> InputResult:
     """Input ASCII, Chinese, or Emoji text using a zero-APK multi-strategy cascade.
@@ -463,12 +671,26 @@ def input_text(
         used = "ascii_input"
     else:
         # Native zero-APK UTF-8/Chinese clipboard write + KEYCODE_PASTE (279)
+        prev_clip: str | None = None
+        if restore_clipboard and not clear_clipboard_after:
+            try:
+                prev_clip = get_clipboard_text(transport, serial, cancel_token=cancel_token)
+            except Exception:
+                prev_clip = None
         set_clipboard_text(transport, serial, text, cancel_token=cancel_token)
         try:
             keyevent(transport, serial, "paste", cancel_token=cancel_token)
         finally:
             if clear_clipboard_after:
                 clear_clipboard(transport, serial, cancel_token=cancel_token)
+            elif restore_clipboard:
+                try:
+                    if prev_clip is not None:
+                        set_clipboard_text(transport, serial, prev_clip, cancel_token=cancel_token)
+                    else:
+                        clear_clipboard(transport, serial, cancel_token=cancel_token)
+                except Exception:
+                    pass
         used = "clipboard_paste"
 
     if submit:

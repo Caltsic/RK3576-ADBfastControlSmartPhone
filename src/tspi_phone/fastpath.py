@@ -136,17 +136,23 @@ _EXACT_COMMAND_MAP: dict[str, tuple[str, dict[str, Any]]] = {
     "scroll_right": ("swipe", {"direction": "right"}),
     "右滑": ("swipe", {"direction": "right"}),
     "往右滑": ("swipe", {"direction": "right"}),
-    # System shade & quick read
+    # System shade, search & quick read
     "notifications": ("statusbar", {"panel": "notifications"}),
     "通知栏": ("statusbar", {"panel": "notifications"}),
     "下拉通知栏": ("statusbar", {"panel": "notifications"}),
     "quick_settings": ("statusbar", {"panel": "settings"}),
     "控制中心": ("statusbar", {"panel": "settings"}),
+    "collapse": ("statusbar", {"panel": "collapse"}),
+    "收起通知栏": ("statusbar", {"panel": "collapse"}),
+    "search": ("open_search", {}),
+    "global_search": ("open_search", {}),
+    "全局搜索": ("open_search", {}),
     "screen_state": ("state", {}),
     "状态": ("state", {}),
 }
 
 _OPEN_CMD_RE = re.compile(r"^(?:open[:\s]+|launch[:\s]+|打开\s*)(.+)$", re.IGNORECASE)
+_SETTING_CMD_RE = re.compile(r"^setting[:\s]+(.+)$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -241,6 +247,17 @@ class FastPathRouter:
             action, args = _EXACT_COMMAND_MAP[low]
             return FastPathIntent(action=action, args=dict(args), raw=raw, matched_rule=f"exact:{low}")
 
+        ms = _SETTING_CMD_RE.match(cleaned)
+        if ms:
+            setting_name = ms.group(1).strip()
+            if setting_name:
+                return FastPathIntent(
+                    action="open_setting",
+                    args={"setting": setting_name},
+                    raw=raw,
+                    matched_rule="prefix:setting",
+                )
+
         m = _OPEN_CMD_RE.match(cleaned)
         if m:
             target = m.group(1).strip()
@@ -302,8 +319,20 @@ class FastPathRouter:
                 cancel_token=cancel_token,
             )
         elif intent.action == "statusbar":
-            res = self._controller.expand_statusbar(
+            res = self._controller.statusbar(
                 panel=intent.args.get("panel", "notifications"),
+                confirm_token=confirm_token,
+                cancel_token=cancel_token,
+            )
+        elif intent.action == "open_search":
+            res = self._controller.open_global_search(
+                confirm_token=confirm_token,
+                cancel_token=cancel_token,
+            )
+        elif intent.action == "open_setting":
+            res = self._controller.open_setting(
+                intent.args["setting"],
+                confirm_token=confirm_token,
                 cancel_token=cancel_token,
             )
         elif intent.action == "state":

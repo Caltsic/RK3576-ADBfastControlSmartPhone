@@ -129,6 +129,30 @@ SAFE_ESCAPE_KEYS: frozenset[str] = frozenset(
 )
 
 
+# Sensitive URI schemes / deep-links that require explicit human confirmation
+SENSITIVE_URI_SCHEMES: tuple[str, ...] = (
+    "tel:",
+    "sms:",
+    "smsto:",
+    "mms:",
+    "alipays:",
+    "alipay:",
+    "weixin:",
+    "wxpay:",
+    "upi:",
+)
+
+# Sensitive Android Settings actions that modify system security/accessibility/dev options
+SENSITIVE_SETTING_ACTIONS: frozenset[str] = frozenset(
+    {
+        "android.settings.ACCESSIBILITY_SETTINGS",
+        "android.settings.APPLICATION_DEVELOPMENT_SETTINGS",
+        "android.settings.SECURITY_SETTINGS",
+        "android.settings.APPLICATION_DETAILS_SETTINGS",
+    }
+)
+
+
 @dataclass(frozen=True)
 class GuardDecision:
     """Outcome of an `ActionGuard.evaluate()` check."""
@@ -260,11 +284,18 @@ class ActionGuard:
                     _escalate("critical", f"sensitive activity/window detected ({tok}): {state.activity or state.focused_window}")
                     break
 
-            # Special handling for launch_app targeting a payment/banking package directly
+            # Special handling for launch_app / stop_app / open_url / open_setting
             if action_kind in ("launch_app", "stop_app"):
                 target_low = action_target.lower()
                 if target_low in blocked_pkgs or any(tok in target_low for tok in ("wallet", "alipay", "unionpay", "bank")):
                     _escalate("high", f"{action_kind} targets sensitive app: {action_target}")
+            elif action_kind == "open_url":
+                target_low = action_target.lower()
+                if any(target_low.startswith(s) for s in SENSITIVE_URI_SCHEMES):
+                    _escalate("critical", f"open_url targets sensitive URI scheme: {action_target}")
+            elif action_kind == "open_setting":
+                if action_target in SENSITIVE_SETTING_ACTIONS:
+                    _escalate("high", f"open_setting targets sensitive system setting: {action_target}")
 
         # 3. Password fields & sensitive UI keywords
         if self.config.block_sensitive_keywords:

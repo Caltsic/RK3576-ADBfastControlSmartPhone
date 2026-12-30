@@ -118,3 +118,43 @@ def test_guard_confirm_token_ttl_and_stage2_callback() -> None:
     dec = guard.check_or_raise(action_kind="tap", action_target="100,100", state=wallet_state)
     assert dec.allowed is True
     assert seen == ["tap(100,100)"]
+
+
+def test_guard_blocks_sensitive_uris_settings_and_secure_clipboard_or_gestures() -> None:
+    guard = ActionGuard()
+    normal = _normal_state()
+
+    # Normal https URL and benign Wi-Fi setting are allowed on normal screen
+    assert guard.check_or_raise(action_kind="open_url", action_target="https://example.com", state=normal).allowed is True
+    assert guard.check_or_raise(action_kind="open_setting", action_target="android.settings.WIFI_SETTINGS", state=normal).allowed is True
+
+    # Sensitive URI schemes & sensitive settings require confirmation even on normal screen
+    for bad_uri in ("alipays://platformapi/startapp", "weixin://dl/pay", "tel:10086", "sms:10086"):
+        with pytest.raises(GuardBlockedError):
+            guard.check_or_raise(action_kind="open_url", action_target=bad_uri, state=normal)
+
+    for bad_setting in (
+        "android.settings.ACCESSIBILITY_SETTINGS",
+        "android.settings.APPLICATION_DEVELOPMENT_SETTINGS",
+        "android.settings.SECURITY_SETTINGS",
+        "android.settings.APPLICATION_DETAILS_SETTINGS",
+    ):
+        with pytest.raises(GuardBlockedError):
+            guard.check_or_raise(action_kind="open_setting", action_target=bad_setting, state=normal)
+
+    # On FLAG_SECURE screen, double_tap, drag_and_drop, key_combo, and clipboard_get MUST all block
+    secure = ScreenState(
+        wakefulness="awake",
+        screen_on=True,
+        package="com.example.app",
+        activity="com.example.app/.PinActivity",
+        flag_secure=True,
+    )
+    for kind, target in (
+        ("double_tap", "100,200"),
+        ("drag_and_drop", "10,20->30,40"),
+        ("key_combo", "KEYCODE_CTRL_LEFT+KEYCODE_V"),
+        ("clipboard_get", "primary_clip"),
+    ):
+        with pytest.raises(GuardBlockedError):
+            guard.check_or_raise(action_kind=kind, action_target=target, state=secure)

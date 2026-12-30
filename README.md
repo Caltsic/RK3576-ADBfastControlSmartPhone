@@ -70,15 +70,27 @@ tspi-phone observe -o /tmp/phone_view.jpg --max-width 540 --json
 # 极速截屏（自动启用 fastcap，退出清理零残留）
 tspi-phone screenshot -o /tmp/screen.jpg --max-width 540 --json
 
-# 触控 / 滑动 / 按键 / 中文输入
-tspi-phone tap --x 632 --y 1390 --json
+# 触控 / 双击 / 长按 / 滑动 / 拖拽 / 按键组合 / 中文输入 / 剪贴板
+tspi-phone tap --x 0.5 --y 0.5 --normalized --json
+tspi-phone double-tap --x 0.5 --y 0.5 --normalized --json
 tspi-phone swipe --direction up --json
+tspi-phone drag --x1 0.2 --y1 0.5 --x2 0.8 --y2 0.5 --normalized --json
 tspi-phone key home --json
-tspi-phone input "你好，泰山派RK3576！" --json
+tspi-phone key-combo ctrl a --json
+tspi-phone input "你好，泰山派RK3576！" --restore-clipboard --json
+tspi-phone clipboard get --json
+
+# 系统快捷原子操作（设置直达 / URL / 全局搜索 / 通知栏 / 设备只读状态）
+tspi-phone open setting bluetooth --json
+tspi-phone open search --json
+tspi-phone open url "https://example.com" --json
+tspi-phone statusbar collapse --json
+tspi-phone sysinfo --json
 
 # L0 快通道直达指令（Stage 2 语音直通同款接口）
 tspi-phone fastpath "scroll_down" --json
 tspi-phone fastpath "open:settings" --json
+tspi-phone fastpath "setting:wifi" --json
 
 # 启动低上下文 MCP Server（stdio）
 tspi-phone mcp
@@ -119,7 +131,7 @@ with PhoneController(PhoneConfig()) as phone:
   args = ["mcp"]
   ```
 
-提供 9 个精简 MCP 工具：`phone_status`、`phone_observe`、`phone_tap`、`phone_swipe`、`phone_input`、`phone_key`、`phone_app`、`phone_fastpath`、`phone_doctor`。详见 [docs/mcp_instructions.md](docs/mcp_instructions.md)。
+提供 11 个精简低上下文 MCP 工具：`phone_status`（含可选电量/网络/音量）、`phone_observe`、`phone_tap`（单击/双击/长按）、`phone_swipe`（滑动/滚动/拖拽，支持归一化坐标）、`phone_input`、`phone_key`（单键/组合键）、`phone_clipboard`、`phone_app`（应用启停列表/URL/设置直达/全局搜索/通知栏）、`phone_wait`、`phone_fastpath`、`phone_doctor`。详见 [docs/mcp_instructions.md](docs/mcp_instructions.md)。
 
 ---
 

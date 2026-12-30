@@ -34,21 +34,28 @@ SERVER_INFO = {
 
 MCP_INSTRUCTIONS = (
     "TaishanPi RK3576 fast ADB smartphone control engine. "
-    "1) Call phone_observe once for compact state, #ref-indexed pruned UI elements, and a <=96KiB JPEG preview. "
-    "Prefer phone_tap(ref=...) / phone_input(ref=..., text=...) over raw pixel coordinates. "
-    "2) Clients that offload MCP images to disk (e.g. agy) should pass return_image=false and read screenshot.path directly. "
-    "3) Use phone_status (~60-150ms) for quick screen/lock/app/FLAG_SECURE checks, and phone_fastpath for instant L0 commands "
-    "(back, home, scroll_down, scroll_up, open:settings, stop). "
-    "4) Pass Chinese/Unicode text directly to phone_input (handled zero-APK via clipboard+paste or ADBKeyboard). "
-    "5) Payment/banking/password/FLAG_SECURE/destructive actions return blocked=true with a single-use confirm_token (60s TTL); "
+    "1) Be smart with shortcuts first: use phone_app(action='launch'|'open_setting'|'open_url'|'open_search') or phone_fastpath "
+    "instead of paging across launcher screens to find apps or settings. "
+    "2) Call phone_observe once for compact state, #ref-indexed pruned UI elements, and a <=96KiB JPEG preview. "
+    "Prefer phone_tap(ref=...) / phone_input(ref=..., text=...) over raw pixel coordinates; when using coordinates from a scaled image, pass normalized=true in [0,1]. "
+    "3) Clients that offload MCP images to disk (e.g. agy) should pass return_image=false and read screenshot.path directly. "
+    "4) Use phone_status(include_sysinfo=true) for fast screen/lock/app/FLAG_SECURE/battery/wifi/bt/volume reads, phone_tap(double_tap=true or long_press_ms>0), "
+    "phone_swipe(drag=true for drag-and-drop), phone_key(keys=[...] for chords), phone_clipboard, and phone_wait(package/text). "
+    "5) Pass Chinese/Unicode text directly to phone_input (zero-APK clipboard+paste or ADBKeyboard). "
+    "6) Payment/banking/password/FLAG_SECURE/sensitive-URI actions return blocked=true with a single-use confirm_token (60s TTL); "
     "ALWAYS ask the human before retrying with confirm_token. Safe escape keys (back/home/sleep) are always allowed."
 )
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "phone_status",
-        "description": "Fast (~60-150ms) state: screen on/off/dozing, locked, foreground package/activity, flag_secure, resolution, rotation.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "Fast (~60-200ms) state: screen on/off/dozing, locked, foreground package/activity, flag_secure, resolution, rotation; optional battery/wifi/bt/volume.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_sysinfo": {"type": "boolean", "description": "Also fetch battery, Wi-Fi, Bluetooth, and media volume."},
+            },
+        },
     },
     {
         "name": "phone_observe",
@@ -73,7 +80,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "phone_tap",
-        "description": "Tap or long-press by #ref (from phone_observe), text/desc/res_id locator, or (x,y). Guard-checked.",
+        "description": "Tap, double-tap, or long-press by #ref, text/desc/res_id locator, or (x,y) (pixel or normalized 0..1). Guard-checked.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -85,24 +92,28 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "x": {"type": "number"},
                 "y": {"type": "number"},
                 "normalized": {"type": "boolean", "description": "Interpret (x,y) in [0.0, 1.0] screen ratio."},
-                "long_press_ms": {"type": "integer", "description": "Hold duration in ms (>0 for long press)."},
+                "double_tap": {"type": "boolean", "description": "Perform a fast double-tap."},
+                "interval_ms": {"type": "integer", "description": "Gap between double-tap clicks in ms (default 80)."},
+                "long_press_ms": {"type": "integer", "description": "Hold duration in ms (>0 for long press; mutually exclusive with double_tap)."},
                 "confirm_token": {"type": "string", "description": "Single-use token from prior GuardBlockedError after human confirmation."},
             },
         },
     },
     {
         "name": "phone_swipe",
-        "description": "Scroll by direction (up|down|left|right) or swipe (x1,y1)->(x2,y2). Guard-checked.",
+        "description": "Scroll by direction (up|down|left|right), swipe (x1,y1)->(x2,y2), or drag-and-drop (drag=true). Supports normalized 0..1 coords. Guard-checked.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-                "x1": {"type": "integer"},
-                "y1": {"type": "integer"},
-                "x2": {"type": "integer"},
-                "y2": {"type": "integer"},
+                "x1": {"type": "number"},
+                "y1": {"type": "number"},
+                "x2": {"type": "number"},
+                "y2": {"type": "number"},
+                "normalized": {"type": "boolean", "description": "Interpret endpoint coords in [0.0, 1.0] screen ratio."},
+                "drag": {"type": "boolean", "description": "Use native Android drag-and-drop (requires x1,y1,x2,y2)."},
                 "distance_ratio": {"type": "number", "description": "Swipe span ratio 0.15..0.85 (default 0.55)."},
-                "duration_ms": {"type": "integer", "description": "Gesture duration ms (default 280)."},
+                "duration_ms": {"type": "integer", "description": "Gesture duration ms (default 280 swipe / 600 drag)."},
                 "confirm_token": {"type": "string"},
             },
         },
@@ -122,6 +133,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "clear_first": {"type": "boolean"},
                 "submit": {"type": "boolean", "description": "Press Enter after input."},
                 "clear_clipboard_after": {"type": "boolean"},
+                "restore_clipboard": {"type": "boolean", "description": "Backup and restore previous clipboard around paste."},
                 "confirm_token": {"type": "string"},
             },
             "required": ["text"],
@@ -129,25 +141,46 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "phone_key",
-        "description": "Press Android key (home|back|recents|enter|delete|wake|sleep|volume_up|volume_down|mute|paste or keycode). Safe escape keys never block.",
+        "description": "Press single key (key='home'|'back'|'enter'|...) OR simultaneous key combo (keys=['ctrl','a']). Safe escape keys never block.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "key": {"description": "Key alias or Android keycode."},
+                "key": {"description": "Single key alias or Android keycode."},
+                "keys": {"type": "array", "items": {"type": "string"}, "description": "Two or more keys for simultaneous key_combo."},
                 "long_press": {"type": "boolean"},
+                "hold_ms": {"type": "integer", "description": "Hold duration in ms for key_combo."},
                 "confirm_token": {"type": "string"},
             },
-            "required": ["key"],
+        },
+    },
+    {
+        "name": "phone_clipboard",
+        "description": "Read, write, or clear Android primary clipboard (UTF-8/Chinese supported). Guard-checked on secure/payment screens.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["get", "set", "clear"]},
+                "text": {"type": "string", "description": "Text to write (for action='set')."},
+                "confirm_token": {"type": "string"},
+            },
+            "required": ["action"],
         },
     },
     {
         "name": "phone_app",
-        "description": "Launch app (by alias like 'settings'/'wechat' or package), force-stop app, or list installed packages.",
+        "description": "Launch/stop/list apps, open URL/deep-link, open Android Settings (wifi/bluetooth/display/...), open global search, or control statusbar.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["launch", "stop", "list"]},
+                "action": {
+                    "type": "string",
+                    "enum": ["launch", "stop", "list", "open_url", "open_setting", "open_search", "statusbar"],
+                },
                 "app": {"type": "string", "description": "Alias, package, or pkg/.Activity (for launch/stop)."},
+                "url": {"type": "string", "description": "HTTP(S) URL or deep-link URI (for open_url)."},
+                "setting": {"type": "string", "description": "Setting name like wifi|bluetooth|display|sound|battery|storage|apps|app_details (for open_setting)."},
+                "package": {"type": "string", "description": "Target package for open_setting(setting='app_details')."},
+                "panel": {"type": "string", "enum": ["notifications", "settings", "collapse"], "description": "Statusbar action (for statusbar)."},
                 "query": {"type": "string", "description": "Substring filter (for list)."},
                 "third_party_only": {"type": "boolean"},
                 "limit": {"type": "integer"},
@@ -157,8 +190,24 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "phone_wait",
+        "description": "Interruptibly wait for foreground package change and/or UI element match (fast state-only polling when only package is specified).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "desc": {"type": "string"},
+                "res_id": {"type": "string"},
+                "package": {"type": "string", "description": "Wait for foreground package substring/exact match."},
+                "exact": {"type": "boolean"},
+                "timeout_sec": {"type": "number", "description": "Max wait seconds (default 10.0)."},
+                "poll_interval_sec": {"type": "number", "description": "Poll interval seconds (default 0.5)."},
+            },
+        },
+    },
+    {
         "name": "phone_fastpath",
-        "description": "Stage-2 L0 deterministic fast-path command (e.g. 'back', 'scroll_down', 'open:settings', 'stop' to preempt active task).",
+        "description": "Stage-2 L0 deterministic fast-path command (e.g. 'back', 'scroll_down', 'open:settings', 'setting:bluetooth', 'search', 'stop' to preempt active task).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -349,7 +398,7 @@ class MCPPhoneSession:
         if name == "phone_status":
             st = ctrl.state()
             caps = ctrl.capabilities()
-            out = {
+            out: dict[str, Any] = {
                 "serial": ctrl.serial,
                 "model": caps.model,
                 "market_name": caps.market_name,
@@ -358,6 +407,8 @@ class MCPPhoneSession:
                 "active_task": self.tasks.active_task,
                 "idle_timeout_sec": self.idle_timeout_sec,
             }
+            if bool(_arg(args, "include_sysinfo", False)):
+                out["sysinfo"] = ctrl.system_info().as_dict()
             return {"content": [{"type": "text", "text": _compact_json(out)}]}
 
         if name == "phone_observe":
@@ -395,31 +446,65 @@ class MCPPhoneSession:
             return {"content": content}
 
         if name == "phone_tap":
-            res = ctrl.tap(
-                x=args.get("x"),
-                y=args.get("y"),
-                ref=args.get("ref"),
-                text=args.get("text"),
-                desc=args.get("desc"),
-                res_id=args.get("res_id"),
-                exact=bool(_arg(args, "exact", False)),
-                normalized=bool(_arg(args, "normalized", False)),
-                long_press_ms=int(_arg(args, "long_press_ms", 0)),
-                confirm_token=args.get("confirm_token"),
-            )
+            is_double = bool(_arg(args, "double_tap", False))
+            long_press_ms = int(_arg(args, "long_press_ms", 0))
+            if is_double and long_press_ms > 0:
+                raise ValueError("phone_tap cannot combine double_tap=true with long_press_ms > 0")
+            if is_double:
+                res = ctrl.double_tap(
+                    x=args.get("x"),
+                    y=args.get("y"),
+                    ref=args.get("ref"),
+                    text=args.get("text"),
+                    desc=args.get("desc"),
+                    res_id=args.get("res_id"),
+                    exact=bool(_arg(args, "exact", False)),
+                    normalized=bool(_arg(args, "normalized", False)),
+                    interval_ms=int(_arg(args, "interval_ms", 80)),
+                    confirm_token=args.get("confirm_token"),
+                )
+            else:
+                res = ctrl.tap(
+                    x=args.get("x"),
+                    y=args.get("y"),
+                    ref=args.get("ref"),
+                    text=args.get("text"),
+                    desc=args.get("desc"),
+                    res_id=args.get("res_id"),
+                    exact=bool(_arg(args, "exact", False)),
+                    normalized=bool(_arg(args, "normalized", False)),
+                    long_press_ms=long_press_ms,
+                    confirm_token=args.get("confirm_token"),
+                )
             return {"content": [{"type": "text", "text": _compact_json(res)}]}
 
         if name == "phone_swipe":
-            res = ctrl.swipe(
-                direction=args.get("direction"),
-                x1=args.get("x1"),
-                y1=args.get("y1"),
-                x2=args.get("x2"),
-                y2=args.get("y2"),
-                distance_ratio=float(_arg(args, "distance_ratio", 0.55)),
-                duration_ms=int(_arg(args, "duration_ms", 280)),
-                confirm_token=args.get("confirm_token"),
-            )
+            is_drag = bool(_arg(args, "drag", False))
+            normalized = bool(_arg(args, "normalized", False))
+            if is_drag:
+                if None in (args.get("x1"), args.get("y1"), args.get("x2"), args.get("y2")):
+                    raise ValueError("phone_swipe(drag=true) requires x1, y1, x2, y2")
+                res = ctrl.drag_and_drop(
+                    float(args["x1"]),
+                    float(args["y1"]),
+                    float(args["x2"]),
+                    float(args["y2"]),
+                    normalized=normalized,
+                    duration_ms=int(_arg(args, "duration_ms", 600)),
+                    confirm_token=args.get("confirm_token"),
+                )
+            else:
+                res = ctrl.swipe(
+                    direction=args.get("direction"),
+                    x1=args.get("x1"),
+                    y1=args.get("y1"),
+                    x2=args.get("x2"),
+                    y2=args.get("y2"),
+                    normalized=normalized,
+                    distance_ratio=float(_arg(args, "distance_ratio", 0.55)),
+                    duration_ms=int(_arg(args, "duration_ms", 280)),
+                    confirm_token=args.get("confirm_token"),
+                )
             return {"content": [{"type": "text", "text": _compact_json(res)}]}
 
         if name == "phone_input":
@@ -433,16 +518,45 @@ class MCPPhoneSession:
                 clear_first=bool(_arg(args, "clear_first", False)),
                 submit=bool(_arg(args, "submit", False)),
                 clear_clipboard_after=bool(_arg(args, "clear_clipboard_after", False)),
+                restore_clipboard=bool(_arg(args, "restore_clipboard", False)),
                 confirm_token=args.get("confirm_token"),
             )
             return {"content": [{"type": "text", "text": _compact_json(res)}]}
 
         if name == "phone_key":
-            res = ctrl.key(
-                args["key"],
-                long_press=bool(_arg(args, "long_press", False)),
-                confirm_token=args.get("confirm_token"),
-            )
+            has_single = args.get("key") is not None
+            has_combo = args.get("keys") is not None
+            if has_single == has_combo:
+                raise ValueError("phone_key requires exactly one of 'key' (single) or 'keys' (combo list)")
+            if has_combo:
+                keys = args["keys"]
+                if not isinstance(keys, list) or len(keys) < 2:
+                    raise ValueError("phone_key 'keys' must be a list of at least 2 keys")
+                res = ctrl.key_combo(
+                    keys,
+                    hold_ms=int(_arg(args, "hold_ms", 0)),
+                    confirm_token=args.get("confirm_token"),
+                )
+            else:
+                res = ctrl.key(
+                    args["key"],
+                    long_press=bool(_arg(args, "long_press", False)),
+                    confirm_token=args.get("confirm_token"),
+                )
+            return {"content": [{"type": "text", "text": _compact_json(res)}]}
+
+        if name == "phone_clipboard":
+            action = str(args["action"]).strip().lower()
+            if action == "get":
+                res = ctrl.clipboard_get(confirm_token=args.get("confirm_token"))
+            elif action == "set":
+                if args.get("text") is None:
+                    raise ValueError("phone_clipboard(action='set') requires 'text'")
+                res = ctrl.clipboard_set(str(args["text"]), confirm_token=args.get("confirm_token"))
+            elif action == "clear":
+                res = ctrl.clipboard_clear(confirm_token=args.get("confirm_token"))
+            else:
+                raise ValueError(f"Unknown phone_clipboard action: {action!r}")
             return {"content": [{"type": "text", "text": _compact_json(res)}]}
 
         if name == "phone_app":
@@ -463,8 +577,41 @@ class MCPPhoneSession:
                     third_party_only=bool(_arg(args, "third_party_only", True)),
                     limit=int(_arg(args, "limit", 60)),
                 )
+            elif action == "open_url":
+                url = str(_arg(args, "url", "")).strip()
+                if not url:
+                    raise ValueError("phone_app(action='open_url') requires 'url'")
+                res = ctrl.open_url(url, confirm_token=args.get("confirm_token"))
+            elif action == "open_setting":
+                setting = str(_arg(args, "setting", "")).strip()
+                if not setting:
+                    raise ValueError("phone_app(action='open_setting') requires 'setting'")
+                res = ctrl.open_setting(
+                    setting,
+                    package=args.get("package"),
+                    confirm_token=args.get("confirm_token"),
+                )
+            elif action == "open_search":
+                res = ctrl.open_global_search(confirm_token=args.get("confirm_token"))
+            elif action == "statusbar":
+                panel = str(_arg(args, "panel", "notifications")).strip()
+                res = ctrl.statusbar(panel, confirm_token=args.get("confirm_token"))
             else:
                 raise ValueError(f"Unknown phone_app action: {action!r}")
+            return {"content": [{"type": "text", "text": _compact_json(res)}]}
+
+        if name == "phone_wait":
+            with self.tasks.run_task("mcp:phone_wait", preempt_current=False) as wtok:
+                res = ctrl.wait_for(
+                    text=args.get("text"),
+                    desc=args.get("desc"),
+                    res_id=args.get("res_id"),
+                    package=args.get("package"),
+                    exact=bool(_arg(args, "exact", False)),
+                    timeout_sec=float(_arg(args, "timeout_sec", 10.0)),
+                    poll_interval_sec=float(_arg(args, "poll_interval_sec", 0.5)),
+                    cancel_token=wtok,
+                )
             return {"content": [{"type": "text", "text": _compact_json(res)}]}
 
         if name == "phone_fastpath":

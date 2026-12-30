@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import atexit
+import math
 import os
 import shlex
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 try:
     import grp
@@ -30,11 +31,17 @@ from .fastpath import DEFAULT_APP_ALIASES
 from .guard import ActionGuard, HumanConfirmCallback
 from .input_engine import (
     check_touch_injection,
+    clear_clipboard as _clear_clipboard,
     compute_direction_swipe,
+    double_tap as _double_tap,
+    drag_and_drop as _drag_and_drop,
+    get_clipboard_text as _get_clipboard_text,
     input_text as _input_text,
+    key_combo as _key_combo,
     keyevent as _keyevent,
     probe_clipboard_write,
     resolve_keycode,
+    set_clipboard_text as _set_clipboard_text,
     swipe as _swipe,
     tap as _tap,
 )
@@ -45,6 +52,16 @@ from .screenshot import (
     ensure_local_fastcap_binary,
 )
 from .state import ScreenState, query_screen_state
+from .system_ops import (
+    SystemInfo,
+    control_statusbar as _control_statusbar,
+    open_global_search as _open_global_search,
+    open_setting as _open_setting,
+    open_url as _open_url,
+    query_system_info,
+    resolve_setting_action,
+    validate_url_uri,
+)
 from .transport import AdbTransport, CancelLike
 from .ui_tree import UiElement, UiSnapshot, dump_ui_tree
 
@@ -396,6 +413,31 @@ class PhoneController:
             return self._ui_cache
         return None
 
+    def _resolve_pixel_point(
+        self,
+        x: float,
+        y: float,
+        *,
+        normalized: bool,
+        state: ScreenState,
+        cancel_token: CancelLike | None = None,
+    ) -> tuple[int, int]:
+        xf, yf = float(x), float(y)
+        if not (math.isfinite(xf) and math.isfinite(yf)):
+            raise ValueError(f"Coordinates must be finite numbers, got ({x!r}, {y!r})")
+        if normalized:
+            if not (0.0 <= xf <= 1.0 and 0.0 <= yf <= 1.0):
+                raise ValueError(f"Normalized coordinates must be in [0, 1], got ({xf}, {yf})")
+            w = state.width or self.capabilities(cancel_token=cancel_token).width or 1080
+            h = state.height or self.capabilities(cancel_token=cancel_token).height or 2400
+            px = min(max(0, w - 1), int(round(xf * (w - 1))))
+            py = min(max(0, h - 1), int(round(yf * (h - 1))))
+            return px, py
+        px, py = int(round(xf)), int(round(yf))
+        if px < 0 or py < 0:
+            raise ValueError(f"Pixel coordinates must be non-negative, got ({px}, {py})")
+        return px, py
+
     def tap(
         self,
         *,
@@ -429,14 +471,7 @@ class PhoneController:
                 px, py = target_el.center
                 target_str = f"ref:{target_el.ref}:{target_el.label}"
             elif x is not None and y is not None:
-                if normalized:
-                    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
-                        raise ValueError(f"Normalized coordinates must be in [0, 1], got ({x}, {y})")
-                    w = st.width or self.capabilities(cancel_token=cancel_token).width or 1080
-                    h = st.height or self.capabilities(cancel_token=cancel_token).height or 2400
-                    px, py = int(round(x * w)), int(round(y * h))
-                else:
-                    px, py = int(round(x)), int(round(y))
+                px, py = self._resolve_pixel_point(x, y, normalized=normalized, state=st, cancel_token=cancel_token)
                 cached_ui = self._fresh_cached_ui_for_guard()
                 if cached_ui is not None:
                     target_el = cached_ui.element_at(px, py)
@@ -466,6 +501,70 @@ class PhoneController:
                 out["element"] = target_el.compact_dict()
             return out
 
+    def double_tap(
+        self,
+        *,
+        x: float | None = None,
+        y: float | None = None,
+        ref: int | None = None,
+        text: str | None = None,
+        desc: str | None = None,
+        res_id: str | None = None,
+        exact: bool = False,
+        normalized: bool = False,
+        interval_ms: int = 80,
+        confirm_token: str | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Double-tap by `#ref`, UI locator, or `(x, y)` coordinates within Android DoubleTapTimeout."""
+        with self._mu:
+            serial = self.serial
+            st = self.state(cancel_token=cancel_token)
+            target_el: UiElement | None = None
+
+            if ref is not None or text is not None or desc is not None or res_id is not None:
+                target_el = self._resolve_target_element(
+                    ref=ref,
+                    text=text,
+                    desc=desc,
+                    res_id=res_id,
+                    exact=exact,
+                    cancel_token=cancel_token,
+                )
+                px, py = target_el.center
+                target_str = f"ref:{target_el.ref}:{target_el.label}"
+            elif x is not None and y is not None:
+                px, py = self._resolve_pixel_point(x, y, normalized=normalized, state=st, cancel_token=cancel_token)
+                cached_ui = self._fresh_cached_ui_for_guard()
+                if cached_ui is not None:
+                    target_el = cached_ui.element_at(px, py)
+                target_str = f"{px},{py}"
+            else:
+                raise ValueError("double_tap requires either (x, y), ref, or text/desc/res_id locator")
+
+            self.guard.check_or_raise(
+                action_kind="double_tap",
+                action_target=target_str,
+                state=st,
+                target_element=target_el,
+                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                confirm_token=confirm_token,
+            )
+
+            res = _double_tap(self.transport, serial, px, py, interval_ms=interval_ms, cancel_token=cancel_token)
+            self.invalidate_ui_cache()
+            out: dict[str, Any] = {
+                "ok": True,
+                "action": "double_tap",
+                "x": px,
+                "y": py,
+                "interval_ms": interval_ms,
+                "elapsed_ms": res.elapsed_ms,
+            }
+            if target_el is not None:
+                out["element"] = target_el.compact_dict()
+            return out
+
     def tap_ref(
         self,
         ref: int,
@@ -479,17 +578,18 @@ class PhoneController:
     def swipe(
         self,
         *,
-        x1: int | None = None,
-        y1: int | None = None,
-        x2: int | None = None,
-        y2: int | None = None,
+        x1: float | None = None,
+        y1: float | None = None,
+        x2: float | None = None,
+        y2: float | None = None,
+        normalized: bool = False,
         direction: str | None = None,
         distance_ratio: float = 0.55,
         duration_ms: int = 280,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
-        """Swipe by explicit endpoints or semantic scroll direction (`up`/`down`/`left`/`right`)."""
+        """Swipe by explicit endpoints (pixel or normalized 0..1) or semantic direction."""
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
@@ -499,7 +599,8 @@ class PhoneController:
                 sx1, sy1, sx2, sy2 = compute_direction_swipe(direction, w, h, distance_ratio=distance_ratio)
                 target_str = f"dir:{direction}"
             elif None not in (x1, y1, x2, y2):
-                sx1, sy1, sx2, sy2 = int(x1), int(y1), int(x2), int(y2)  # type: ignore[arg-type]
+                sx1, sy1 = self._resolve_pixel_point(x1, y1, normalized=normalized, state=st, cancel_token=cancel_token)  # type: ignore[arg-type]
+                sx2, sy2 = self._resolve_pixel_point(x2, y2, normalized=normalized, state=st, cancel_token=cancel_token)  # type: ignore[arg-type]
                 target_str = f"{sx1},{sy1}->{sx2},{sy2}"
             else:
                 raise ValueError("swipe requires either direction or (x1, y1, x2, y2)")
@@ -526,6 +627,56 @@ class PhoneController:
             return {
                 "ok": True,
                 "action": "swipe",
+                "from": [sx1, sy1],
+                "to": [sx2, sy2],
+                "duration_ms": duration_ms,
+                "elapsed_ms": res.elapsed_ms,
+            }
+
+    def drag_and_drop(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        *,
+        normalized: bool = False,
+        duration_ms: int = 600,
+        confirm_token: str | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Drag and drop from (x1, y1) to (x2, y2) via native Android `input draganddrop`."""
+        with self._mu:
+            serial = self.serial
+            st = self.state(cancel_token=cancel_token)
+            sx1, sy1 = self._resolve_pixel_point(x1, y1, normalized=normalized, state=st, cancel_token=cancel_token)
+            sx2, sy2 = self._resolve_pixel_point(x2, y2, normalized=normalized, state=st, cancel_token=cancel_token)
+            cached_ui = self._fresh_cached_ui_for_guard()
+            start_el = cached_ui.element_at(sx1, sy1) if cached_ui is not None else None
+
+            self.guard.check_or_raise(
+                action_kind="drag_and_drop",
+                action_target=f"{sx1},{sy1}->{sx2},{sy2}",
+                state=st,
+                target_element=start_el,
+                ui_snapshot=cached_ui,
+                confirm_token=confirm_token,
+            )
+
+            res = _drag_and_drop(
+                self.transport,
+                serial,
+                sx1,
+                sy1,
+                sx2,
+                sy2,
+                duration_ms=duration_ms,
+                cancel_token=cancel_token,
+            )
+            self.invalidate_ui_cache()
+            return {
+                "ok": True,
+                "action": "drag_and_drop",
                 "from": [sx1, sy1],
                 "to": [sx2, sy2],
                 "duration_ms": duration_ms,
@@ -561,6 +712,100 @@ class PhoneController:
                 "elapsed_ms": res.elapsed_ms,
             }
 
+    def key_combo(
+        self,
+        keys: Sequence[str | int],
+        *,
+        hold_ms: int = 0,
+        confirm_token: str | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Inject a simultaneous multi-key chord via `input keycombination` (guard-checked)."""
+        if not keys or len(keys) < 2:
+            raise ValueError("key_combo requires at least 2 keys (e.g. ['ctrl', 'a'])")
+        resolved = [resolve_keycode(k) for k in keys]
+        with self._mu:
+            serial = self.serial
+            st = self.state(cancel_token=cancel_token)
+            self.guard.check_or_raise(
+                action_kind="key_combo",
+                action_target="+".join(resolved),
+                state=st,
+                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                confirm_token=confirm_token,
+            )
+            res = _key_combo(self.transport, serial, resolved, hold_ms=hold_ms, cancel_token=cancel_token)
+            self.invalidate_ui_cache()
+            return {
+                "ok": True,
+                "action": "key_combo",
+                "keycodes": resolved,
+                "elapsed_ms": res.elapsed_ms,
+            }
+
+    def clipboard_get(
+        self,
+        *,
+        confirm_token: str | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Read current Android clipboard text (guard-checked on secure/payment screens)."""
+        with self._mu:
+            serial = self.serial
+            st = self.state(cancel_token=cancel_token)
+            self.guard.check_or_raise(
+                action_kind="clipboard_get",
+                action_target="primary_clip",
+                state=st,
+                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                confirm_token=confirm_token,
+            )
+            if st.locked:
+                return {"ok": True, "action": "clipboard_get", "text": None, "locked": True}
+            text = _get_clipboard_text(self.transport, serial, cancel_token=cancel_token)
+            return {"ok": True, "action": "clipboard_get", "text": text, "locked": False}
+
+    def clipboard_set(
+        self,
+        text: str,
+        *,
+        confirm_token: str | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Write UTF-8/Chinese text to Android primary clipboard (guard-checked)."""
+        with self._mu:
+            serial = self.serial
+            st = self.state(cancel_token=cancel_token)
+            self.guard.check_or_raise(
+                action_kind="clipboard_set",
+                action_target=f"len={len(text)}",
+                state=st,
+                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                confirm_token=confirm_token,
+            )
+            _set_clipboard_text(self.transport, serial, text, cancel_token=cancel_token)
+            return {"ok": True, "action": "clipboard_set", "char_count": len(text)}
+
+    def clipboard_clear(
+        self,
+        *,
+        confirm_token: str | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Clear Android primary clipboard (guard-checked)."""
+        with self._mu:
+            serial = self.serial
+            st = self.state(cancel_token=cancel_token)
+            self.guard.check_or_raise(
+                action_kind="clipboard_clear",
+                action_target="primary_clip",
+                state=st,
+                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                confirm_token=confirm_token,
+            )
+            cleared = _clear_clipboard(self.transport, serial, cancel_token=cancel_token)
+            return {"ok": cleared, "action": "clipboard_clear"}
+
     def input_text(
         self,
         text: str,
@@ -573,6 +818,7 @@ class PhoneController:
         clear_first: bool = False,
         submit: bool = False,
         clear_clipboard_after: bool = False,
+        restore_clipboard: bool = False,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
@@ -617,6 +863,7 @@ class PhoneController:
                 clear_first=clear_first,
                 submit=submit,
                 clear_clipboard_after=clear_clipboard_after,
+                restore_clipboard=restore_clipboard,
                 cancel_token=cancel_token,
             )
             self.invalidate_ui_cache()
@@ -749,18 +996,170 @@ class PhoneController:
                 "packages": pkgs[:cap],
             }
 
+    def open_url(
+        self,
+        url: str,
+        *,
+        confirm_token: str | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Open an HTTP(S) URL or Android deep-link URI (guard-checked for sensitive schemes)."""
+        clean = validate_url_uri(url)
+        with self._mu:
+            serial = self.serial
+            st = self.state(cancel_token=cancel_token)
+            self.guard.check_or_raise(
+                action_kind="open_url",
+                action_target=clean,
+                state=st,
+                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                confirm_token=confirm_token,
+            )
+            res = _open_url(self.transport, serial, clean, cancel_token=cancel_token)
+            self.invalidate_ui_cache()
+            return res
+
+    def open_setting(
+        self,
+        setting: str,
+        *,
+        package: str | None = None,
+        confirm_token: str | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Open an Android Settings screen directly via standard Intent action (guard-checked)."""
+        intent_action = resolve_setting_action(setting)
+        with self._mu:
+            serial = self.serial
+            st = self.state(cancel_token=cancel_token)
+            self.guard.check_or_raise(
+                action_kind="open_setting",
+                action_target=intent_action,
+                state=st,
+                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                confirm_token=confirm_token,
+            )
+            res = _open_setting(self.transport, serial, setting, package=package, cancel_token=cancel_token)
+            self.invalidate_ui_cache()
+            return res
+
+    def open_global_search(
+        self,
+        *,
+        confirm_token: str | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Launch system global search (`android.search.action.GLOBAL_SEARCH`, guard-checked)."""
+        with self._mu:
+            serial = self.serial
+            st = self.state(cancel_token=cancel_token)
+            self.guard.check_or_raise(
+                action_kind="open_search",
+                action_target="GLOBAL_SEARCH",
+                state=st,
+                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                confirm_token=confirm_token,
+            )
+            res = _open_global_search(self.transport, serial, cancel_token=cancel_token)
+            self.invalidate_ui_cache()
+            return res
+
+    def statusbar(
+        self,
+        panel: str = "notifications",
+        *,
+        confirm_token: str | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Control notification shade (`notifications` | `settings` | `collapse`)."""
+        p = (panel or "").strip().lower()
+        with self._mu:
+            serial = self.serial
+            if p not in ("collapse", "close"):
+                st = self.state(cancel_token=cancel_token)
+                self.guard.check_or_raise(
+                    action_kind="statusbar",
+                    action_target=p,
+                    state=st,
+                    ui_snapshot=self._fresh_cached_ui_for_guard(),
+                    confirm_token=confirm_token,
+                )
+            res = _control_statusbar(self.transport, serial, panel=p, cancel_token=cancel_token)
+            self.invalidate_ui_cache()
+            return res
+
     def expand_statusbar(
         self,
         *,
         panel: str = "notifications",
+        confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
-        """Expand notification shade or quick settings panel via `cmd statusbar`."""
-        sub = "expand-settings" if panel == "settings" else "expand-notifications"
+        """Backwards-compatible helper delegating to `statusbar()`."""
+        return self.statusbar(panel=panel, confirm_token=confirm_token, cancel_token=cancel_token)
+
+    def system_info(self, *, cancel_token: CancelLike | None = None) -> SystemInfo:
+        """Query lightweight read-only battery, Wi-Fi, Bluetooth, and media volume telemetry."""
         with self._mu:
-            res = self.transport.shell(self.serial, f"cmd statusbar {sub}", timeout_sec=6.0, cancel_token=cancel_token)
-            self.invalidate_ui_cache()
-            return {"ok": res.ok, "panel": panel, "elapsed_ms": res.elapsed_ms}
+            return query_system_info(self.transport, self.serial, cancel_token=cancel_token)
+
+    def wait_for(
+        self,
+        *,
+        text: str | None = None,
+        desc: str | None = None,
+        res_id: str | None = None,
+        package: str | None = None,
+        exact: bool = False,
+        timeout_sec: float = 10.0,
+        poll_interval_sec: float = 0.5,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Interruptibly wait for a foreground package change and/or matching UI element."""
+        if text is None and desc is None and res_id is None and package is None:
+            raise ValueError("wait_for requires at least one of text, desc, res_id, or package")
+        deadline = time.monotonic() + max(0.1, float(timeout_sec))
+        attempts = 0
+        pkg_only = package is not None and text is None and desc is None and res_id is None
+        pkg_q = package.strip().lower() if package else None
+
+        while True:
+            if cancel_token is not None:
+                cancel_token.check()
+            attempts += 1
+
+            pkg_ok = True
+            st: ScreenState | None = None
+            if pkg_q is not None:
+                st = self.state(cancel_token=cancel_token)
+                cur_pkg = st.package.lower()
+                pkg_ok = (cur_pkg == pkg_q) if exact else (pkg_q in cur_pkg)
+
+            if pkg_only:
+                if pkg_ok:
+                    assert st is not None
+                    return {"found": True, "attempts": attempts, "state": st.as_dict()}
+            elif pkg_ok:
+                snap = self.ui_tree(mode="full", force_refresh=True, cancel_token=cancel_token)
+                matches = snap.find_matches(text=text, desc=desc, res_id=res_id, exact=exact)
+                if matches:
+                    out: dict[str, Any] = {
+                        "found": True,
+                        "attempts": attempts,
+                        "element": matches[0].compact_dict(),
+                    }
+                    if st is not None:
+                        out["state"] = st.as_dict()
+                    return out
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return {"found": False, "attempts": attempts, "timeout_sec": timeout_sec}
+            wait_s = min(max(0.05, float(poll_interval_sec)), remaining)
+            if cancel_token is not None and hasattr(cancel_token, "sleep"):
+                cancel_token.sleep(wait_s)
+            else:
+                time.sleep(wait_s)
 
     def wait_for_ui(
         self,
@@ -774,34 +1173,15 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Interruptibly wait until a matching UI element appears or timeout expires."""
-        if text is None and desc is None and res_id is None:
-            raise ValueError("wait_for_ui requires at least one of text, desc, or res_id")
-        deadline = time.monotonic() + max(0.1, float(timeout_sec))
-        attempts = 0
-        while True:
-            if cancel_token is not None:
-                cancel_token.check()
-            attempts += 1
-            snap = self.ui_tree(mode="full", force_refresh=True, cancel_token=cancel_token)
-            matches = snap.find_matches(text=text, desc=desc, res_id=res_id, exact=exact)
-            if matches:
-                return {
-                    "found": True,
-                    "attempts": attempts,
-                    "element": matches[0].compact_dict(),
-                }
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                return {
-                    "found": False,
-                    "attempts": attempts,
-                    "timeout_sec": timeout_sec,
-                }
-            wait_s = min(max(0.05, poll_interval_sec), remaining)
-            if cancel_token is not None and hasattr(cancel_token, "sleep"):
-                cancel_token.sleep(wait_s)
-            else:
-                time.sleep(wait_s)
+        return self.wait_for(
+            text=text,
+            desc=desc,
+            res_id=res_id,
+            exact=exact,
+            timeout_sec=timeout_sec,
+            poll_interval_sec=poll_interval_sec,
+            cancel_token=cancel_token,
+        )
 
     def doctor(
         self,
