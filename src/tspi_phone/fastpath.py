@@ -223,6 +223,7 @@ _SPOKEN_SUFFIX_RE = re.compile(
     r"\s*(?:一下|一哈|吧|呀|啊|呢|呗|哦|好吗|谢谢|\s+please)$",
     re.IGNORECASE,
 )
+_PUNCT_STRIP = " 。，！？!?.,;；"
 
 
 def normalize_spoken_command(command: str) -> str:
@@ -231,12 +232,12 @@ def normalize_spoken_command(command: str) -> str:
     Short-circuits immediately whenever an exact command in `_EXACT_COMMAND_MAP` is reached so
     phrases like `'等一下'` or `'请帮我等一下吧'` are never over-stripped into `'等'`.
     """
-    s = (command or "").strip().strip(" 。，！？!.,;；")
+    s = (command or "").strip().strip(_PUNCT_STRIP)
     if not s or s.lower() in _EXACT_COMMAND_MAP:
         return s
     # Strip up to 2 polite prefixes, stopping as soon as an exact command matches
     for _ in range(2):
-        nxt = _SPOKEN_PREFIX_RE.sub("", s, count=1).strip(" 。，！？!.,;；")
+        nxt = _SPOKEN_PREFIX_RE.sub("", s, count=1).strip(_PUNCT_STRIP)
         if nxt and nxt != s:
             s = nxt
             if s.lower() in _EXACT_COMMAND_MAP:
@@ -245,7 +246,7 @@ def normalize_spoken_command(command: str) -> str:
             break
     # Strip up to 2 polite suffixes, stopping as soon as an exact command matches
     for _ in range(2):
-        nxt = _SPOKEN_SUFFIX_RE.sub("", s, count=1).strip(" 。，！？!.,;；")
+        nxt = _SPOKEN_SUFFIX_RE.sub("", s, count=1).strip(_PUNCT_STRIP)
         if nxt and nxt != s:
             s = nxt
             if s.lower() in _EXACT_COMMAND_MAP:
@@ -383,7 +384,7 @@ class FastPathRouter:
         if not raw:
             return None
         # Try bare punctuation-stripped form first, then polite-filler normalized spoken form
-        bare = raw.strip(" 。，！？!.,;；")
+        bare = raw.strip(_PUNCT_STRIP)
         cleaned = normalize_spoken_command(raw)
         candidates = [bare] if bare == cleaned else [bare, cleaned]
 

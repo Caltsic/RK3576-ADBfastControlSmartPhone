@@ -473,12 +473,8 @@ class PhoneController:
                 # (no re-entry into `self._mu`) and aborting siblings immediately on barge-in or error.
                 local_tok = CancellationToken(name="observe")
                 parent_hook: int | None = None
-                if cancel_token is not None:
-                    cancel_token.check()
-                    parent_hook = cancel_token.register_cancel_hook(
-                        lambda: local_tok.cancel("parent_cancelled")
-                    )
-
+                started: list[threading.Thread] = []
+                caller_abort = False
                 errors: list[BaseException] = []
                 err_lock = threading.Lock()
 
@@ -512,21 +508,33 @@ class PhoneController:
                     finally:
                         shot_capture_sec = time.perf_counter() - t_cap
 
-                threads: list[threading.Thread] = [
-                    threading.Thread(target=_state_worker, name="tspi-observe-state", daemon=True)
-                ]
-                if need_ui and need_shot:
-                    threads.append(
-                        threading.Thread(target=_shot_worker, name="tspi-observe-shot", daemon=True)
-                    )
-
-                started: list[threading.Thread] = []
                 try:
+                    if cancel_token is not None:
+                        cancel_token.check()
+                        parent_hook = cancel_token.register_cancel_hook(
+                            lambda: local_tok.cancel("parent_cancelled")
+                        )
+                        if cancel_token.is_cancelled:
+                            local_tok.cancel("parent_cancelled")
+                            cancel_token.check()
+
+                    threads: list[threading.Thread] = [
+                        threading.Thread(target=_state_worker, name="tspi-observe-state", daemon=True)
+                    ]
+                    if need_ui and need_shot:
+                        threads.append(
+                            threading.Thread(target=_shot_worker, name="tspi-observe-shot", daemon=True)
+                        )
+
                     try:
                         for th in threads:
                             th.start()
                             started.append(th)
                     except BaseException:
+                        for th in threads:
+                            if th not in started and th.ident is not None:
+                                started.append(th)
+                        caller_abort = True
                         local_tok.cancel("observe_abort")
                         raise
 
@@ -557,13 +565,41 @@ class PhoneController:
                                 shot_capture_sec = time.perf_counter() - t_cap
                     except BaseException as exc:
                         _record_err(exc)
+                        if not isinstance(exc, Exception):
+                            caller_abort = True
+                            raise
                 finally:
+                    join_abort: BaseException | None = None
                     try:
-                        for th in started:
-                            th.join()
+                        if not caller_abort:
+                            for th in started:
+                                try:
+                                    th.join()
+                                except BaseException as exc:
+                                    join_abort = exc
+                                    local_tok.cancel("observe_abort")
+                                    break
+                        if caller_abort or join_abort is not None:
+                            # Cancel and bounded-drain all workers before releasing `self._mu`
+                            # so `PhoneController.close()` / `fastcap.cleanup()` can never race a live worker.
+                            local_tok.cancel("observe_abort")
+                            deadline = time.monotonic() + 3.0
+                            for th in started:
+                                while th.is_alive():
+                                    rem = deadline - time.monotonic()
+                                    if rem <= 0:
+                                        break
+                                    try:
+                                        th.join(timeout=rem)
+                                    except BaseException as exc:
+                                        if join_abort is None and not caller_abort:
+                                            join_abort = exc
+                                        local_tok.cancel("observe_abort")
                     finally:
                         if cancel_token is not None and parent_hook is not None:
                             cancel_token.unregister_cancel_hook(parent_hook)
+                    if join_abort is not None:
+                        raise join_abort
 
                 if cancel_token is not None:
                     cancel_token.check()

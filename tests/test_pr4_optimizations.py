@@ -565,3 +565,181 @@ def test_r1_fixes_interrupt_parity_midframe_eof_desc_folding_guard_and_thread_st
             ctrl_b4.observe(include_screenshot=True, force_refresh=True, cancel_token=parent_tok)
     assert len(parent_tok._hooks) == 0
 
+
+def test_r2_fixes_exact_folded_match_interrupt_join_ascii_qmark_and_desc_rid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tspi_phone.ui_tree import UiSnapshot
+
+    # R2-B1 + R2-M4: Exact segment matching on folded multi-label rows, order-independent desc preservation,
+    # and decorative unlabeled ImageView resource-id not blocking labeled child resource-id inheritance.
+    xml = (
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+        "<hierarchy rotation='0'>"
+        "  <node text='' content-desc='' class='android.widget.FrameLayout' bounds='[0,0][1264,2780]' clickable='false'>"
+        "    <node text='' content-desc='' class='android.widget.LinearLayout' bounds='[40,200][1220,340]' clickable='true'>"
+        "      <node text='蓝牙' content-desc='蓝牙开关' class='android.widget.TextView' bounds='[80,220][400,280]' clickable='false' />"
+        "      <node text='已开启' content-desc='当前开启' class='android.widget.TextView' bounds='[80,285][400,330]' clickable='false' />"
+        "    </node>"
+        "    <node text='' content-desc='' class='android.widget.LinearLayout' bounds='[40,360][1220,500]' clickable='true'>"
+        "      <node text='设置' content-desc='设置' class='android.widget.TextView' bounds='[80,380][400,480]' clickable='false' />"
+        "    </node>"
+        "    <node text='' content-desc='' class='android.widget.LinearLayout' bounds='[40,520][1220,660]' clickable='true'>"
+        "      <node text='' content-desc='' resource-id='com.app:id/icon' class='android.widget.ImageView' bounds='[60,540][140,620]' clickable='false' />"
+        "      <node text='微信' content-desc='' resource-id='com.app:id/title' class='android.widget.TextView' bounds='[160,540][500,620]' clickable='false' />"
+        "      <node text='' content-desc='微信' class='android.widget.ImageView' bounds='[520,540][600,620]' clickable='false' />"
+        "    </node>"
+        "  </node>"
+        "</hierarchy>"
+    )
+    els, _, _ = parse_uiautomator_xml(xml)
+    snap = UiSnapshot(
+        mode="full", elements=tuple(els), total_raw_nodes=9, pruned_nodes=0, truncated=False, elapsed_ms=1.0, timestamp=1.0
+    )
+
+    # R2-B1: exact=True matches individual folded segments (both text and desc) and full string, rejects partial substring
+    assert len(snap.find_matches(text="蓝牙", exact=True)) == 1
+    assert len(snap.find_matches(text="已开启", exact=True)) == 1
+    assert len(snap.find_matches(text="蓝牙 · 已开启", exact=True)) == 1
+    assert len(snap.find_matches(text="蓝", exact=True)) == 0
+    assert len(snap.find_matches(desc="蓝牙开关", exact=True)) == 1
+    assert len(snap.find_matches(desc="当前开启", exact=True)) == 1
+    assert len(snap.find_matches(desc="开关", exact=True)) == 0
+
+    # R2-M4(1): identical text & content-desc on same or later child preserves desc= lookup without bloating JSON
+    settings_hits = snap.find_matches(desc="设置", exact=True)
+    assert len(settings_hits) == 1
+    assert settings_hits[0].text == "设置" and settings_hits[0].desc == "设置"
+    assert "desc" not in settings_hits[0].compact_dict()
+
+    # R2-M4(2): decorative unlabeled ImageView res_id does not block labeled child res_id inheritance,
+    # and later child content-desc matching earlier child text is preserved order-independently
+    wx_hits = snap.find_matches(res_id="title", exact=True)
+    assert len(wx_hits) == 1 and wx_hits[0].text == "微信" and wx_hits[0].desc == "微信"
+    assert len(snap.find_matches(desc="微信", exact=True)) == 1
+    assert "desc" not in wx_hits[0].compact_dict()
+
+    # R2-M3: ASCII '?' stripped in both normalize_spoken_command / is_interrupt_command and FastPathRouter.match
+    assert is_interrupt_command("can you stop?") is True
+    assert is_interrupt_command("停一下好吗?") is True
+    assert normalize_spoken_command("can you open settings?") == "open settings"
+
+    class _SimpleTr(AdbTransport):
+        def __init__(self) -> None:
+            super().__init__(auto_start_server=False)
+
+        def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
+            return "3B157Q00CAX00000 device usb:1-1\n"
+
+    cfg_s = PhoneConfig(serial="3B157Q00CAX00000", runtime_dir=str(tmp_path / "rs"), cache_dir=str(tmp_path / "cs"))
+    with PhoneController(cfg_s, transport=_SimpleTr()) as ctrl_s:
+        router = FastPathRouter(ctrl_s)
+        hit_q = router.match("can you open settings?")
+        assert hit_q is not None and hit_q.action == "launch_app" and hit_q.args["app"] == "com.android.settings"
+
+    # R2-B2: KeyboardInterrupt during worker th.join() cancels workers, drains them before observe() exits,
+    # unregisters parent_hook, and propagates KeyboardInterrupt cleanly.
+    shot_cancelled = threading.Event()
+    shot_exited = threading.Event()
+
+    class _InterruptJoinTr(AdbTransport):
+        def __init__(self) -> None:
+            super().__init__(auto_start_server=False)
+
+        def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
+            return "3B157Q00CAX00000 device usb:1-1\n"
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            if "===WM===" in shell_cmd:
+                return ShellResult(
+                    "===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
+                    "===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{1 u0 com.demo/.Main}\n"
+                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.demo/Main}\n",
+                    "",
+                    0,
+                    1.0,
+                )
+            if "dumpsys activity top" in shell_cmd:
+                return ShellResult(
+                    "  ACTIVITY com.demo/.Main 123 pid=1\n"
+                    "    mResumed=true\n"
+                    "    View Hierarchy:\n"
+                    "      android.widget.Button{1 VFED..C.. ........ 10,10-200,100 #1 app:id/ok}\n",
+                    "",
+                    0,
+                    1.0,
+                )
+            return ShellResult("ro.product.model=RMX5090\nro.build.version.sdk=36\nro.product.cpu.abi=arm64-v8a\n", "", 0, 1.0)
+
+        def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+            tok = kwargs.get("cancel_token")
+            try:
+                if tok is not None:
+                    tok.sleep(1.5)
+                else:
+                    time.sleep(1.5)
+            except TaskCancelledError:
+                shot_cancelled.set()
+                raise
+            finally:
+                shot_exited.set()
+            return b""
+
+    orig_join = threading.Thread.join
+    injected_ki = False
+
+    def _interrupt_shot_join(self_th: threading.Thread, timeout: float | None = None) -> None:
+        nonlocal injected_ki
+        if self_th.name == "tspi-observe-shot" and not injected_ki:
+            injected_ki = True
+            raise KeyboardInterrupt("simulated_sigint_during_join")
+        orig_join(self_th, timeout=timeout)
+
+    cfg_ki = PhoneConfig(
+        serial="3B157Q00CAX00000",
+        runtime_dir=str(tmp_path / "rki"),
+        cache_dir=str(tmp_path / "cki"),
+        screenshot=ScreenshotConfig(use_fastcap=False, prefer_raw_fallback=True),
+    )
+    parent_tok_ki = CancellationToken(name="parent-ki")
+    with PhoneController(cfg_ki, transport=_InterruptJoinTr()) as ctrl_ki:
+        ctrl_ki.capabilities()
+        monkeypatch.setattr(threading.Thread, "join", _interrupt_shot_join)
+        with pytest.raises(KeyboardInterrupt, match="simulated_sigint_during_join"):
+            ctrl_ki.observe(ui_mode="fast", include_screenshot=True, force_refresh=True, cancel_token=parent_tok_ki)
+        # Worker MUST have been cancelled and fully exited BEFORE observe() returned / released self._mu
+        assert shot_cancelled.is_set()
+        assert shot_exited.is_set()
+    assert len(parent_tok_ki._hooks) == 0
+
+    # R2-B2 (race check): Custom CancelLike flipping is_cancelled=True right inside register_cancel_hook
+    class _RacyCancel:
+        def __init__(self) -> None:
+            self.cancelled = False
+            self.hooks: dict[int, object] = {}
+
+        @property
+        def is_cancelled(self) -> bool:
+            return self.cancelled
+
+        def check(self) -> None:
+            if self.cancelled:
+                raise TaskCancelledError("racy_cancelled")
+
+        def register_cancel_hook(self, cb: object) -> int:
+            self.hooks[1] = cb
+            self.cancelled = True  # Race: flipped right after initial check()
+            return 1
+
+        def unregister_cancel_hook(self, hook_id: int) -> None:
+            self.hooks.pop(hook_id, None)
+
+    monkeypatch.setattr(threading.Thread, "join", orig_join)
+    racy_tok = _RacyCancel()
+    with PhoneController(cfg_ki, transport=_InterruptJoinTr()) as ctrl_rc:
+        ctrl_rc.capabilities()
+        with pytest.raises(TaskCancelledError, match="racy_cancelled"):
+            ctrl_rc.observe(ui_mode="fast", include_screenshot=True, force_refresh=True, cancel_token=racy_tok)
+    assert len(racy_tok.hooks) == 0
+
+

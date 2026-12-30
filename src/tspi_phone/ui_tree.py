@@ -37,6 +37,18 @@ _DUMPSYS_VIEW_RE = re.compile(
 )
 _TEXT_SNIPPET_RE = re.compile(r"title\s*=\s*\{\s*([^,}]+)")
 _MRESUMED_RE = re.compile(r"\bmResumed=(true|false)\b")
+_FOLD_SEP = " · "
+
+
+def _exact_label_match(candidate: str, query: str) -> bool:
+    """Match either the full label or any `' · '`-folded semantic segment."""
+    if not candidate:
+        return False
+    if candidate == query:
+        return True
+    if _FOLD_SEP in candidate:
+        return query in candidate.split(_FOLD_SEP)
+    return False
 
 
 @dataclass(frozen=True)
@@ -168,15 +180,16 @@ class UiSnapshot:
                 cand_t = el.text.lower()
                 cand_d = el.desc.lower()
                 if exact:
-                    if cand_t != t_q and cand_d != t_q:
+                    if not (_exact_label_match(cand_t, t_q) or _exact_label_match(cand_d, t_q)):
                         continue
                 elif t_q not in cand_t and t_q not in cand_d:
                     continue
             if d_q is not None:
                 cand_d = el.desc.lower()
-                if exact and cand_d != d_q:
-                    continue
-                if not exact and d_q not in cand_d:
+                if exact:
+                    if not _exact_label_match(cand_d, d_q):
+                        continue
+                elif d_q not in cand_d:
                     continue
             if r_q is not None:
                 cand_r = el.res_id.lower()
@@ -397,21 +410,22 @@ def _collect_foldable_child_labels(
                 if raw_d:
                     if len(raw_d) > _MAX_LABEL_LEN:
                         lossless_ok = False
-                    if raw_d not in seen_text and raw_d not in seen_desc:
+                    if raw_d not in seen_desc:
                         seen_desc.add(raw_d)
                         desc_labels.append(raw_d)
-                rid = _short_res_id(child.attrib.get("resource-id", ""))
-                if rid and rid not in seen_res:
-                    seen_res.add(rid)
-                    res_ids.append(rid)
+                if raw_t or raw_d:
+                    rid = _short_res_id(child.attrib.get("resource-id", ""))
+                    if rid and rid not in seen_res:
+                        seen_res.add(rid)
+                        res_ids.append(rid)
             _scan(child)
 
     _scan(container)
-    total_labels = len(text_labels) + len(desc_labels)
+    unique_labels = len(seen_text | seen_desc)
     if (
-        total_labels > _MAX_FOLD_LABELS
-        or len(" · ".join(text_labels)) > _MAX_LABEL_LEN
-        or len(" · ".join(desc_labels)) > _MAX_LABEL_LEN
+        unique_labels > _MAX_FOLD_LABELS
+        or len(_FOLD_SEP.join(text_labels)) > _MAX_LABEL_LEN
+        or len(_FOLD_SEP.join(desc_labels)) > _MAX_LABEL_LEN
     ):
         lossless_ok = False
     return text_labels, desc_labels, res_ids, interactive_roots, lossless_ok
@@ -532,8 +546,8 @@ def parse_uiautomator_xml(
                     _emit_node(
                         node,
                         bounds=bounds,
-                        text_override=(" · ".join(t_labels) if t_labels else None),
-                        desc_override=(" · ".join(d_labels) if d_labels else None),
+                        text_override=(_FOLD_SEP.join(t_labels) if t_labels else None),
+                        desc_override=(_FOLD_SEP.join(d_labels) if d_labels else None),
                         res_id_override=rid_override,
                     )
                     for sub in interactive_subtrees:
