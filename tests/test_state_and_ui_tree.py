@@ -130,3 +130,76 @@ def test_parse_dumpsys_top_views_fast_mode() -> None:
     # Numeric-only resource IDs followed by `alpha=1.0` must NOT pollute res_id
     card = [e for e in elements if e.cls == "GroupCardView"][0]
     assert card.res_id == ""
+
+
+def test_parse_dumpsys_top_views_selects_resumed_activity_and_prioritizes_edittext() -> None:
+    sample = """
+TASK 1000:com.android.settings.root id=9177
+  ACTIVITY com.android.settings/.Settings d8191db pid=29222
+      mResumed=false mStopped=true mFinished=false
+    View Hierarchy:
+      android.widget.EditText{111 V.ED..CL. ........ 10,10-500,100 #7f0a0001 app:id/stale_bg_search}
+    Looper (main, tid 2)
+TASK 10116:com.heytap.quicksearchbox id=9180
+  ACTIVITY com.heytap.quicksearchbox/.ui.activity.SearchHomeActivity 3c72e29 pid=22235
+      mResumed=true mStopped=false mFinished=false
+    View Hierarchy:
+      com.android.internal.policy.DecorView{222 V.E...... ........ 0,0-1264,2780}
+        android.view.View{333 V.E...C.. ........ 0,0-100,100}
+        android.view.View{444 V.E...C.. ........ 0,100-100,200}
+        android.view.View{555 V.E...C.. ........ 0,200-100,300}
+        com.heytap.quicksearchbox.ExposureEditText{666 VFED..CL. ........ 182,168-999,336 #7f0b08ed app:id/live_search_box}
+    Looper (main, tid 2)
+"""
+    # Even with tight max_nodes=10, stale background activity is ignored and foreground EditText is kept at ref #1..N
+    elements, _, _ = parse_dumpsys_top_views(sample, budget=UiBudgetConfig(max_nodes=10))
+    ids = [e.res_id for e in elements]
+    assert "stale_bg_search" not in ids
+    assert "live_search_box" in ids
+    edit = [e for e in elements if e.res_id == "live_search_box"][0]
+    assert edit.editable is True and edit.focused is True and edit.bounds == (182, 168, 999, 336)
+
+
+def test_ui_tree_auto_mode_falls_back_to_fast_on_idle_state_error() -> None:
+    from tspi_phone.config import PhoneConfig
+    from tspi_phone.controller import PhoneController
+    from tspi_phone.exceptions import AdbTransportError
+    from tspi_phone.transport import AdbTransport, ShellResult
+
+    class _BusyUiTransport(AdbTransport):
+        def __init__(self) -> None:
+            super().__init__(auto_start_server=False)
+            self.exec_calls: list[str] = []
+
+        def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
+            return "3B157Q00CAX00000 device usb:1-1\n"
+
+        def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+            self.exec_calls.append(shell_cmd)
+            return b"ERROR: could not get idle state.\n"
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            if "dumpsys activity top" in shell_cmd:
+                return ShellResult(
+                    "View Hierarchy:\n"
+                    "  android.widget.EditText{111 VFE...CL. .......D 10,20-400,120 #7f0a0001 app:id/search_box}\n"
+                    "Looper (main, tid 2)\n",
+                    "",
+                    0,
+                    12.0,
+                )
+            return ShellResult("", "", 0, 1.0)
+
+    tr = _BusyUiTransport()
+    ctrl = PhoneController(PhoneConfig(serial="3B157Q00CAX00000"), transport=tr)
+    # `mode="auto"` skips redundant second uiautomator retry on idle-state error and degrades to fast dumpsys
+    snap = ctrl.ui_tree(mode="auto", force_refresh=True)
+    assert snap.mode == "fast"
+    assert len(tr.exec_calls) == 1
+    assert any(e.res_id == "search_box" for e in snap.elements)
+
+    # Explicit `mode="full"` still raises honestly
+    import pytest
+
+    with pytest.raises(AdbTransportError):
+        ctrl.ui_tree(mode="full", force_refresh=True)

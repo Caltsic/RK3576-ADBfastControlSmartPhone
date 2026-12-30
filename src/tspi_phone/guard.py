@@ -312,7 +312,7 @@ class ActionGuard:
             elif action_kind == "open_url":
                 parsed = urlsplit(target_clean)
                 scheme = parsed.scheme.lower()
-                host = (parsed.hostname or "").lower()
+                host = (parsed.hostname or "").rstrip(".").lower()
                 if scheme not in ("http", "https"):
                     _escalate("critical", f"open_url targets non-http(s) URI scheme ({scheme or 'unknown'}): {target_clean}")
                 elif host and any(

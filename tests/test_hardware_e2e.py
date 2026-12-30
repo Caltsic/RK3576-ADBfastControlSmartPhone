@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
 
-from tspi_phone import FastPathRouter, PhoneConfig, PhoneController, TaskController
+from tspi_phone import FastPathRouter, GuardBlockedError, PhoneConfig, PhoneController, TaskController
 from tspi_phone.mcp_server import MCPPhoneSession, handle_jsonrpc_message
 
 pytestmark = pytest.mark.skipif(
@@ -112,3 +113,108 @@ def test_e2e_core_primitives_non_destructive() -> None:
         assert phone.double_tap(x=0, y=0, interval_ms=60)["ok"] is True
         assert phone.clipboard_set("你好RK3576")["ok"] is True
         assert phone.clipboard_clear()["ok"] is True
+
+
+def _require_unlocked(phone: PhoneController) -> None:
+    st = phone.state()
+    if st.locked:
+        if os.environ.get("TSPI_PHONE_E2E_REQUIRE_UNLOCKED") == "1":
+            pytest.fail("Phone is locked while TSPI_PHONE_E2E_REQUIRE_UNLOCKED=1 is set")
+        pytest.skip("Phone screen is locked; unlock device to run unlocked real-device E2E tests")
+
+
+def test_e2e_unlocked_clipboard_roundtrip_and_guard() -> None:
+    with PhoneController(PhoneConfig()) as phone:
+        _require_unlocked(phone)
+        sample = "你好RK3576剪贴板✓"
+        try:
+            assert phone.clipboard_set(sample)["ok"] is True
+            got = phone.clipboard_get()
+            assert got["ok"] is True
+            assert got["text"] == sample
+
+            with pytest.raises(GuardBlockedError) as exc_url:
+                phone.open_url("https://qr.alipay.com./fkx12345")
+            assert exc_url.value.confirmation["confirm_token"].startswith("confirm_")
+
+            with pytest.raises(GuardBlockedError) as exc_sec:
+                phone.open_setting("security")
+            assert exc_sec.value.confirmation["confirm_token"].startswith("confirm_")
+
+            # Safe escape key MUST remain unblocked
+            assert phone.key("home")["ok"] is True
+        finally:
+            phone.clipboard_clear()
+
+
+def test_e2e_unlocked_shortcuts_chinese_input_and_zero_residue() -> None:
+    with PhoneController(PhoneConfig()) as phone:
+        _require_unlocked(phone)
+        sentinel = "ORIG_CLIP_泰山派"
+        try:
+            # 1. Direct settings shortcut (no launcher swiping)
+            res_bt = phone.open_setting("bluetooth")
+            assert res_bt["ok"] is True
+            time.sleep(0.8)
+            st_bt = phone.state()
+            assert "launcher" not in st_bt.package.lower(), f"Expected Bluetooth settings, got {st_bt.package}/{st_bt.activity}"
+
+            # 2. Global search + live Chinese/Emoji input + clipboard restore
+            assert phone.clipboard_set(sentinel)["ok"] is True
+            res_search = phone.open_global_search()
+            assert res_search["ok"] is True
+            time.sleep(0.8)
+            obs_before = phone.observe(include_screenshot=False, ui_mode="auto", force_refresh=True)
+            # Tap focused/editable search field if present to ensure IME focus
+            edit_ref = None
+            if obs_before.ui is not None:
+                for el in obs_before.ui.elements:
+                    if el.editable or "edittext" in el.cls.lower():
+                        edit_ref = el.ref
+                        break
+
+            query = "泰山派测试📱"
+            inp = phone.input_text(query, ref=edit_ref, restore_clipboard=True)
+            assert inp["ok"] is True
+            time.sleep(0.6)
+
+            obs_after = phone.observe(include_screenshot=False, ui_mode="auto", force_refresh=True)
+            assert obs_after.ui is not None
+            if obs_after.ui.mode == "full":
+                visible_joined = " ".join(obs_after.ui.visible_texts())
+                assert "泰山派测试" in visible_joined, f"Chinese query not visible in search UI: {visible_joined[:300]}"
+            else:
+                # Fast dumpsys fallback may omit EditText live buffer; still verify editable node exists
+                assert any(el.editable or "edittext" in el.cls.lower() for el in obs_after.ui.elements)
+
+            # Verify original clipboard was faithfully restored after paste
+            restored = phone.clipboard_get()
+            assert restored["ok"] is True
+            assert restored["text"] == sentinel
+
+            # 3. Key combo & normalized gestures cleanup
+            assert phone.key_combo(["ctrl", "a"])["ok"] is True
+            assert phone.key("del")["ok"] is True
+            assert phone.swipe(direction="down", distance_ratio=0.3)["ok"] is True
+            assert phone.tap(x=0.5, y=0.5, normalized=True)["ok"] is True
+        finally:
+            try:
+                phone.clipboard_clear()
+            except Exception:
+                pass
+            try:
+                phone.statusbar("collapse")
+            except Exception:
+                pass
+            phone.key("home")
+
+        serial = phone.serial
+        tr = phone.transport
+
+    res = tr.shell(
+        serial,
+        "echo bins=$(ls /data/local/tmp/tspi_fastcap_* 2>/dev/null | wc -l);"
+        "echo xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0)",
+    )
+    assert "bins=0" in res.stdout
+    assert "xml=0" in res.stdout

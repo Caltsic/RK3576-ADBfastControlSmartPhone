@@ -144,7 +144,10 @@ def test_guard_blocks_sensitive_uris_settings_and_secure_clipboard_or_gestures()
         "package:com.android.settings",
         "market://details?id=com.example",
         "https://qr.alipay.com/fkx12345",
+        "https://qr.alipay.com./fkx12345",
+        "https://QR.ALIPAY.COM..:443/fkx12345",
         "https://wx.tenpay.com/cgi-bin/mmpayweb-bin/checkmweb",
+        "https://wx.tenpay.com./cgi-bin/mmpayweb-bin/checkmweb",
         "https://payapp.weixin.qq.com/sjt/qr",
     ):
         with pytest.raises(GuardBlockedError):

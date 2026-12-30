@@ -290,9 +290,9 @@ class PhoneController:
         with self._mu:
             serial = self.serial
             base = self.config.ui
-            eff_mode = "full" if mode == "auto" else mode
-            if eff_mode not in ("full", "fast"):
+            if mode not in ("auto", "full", "fast"):
                 raise ValueError(f"ui_tree mode must be 'auto', 'full', or 'fast', got {mode!r}")
+            eff_mode = "full" if mode == "auto" else mode
 
             now = time.monotonic()
             if (
@@ -320,7 +320,14 @@ class PhoneController:
                 include_non_interactive_text=base.include_non_interactive_text,
                 default_mode=base.default_mode,
             ).validated()
-            snap = dump_ui_tree(self.transport, serial, mode=eff_mode, budget=budget, cancel_token=cancel_token)
+            try:
+                snap = dump_ui_tree(self.transport, serial, mode=eff_mode, budget=budget, cancel_token=cancel_token)
+            except AdbTransportError:
+                if mode != "auto":
+                    raise
+                # Animated / live-updating screens can return `ERROR: could not get idle state.`
+                # from uiautomator; gracefully degrade `mode='auto'` to fast dumpsys view hierarchy.
+                snap = dump_ui_tree(self.transport, serial, mode="fast", budget=budget, cancel_token=cancel_token)
             self._ui_cache = snap
             return snap
 
@@ -346,9 +353,8 @@ class PhoneController:
             shot: ScreenshotResult | None = None
 
             if ui_mode != "none":
-                eff_ui_mode = "full" if ui_mode == "auto" else ui_mode
                 ui_snap = self.ui_tree(
-                    mode=eff_ui_mode,
+                    mode=ui_mode,
                     max_nodes=max_nodes,
                     max_chars=max_chars,
                     force_refresh=force_refresh,
