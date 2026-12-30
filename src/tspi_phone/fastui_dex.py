@@ -8,7 +8,7 @@ Why this exists:
        animations (Douyin/Bilibili video, Taobao carousels, maps, blinking search cursors).
 
 Design:
-    Generates a tiny (~1.8 KiB) standalone DEX 035 bytecode module containing a single class
+    Generates a tiny (~3.1 KiB) standalone DEX 035 bytecode module containing a single class
     `TspiFastUi` that uses the exact same AOSP framework classes already shipped on-device in
     `/system/framework/uiautomator.jar` (`UiAutomationShellWrapper`, `UiAutomation`,
     `AccessibilityNodeInfoDumper`), but skips `waitForIdle(1000, 10000)` and fetches
@@ -956,48 +956,48 @@ class FastUiSession:
         t.start()
 
     def _on_idle_timeout(self, expected_gen: int) -> None:
-        if not self._op_lock.acquire(blocking=False):
-            return
-        try:
+        with self._op_lock:
             if expected_gen != self._idle_gen or self._daemon is None:
                 return
             self._stop_daemon_locked(graceful=True)
-        finally:
-            self._op_lock.release()
 
     def _stop_daemon_locked(self, *, graceful: bool) -> None:
         self._cancel_idle_timer_locked()
         stream = self._daemon
         pid = self._daemon_pid
+        nonce = self._daemon_nonce
         self._daemon = None
         self._daemon_nonce = ""
         self._daemon_pid = None
         if stream is None:
             return
 
-        clean_exited = stream.eof
-        if graceful and not stream.closed and not stream.eof:
-            try:
-                stream.write_stdin(b"QUIT\n", timeout_sec=1.0, close_stdin=True)
-                rc = stream.wait_exit(timeout_sec=1.5)
-                if stream.eof or rc is not None:
-                    clean_exited = True
-            except Exception:
-                pass
-        elif not stream.closed:
-            try:
-                stream.close_stdin(timeout_sec=0.2)
-            except Exception:
-                pass
-
-        stream.close()
+        # Require confirmed ID_EXIT (exit_code is not None), not raw TCP EOF, before skipping kill -TERM
+        clean_exited = stream.exit_code is not None
+        try:
+            if graceful and not stream.closed and not stream.eof:
+                try:
+                    stream.write_stdin(b"QUIT\n", timeout_sec=1.0)
+                    rc = stream.wait_exit(timeout_sec=1.5)
+                    if rc is not None:
+                        clean_exited = True
+                except Exception:
+                    pass
+            elif not stream.closed:
+                try:
+                    stream.close_stdin(timeout_sec=0.2)
+                except Exception:
+                    pass
+        finally:
+            stream.close()
 
         if not clean_exited and pid is not None and pid > 1:
-            # PID-reuse-safe best-effort terminate so cancelled/timed-out daemons never linger
+            # Nonce-scoped, NUL-safe PID terminate so cancelled/timed-out/dropped daemons never linger
+            match_pat = f"TspiFastUi --daemon {nonce}" if nonce else "TspiFastUi"
             try:
                 self._transport.shell(
                     self._serial,
-                    f"grep -qa TspiFastUi /proc/{pid}/cmdline 2>/dev/null && kill -TERM {pid} 2>/dev/null || true",
+                    f"tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null | grep -Fq '{match_pat}' && kill -TERM {pid} 2>/dev/null || true",
                     timeout_sec=2.0,
                 )
             except Exception:
@@ -1084,7 +1084,7 @@ class FastUiSession:
         try:
             mk, body, mk_line, stderr = stream.read_until_any_marker(
                 (ready_mk,),
-                timeout_sec=min(max(1.0, timeout_sec), 10.0),
+                timeout_sec=min(max(0.05, float(timeout_sec)), 10.0),
                 cancel_token=cancel_token,
             )
         except BaseException:
@@ -1195,11 +1195,13 @@ class FastUiSession:
                 return "ERROR: null root node returned by TspiFastUi."
 
             if mk == err_mk:
-                # Daemon exits cleanly right after TSPI_ERR; drain exit and reset handle
+                # Daemon exits cleanly right after TSPI_ERR; drain late ID_STDERR packets before stopping
                 stream.wait_exit(timeout_sec=0.4)
+                late_stderr = stream.take_stderr()
                 self._stop_daemon_locked(graceful=False)
+                full_stderr = f"{stderr}{late_stderr}".strip()
                 body_txt = body.decode("utf-8", errors="replace").strip()
-                return stderr.strip() or body_txt or "ERROR: TspiFastUi daemon request failed."
+                return full_stderr or body_txt or "ERROR: TspiFastUi daemon request failed."
 
             self._last_dump_mode = "daemon"
             self._schedule_idle_timer_locked()
@@ -1277,7 +1279,7 @@ class FastUiSession:
             want_daemon = (
                 self._use_daemon
                 and not self._daemon_unsupported
-                and self._transport.supports_shell_v2_stream
+                and bool(getattr(self._transport, "supports_shell_v2_stream", False))
             )
             if want_daemon:
                 res = self._dump_xml_daemon_locked(
@@ -1305,13 +1307,14 @@ class FastUiSession:
             pass
 
     def _cleanup_locked(self) -> bool:
-        self._stop_daemon_locked(graceful=True)
         path = self._remote_path
         self._remote_path = None
-        if not path:
-            return False
-        self._remove_remote_best_effort(path)
-        return True
+        try:
+            self._stop_daemon_locked(graceful=True)
+        finally:
+            if path:
+                self._remove_remote_best_effort(path)
+        return bool(path)
 
     def cleanup(self) -> bool:
         """Stop any burst daemon and delete transient on-phone `TspiFastUi` DEX unconditionally."""

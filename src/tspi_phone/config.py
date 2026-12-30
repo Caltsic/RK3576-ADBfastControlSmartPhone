@@ -111,9 +111,14 @@ class UiBudgetConfig:
             raise ValueError(f"use_fastui must be a bool, got {self.use_fastui!r}")
         if not isinstance(self.fastui_daemon, bool):
             raise ValueError(f"fastui_daemon must be a bool, got {self.fastui_daemon!r}")
-        if not math.isfinite(self.fastui_daemon_idle_sec) or not (0.5 <= self.fastui_daemon_idle_sec <= 60.0):
+        if (
+            isinstance(self.fastui_daemon_idle_sec, bool)
+            or not isinstance(self.fastui_daemon_idle_sec, (int, float))
+            or not math.isfinite(self.fastui_daemon_idle_sec)
+            or not (0.5 <= self.fastui_daemon_idle_sec <= 60.0)
+        ):
             raise ValueError(
-                f"fastui_daemon_idle_sec must be in 0.5..60.0, got {self.fastui_daemon_idle_sec}"
+                f"fastui_daemon_idle_sec must be a number in 0.5..60.0, got {self.fastui_daemon_idle_sec!r}"
             )
         return self
 

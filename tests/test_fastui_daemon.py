@@ -563,7 +563,12 @@ def test_fastui_session_daemon_cancel_timeout_keyboard_interrupt_pid_kill_and_co
                 sess.dump_xml(compressed=True, timeout_sec=3.0, cancel_token=tok)
             assert sess.daemon_active is False
             assert sess.failed is False
-            assert any(f"grep -qa TspiFastUi /proc/{pid}/cmdline" in c and f"kill -TERM {pid}" in c for c in tr.shell_cmds)
+            assert any(
+                f"tr '\\0' ' ' < /proc/{pid}/cmdline" in c
+                and "grep -Fq 'TspiFastUi --daemon " in c
+                and f"kill -TERM {pid}" in c
+                for c in tr.shell_cmds
+            )
         finally:
             fake.hang_on_dump = False
             sess.cleanup()
@@ -616,3 +621,193 @@ def test_fastui_session_daemon_cancel_timeout_keyboard_interrupt_pid_kill_and_co
             sess_ki.cleanup()
     finally:
         fake.close()
+
+
+def test_r1_fixes_late_stderr_teardown_ki_raw_eof_kill_idle_lock_stream_fail_closed_and_duck_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # M5: bool and non-numeric fastui_daemon_idle_sec rejected cleanly with ValueError
+    for bad in (True, False, "5.0", None):
+        with pytest.raises(ValueError, match="fastui_daemon_idle_sec"):
+            UiBudgetConfig(fastui_daemon_idle_sec=bad).validated()  # type: ignore[arg-type]
+
+    # M4: Duck-typed transport without `supports_shell_v2_stream` falls back cleanly to one-shot
+    class _DuckTransport:
+        def __init__(self) -> None:
+            self.pushed: list[str] = []
+            self.cmds: list[str] = []
+
+        def push(self, serial: str, local_path: str, remote_path: str, **kwargs) -> ShellResult:
+            self.pushed.append(remote_path)
+            return ShellResult("", "", 0, 1.0)
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:
+            self.cmds.append(shell_cmd)
+            if "TspiFastUi" in shell_cmd:
+                return ShellResult(
+                    "<?xml version='1.0'?><hierarchy rotation='0'>"
+                    "<node text='DuckOk' class='android.widget.Button' bounds='[0,0][100,100]' clickable='true' />"
+                    "</hierarchy>",
+                    "",
+                    0,
+                    2.0,
+                )
+            return ShellResult("", "", 0, 1.0)
+
+    duck = _DuckTransport()
+    sess_duck = FastUiSession(duck, "3B157Q00CAX00000", cache_dir=str(tmp_path / "c_duck"), use_daemon=True)  # type: ignore[arg-type]
+    try:
+        assert "DuckOk" in sess_duck.dump_xml(compressed=True)
+        assert sess_duck.last_dump_mode == "oneshot"
+    finally:
+        sess_duck.cleanup()
+
+    # B1 + B2 + B3 + M1 + M2 + M3 + M5(timeout floor): loopback TCP server for exact edge scenarios
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+    scenario_box = {"mode": "late_stderr"}
+
+    def _handle_edge(conn: socket.socket) -> None:
+        try:
+            _ = _read_adb_cmd(conn)
+            conn.sendall(b"OKAY")
+            svc = _read_adb_cmd(conn)
+            conn.sendall(b"OKAY")
+            mode = scenario_box["mode"]
+            m = re.search(r"--daemon\s+([0-9a-fA-F]+)", svc)
+            nonce = m.group(1).encode("ascii") if m else b"abc"
+
+            if mode == "late_stderr":
+                conn.sendall(_v2_pkt(1, b"TSPI_READY_" + nonce + b" 30001\n"))
+                hdr = _read_exact(conn, 5)
+                ln = struct.unpack("<I", hdr[1:5])[0]
+                _ = _read_exact(conn, ln)
+                # Send TSPI_ERR_ on stdout FIRST, then 25ms later fatal stack trace on stderr + ID_EXIT
+                conn.sendall(_v2_pkt(1, b"\nTSPI_ERR_" + nonce + b"\n"))
+                time.sleep(0.025)
+                conn.sendall(_v2_pkt(2, b"java.lang.NoSuchMethodError: dumpWindowToFile\n"))
+                conn.sendall(_v2_pkt(3, b"\x00"))
+            elif mode == "raw_eof_no_exit":
+                conn.sendall(_v2_pkt(1, b"TSPI_READY_" + nonce + b" 30002\n"))
+                hdr = _read_exact(conn, 5)
+                ln = struct.unpack("<I", hdr[1:5])[0]
+                _ = _read_exact(conn, ln)
+                # Close raw TCP without sending ID_EXIT
+            elif mode == "partial_timeout":
+                # Send 2 bytes of a 5-byte header and stall so client times out mid-packet
+                conn.sendall(b"\x01\x10")
+                time.sleep(0.6)
+            elif mode == "oversize_stdout_hdr":
+                # Advertise 2 MiB stdout packet against 512-byte cap; stream must abort BEFORE reading payload
+                conn.sendall(bytes([1]) + struct.pack("<I", 2 * 1024 * 1024))
+                time.sleep(0.2)
+            elif mode == "slow_ready":
+                time.sleep(0.8)
+            elif mode == "hold_open":
+                conn.sendall(_v2_pkt(1, b"TSPI_READY_" + nonce + b" 30003\n"))
+                while True:
+                    hdr = _read_exact(conn, 5)
+                    pid_t = hdr[0]
+                    ln = struct.unpack("<I", hdr[1:5])[0]
+                    pl = _read_exact(conn, ln) if ln else b""
+                    if pid_t == 4 or (pid_t == 0 and b"QUIT" in pl):
+                        conn.sendall(_v2_pkt(3, b"\x00"))
+                        break
+                    if pid_t == 0 and b"DUMP_" in pl:
+                        conn.sendall(_v2_pkt(1, b"<hierarchy><node text='OK' bounds='[0,0][10,10]' clickable='true'/></hierarchy>\nTSPI_END_" + nonce + b"\n"))
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _serve_edge() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            threading.Thread(target=_handle_edge, args=(conn,), daemon=True).start()
+
+    th = threading.Thread(target=_serve_edge, daemon=True)
+    th.start()
+    try:
+        # B1: Late ID_STDERR arriving after TSPI_ERR_ is captured and triggers immediate Tier-2 fallback
+        tr_b1 = _LoopbackDaemonTransport(port)
+        cfg_b1 = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "r_b1"),
+            cache_dir=str(tmp_path / "c_b1"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg_b1, transport=tr_b1) as ctrl_b1:
+            snap_b1 = ctrl_b1.ui_tree(mode="auto", force_refresh=True)
+            assert snap_b1.source == "uiautomator"
+            assert ctrl_b1._fastui.failed is True
+            assert tr_b1.stock_calls == 1
+
+        # B3: Raw TCP EOF without ID_EXIT does NOT set clean_exited; invokes nonce-scoped PID-safe kill -TERM
+        scenario_box["mode"] = "raw_eof_no_exit"
+        tr_b3 = _LoopbackDaemonTransport(port)
+        sess_b3 = FastUiSession(tr_b3, "3B157Q00CAX00000", cache_dir=str(tmp_path / "c_b3"), use_daemon=True)
+        try:
+            _ = sess_b3.dump_xml(compressed=True)
+            assert any("tr '\\0' ' ' < /proc/30002/cmdline" in c and "kill -TERM 30002" in c for c in tr_b3.shell_cmds)
+        finally:
+            sess_b3.cleanup()
+
+        # M2: Mid-packet timeout closes ShellV2Stream fail-closed
+        scenario_box["mode"] = "partial_timeout"
+        tr_m2 = AdbTransport(host="127.0.0.1", port=port, auto_start_server=False, default_timeout_sec=2.0)
+        st_m2 = tr_m2.open_shell_v2_stream("3B157Q00CAX00000", "partial", timeout_sec=2.0)
+        with pytest.raises(AdbTransportError, match="timed out"):
+            st_m2.read_until_any_marker((b"TSPI_END_x",), timeout_sec=0.12)
+        assert st_m2.closed is True
+
+        # M3: Oversize stdout packet header rejected BEFORE payload allocation & closes stream fail-closed
+        scenario_box["mode"] = "oversize_stdout_hdr"
+        st_m3 = tr_m2.open_shell_v2_stream("3B157Q00CAX00000", "oversize", timeout_sec=2.0)
+        with pytest.raises(AdbTransportError, match="max_bytes"):
+            st_m3.read_until_any_marker((b"TSPI_END_x",), timeout_sec=1.0, max_bytes=512)
+        assert st_m3.closed is True
+
+        # M5: Small caller timeout_sec=0.15 respected on cold daemon startup (not floored to 1.0s)
+        scenario_box["mode"] = "slow_ready"
+        tr_m5 = _LoopbackDaemonTransport(port)
+        sess_m5 = FastUiSession(tr_m5, "3B157Q00CAX00000", cache_dir=str(tmp_path / "c_m5"), use_daemon=True)
+        t_start = time.perf_counter()
+        with pytest.raises(AdbTransportError, match="timed out"):
+            sess_m5.dump_xml(compressed=True, timeout_sec=0.15)
+        assert (time.perf_counter() - t_start) < 0.55
+        sess_m5.cleanup()
+
+        # B2 + M1: KeyboardInterrupt during stop_daemon/cleanup still closes socket & deletes remote DEX;
+        # and brief _op_lock contention during idle timeout still stops daemon instead of dropping timer.
+        scenario_box["mode"] = "hold_open"
+        tr_b2 = _LoopbackDaemonTransport(port)
+        sess_b2 = FastUiSession(tr_b2, "3B157Q00CAX00000", cache_dir=str(tmp_path / "c_b2"), use_daemon=True, daemon_idle_sec=0.12)
+        assert "<hierarchy" in sess_b2.dump_xml(compressed=True)
+        # Hold _op_lock briefly past the 0.12s idle timer firing (M1): timer must block and then stop daemon
+        with sess_b2._op_lock:
+            time.sleep(0.18)
+        time.sleep(0.12)
+        assert sess_b2.daemon_active is False
+
+        # Re-start daemon, then inject KeyboardInterrupt inside wait_exit during cleanup() (B2)
+        assert "<hierarchy" in sess_b2.dump_xml(compressed=True)
+        live_st = sess_b2._daemon
+        assert live_st is not None
+        monkeypatch.setattr(live_st, "wait_exit", lambda **kw: (_ for _ in ()).throw(KeyboardInterrupt("teardown_ki")))
+        with pytest.raises(KeyboardInterrupt, match="teardown_ki"):
+            sess_b2.cleanup()
+        assert live_st.closed is True
+        assert sess_b2.remote_path is None
+        assert any(c.startswith("rm -f /data/local/tmp/tspi_fastui_") for c in tr_b2.shell_cmds)
+    finally:
+        srv.close()
+        th.join(timeout=1.5)
+

@@ -218,11 +218,16 @@ class ShellV2Stream:
                 if cancel_token.is_cancelled:
                     self.abort()
                     cancel_token.check()
-            self._sock.settimeout(max(0.05, float(timeout_sec)))
+            deadline = time.monotonic() + max(0.05, float(timeout_sec))
             if not data and close_stdin:
+                self._sock.settimeout(max(0.05, float(timeout_sec)))
                 self._sock.sendall(struct.pack("<BI", _SHELL_V2_CLOSE_STDIN, 0))
             else:
                 for off in range(0, len(data), _SHELL_V2_MAX_STDIN_CHUNK):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        raise socket.timeout("deadline expired")
+                    self._sock.settimeout(rem)
                     chunk = data[off : off + _SHELL_V2_MAX_STDIN_CHUNK]
                     frame = struct.pack("<BI", _SHELL_V2_STDIN, len(chunk)) + chunk
                     if close_stdin and off + _SHELL_V2_MAX_STDIN_CHUNK >= len(data):
@@ -254,50 +259,93 @@ class ShellV2Stream:
         except OSError:
             pass
 
-    def _read_one_packet(self, *, deadline: float) -> tuple[int, bytes] | None:
+    def _read_one_packet(
+        self,
+        *,
+        deadline: float,
+        max_stdout_bytes: int | None = None,
+    ) -> tuple[int, bytes] | None:
         rem = deadline - time.monotonic()
         if rem <= 0.0:
             raise socket.timeout("deadline expired")
         self._sock.settimeout(rem)
         hdr = bytearray()
-        while len(hdr) < 5:
-            chunk = self._sock.recv(5 - len(hdr))
-            if not chunk:
-                if not hdr:
-                    self._eof = True
-                    return None
+        try:
+            while len(hdr) < 5:
+                chunk = self._sock.recv(5 - len(hdr))
+                if not chunk:
+                    if not hdr:
+                        self._eof = True
+                        return None
+                    self.abort()
+                    raise AdbTransportError(
+                        f"Unexpected EOF from ADB shell,v2 stream (expected 5 header bytes, got {len(hdr)})"
+                    )
+                hdr.extend(chunk)
+                if len(hdr) < 5:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        raise socket.timeout("deadline expired")
+                    self._sock.settimeout(rem)
+
+            pkt_id = hdr[0]
+            pkt_len = struct.unpack("<I", hdr[1:5])[0]
+            if pkt_len > _SHELL_V2_MAX_PACKET_BYTES:
+                self.abort()
+                raise AdbTransportError(f"Malformed ADB shell,v2 packet length: {pkt_len}")
+            if (
+                pkt_id == _SHELL_V2_STDOUT
+                and max_stdout_bytes is not None
+                and (len(self._stdout_buf) + pkt_len) > max_stdout_bytes
+            ):
+                total_len = len(self._stdout_buf) + pkt_len
+                self.abort()
                 raise AdbTransportError(
-                    f"Unexpected EOF from ADB shell,v2 stream (expected 5 header bytes, got {len(hdr)})"
+                    f"ADB shell,v2 frame exceeded max_bytes={max_stdout_bytes}",
+                    details={"bytes": total_len},
                 )
-            hdr.extend(chunk)
-            if len(hdr) < 5:
+
+            if pkt_id == _SHELL_V2_STDERR:
+                # Stream stderr directly into the bounded rolling buffer so huge stderr frames cannot spike RAM
+                remaining_bytes = pkt_len
+                while remaining_bytes > 0:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        raise socket.timeout("deadline expired")
+                    self._sock.settimeout(rem)
+                    chunk = self._sock.recv(min(65536, remaining_bytes))
+                    if not chunk:
+                        self.abort()
+                        raise AdbTransportError(
+                            f"Unexpected EOF from ADB shell,v2 stderr payload (expected {pkt_len} bytes, got {pkt_len - remaining_bytes})"
+                        )
+                    self._append_stderr(chunk)
+                    remaining_bytes -= len(chunk)
+                return pkt_id, b""
+
+            payload = bytearray()
+            while len(payload) < pkt_len:
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
                     raise socket.timeout("deadline expired")
                 self._sock.settimeout(rem)
+                chunk = self._sock.recv(min(65536, pkt_len - len(payload)))
+                if not chunk:
+                    self.abort()
+                    raise AdbTransportError(
+                        f"Unexpected EOF from ADB shell,v2 payload (expected {pkt_len} bytes, got {len(payload)})"
+                    )
+                payload.extend(chunk)
 
-        pkt_id = hdr[0]
-        pkt_len = struct.unpack("<I", hdr[1:5])[0]
-        if pkt_len > _SHELL_V2_MAX_PACKET_BYTES:
-            raise AdbTransportError(f"Malformed ADB shell,v2 packet length: {pkt_len}")
-
-        payload = bytearray()
-        while len(payload) < pkt_len:
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                raise socket.timeout("deadline expired")
-            self._sock.settimeout(rem)
-            chunk = self._sock.recv(min(65536, pkt_len - len(payload)))
-            if not chunk:
-                raise AdbTransportError(
-                    f"Unexpected EOF from ADB shell,v2 payload (expected {pkt_len} bytes, got {len(payload)})"
-                )
-            payload.extend(chunk)
-
-        if pkt_id == _SHELL_V2_EXIT:
-            self._exit_code = payload[0] if payload else 0
-            self._eof = True
-        return pkt_id, bytes(payload)
+            if pkt_id == _SHELL_V2_EXIT:
+                self._exit_code = payload[0] if payload else 0
+                self._eof = True
+            return pkt_id, bytes(payload)
+        except BaseException:
+            # Fail closed whenever a partial header or payload was already consumed so framing can never desync
+            if hdr:
+                self.abort()
+            raise
 
     @staticmethod
     def _scan_marker_line(
@@ -360,7 +408,7 @@ class ShellV2Stream:
                     cancel_token.check()
 
             while True:
-                pkt = self._read_one_packet(deadline=deadline)
+                pkt = self._read_one_packet(deadline=deadline, max_stdout_bytes=max_bytes)
                 if pkt is None:
                     break
                 pkt_id, payload = pkt
@@ -368,6 +416,7 @@ class ShellV2Stream:
                     if payload:
                         self._stdout_buf.extend(payload)
                         if len(self._stdout_buf) > max_bytes:
+                            self.abort()
                             raise AdbTransportError(
                                 f"ADB shell,v2 frame exceeded max_bytes={max_bytes}",
                                 details={"bytes": len(self._stdout_buf)},
@@ -380,7 +429,8 @@ class ShellV2Stream:
                             del self._stdout_buf[:next_pos]
                             return mk, body, mk_line, self.take_stderr()
                 elif pkt_id == _SHELL_V2_STDERR:
-                    self._append_stderr(payload)
+                    if payload:
+                        self._append_stderr(payload)
                 elif pkt_id == _SHELL_V2_EXIT:
                     break
 
@@ -581,12 +631,18 @@ class AdbTransport:
                 _send_adb_msg(sock, f"host:transport:{clean_serial}")
             _send_adb_msg(sock, service)
             return sock, hook_handle
-        except BaseException:
+        except BaseException as exc:
             if cancel_token is not None and hook_handle is not None:
                 cancel_token.unregister_cancel_hook(hook_handle)
             _abort_socket()
             if cancel_token is not None and cancel_token.is_cancelled:
                 cancel_token.check()
+            if isinstance(exc, socket.timeout):
+                raise AdbTransportError(
+                    f"ADB service handshake timed out after {eff_timeout}s: {service[:80]}"
+                ) from exc
+            if isinstance(exc, OSError):
+                raise AdbTransportError(f"ADB service handshake failed for {service[:80]}: {exc}") from exc
             raise
 
     def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
