@@ -25,84 +25,11 @@ from tspi_phone.transport import AdbTransport, ShellResult
 from tspi_phone.ui_tree import CRITICAL_MODAL_KEYWORDS, compute_ui_diff, dump_ui_tree
 
 
-def _state_out(pkg: str = "com.example.shop", act: str = ".Main", *, flag_secure: bool = False) -> str:
-    sec = "Window #2 Window{2 u0 " + pkg + "/" + act + "}\n  ty=BASE_APPLICATION fl=SECURE\n" if flag_secure else ""
-    return (
-        "===WM===\nPhysical size: 1264x2780\n"
-        "===POWER===\nmWakefulness=Awake\n"
-        "===POLICY===\nshowing=false\n"
-        "===DISPLAY===\nmCurrentOrientation=0\n"
-        f"===ACT===\nmCurrentFocus=Window{{1 u0 {pkg}/{act}}}\n"
-        f"ResumedActivity: ActivityRecord{{1 u0 {pkg}/{act} t1}}\n"
-        f"===WIN===\n{sec}"
-        "===END===\n"
-    )
-
-
-def _noisy_png(width: int, height: int, *, seed: int = 7) -> bytes:
-    from PIL import Image
-
-    rng = random.Random(seed)
-    data = bytes(rng.getrandbits(8) for _ in range(width * height * 3))
-    im = Image.frombytes("RGB", (width, height), data)
-    buf = io.BytesIO()
-    im.save(buf, format="PNG")
-    return buf.getvalue()
-
-
-class _MockTr(AdbTransport):
-    def __init__(self, xml_pages: list[str] | None = None, *, pkg: str = "com.example.shop", act: str = ".Main", flag_secure: bool = False) -> None:
-        super().__init__(auto_start_server=False)
-        self.xml_pages = list(xml_pages or ["<hierarchy rotation='0'></hierarchy>"])
-        self.page_idx = 0
-        self.pkg = pkg
-        self.act = act
-        self.flag_secure = flag_secure
-        self.shell_cmds: list[str] = []
-        self.png_bytes: bytes | None = None
-        self.on_dump_hook: Any = None
-
-    def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
-        return "3B157Q00CAX00000 device usb:1-1 model:RMX5090\n"
-
-    def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
-        if "uiautomator" in shell_cmd:
-            idx = min(self.page_idx, len(self.xml_pages) - 1)
-            out = self.xml_pages[idx].encode("utf-8")
-            if self.on_dump_hook is not None:
-                self.on_dump_hook(self)
-            return out
-        if "screencap" in shell_cmd:
-            if self.png_bytes is None:
-                from PIL import Image
-
-                im = Image.new("RGB", (1264, 2780), (40, 80, 120))
-                buf = io.BytesIO()
-                im.save(buf, format="PNG")
-                self.png_bytes = buf.getvalue()
-            return self.png_bytes
-        raise AssertionError(f"Unexpected exec_bytes: {shell_cmd}")
-
-    def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
-        self.shell_cmds.append(shell_cmd)
-        if "===WM===" in shell_cmd:
-            return ShellResult(_state_out(self.pkg, self.act, flag_secure=self.flag_secure), "", 0, 2.0)
-        if "ro.product.model" in shell_cmd:
-            return ShellResult("model=RMX5090\nsdk=36\nabi=arm64-v8a\n===WM===\nPhysical size: 1264x2780\n===IMES===\n", "", 0, 2.0)
-        return ShellResult("Status: ok\n", "", 0, 2.0)
-
-
-def _ctrl(tr: _MockTr, tmp_path: Path) -> PhoneController:
-    return PhoneController(
-        PhoneConfig(
-            serial="3B157Q00CAX00000",
-            runtime_dir=str(tmp_path),
-            screenshot=ScreenshotConfig(use_fastcap=False, prefer_raw_fallback=False, max_inline_bytes=65_536),
-            ui=UiBudgetConfig(use_fastui=False),
-            guard=GuardConfig(),
-        ),
-        transport=tr,
-    )
+from conftest import (
+    ScriptedPhoneTransport as _MockTr,
+    make_noisy_png as _noisy_png,
+    make_scripted_controller as _ctrl,
+)
 
 
 def test_h1_foreground_sensitive_banking_and_coloros_packages_blocked() -> None:
