@@ -26,7 +26,7 @@ from tspi_phone.exceptions import (
 from tspi_phone.fastui_dex import DEX_MAGIC_035, ENDIAN_CONSTANT, FastUiSession, build_fastui_dex
 from tspi_phone.guard import ActionGuard
 from tspi_phone.input_engine import keycode_to_int
-from tspi_phone.state import ScreenState
+from tspi_phone.mcp_server import SERVER_INFO
 from tspi_phone.transport import AdbTransport, ShellResult
 from tspi_phone.ui_tree import _parse_uiautomator_xml_full
 
@@ -458,7 +458,24 @@ def test_toctou_benign_window_jump_raises_stale_element(tmp_path: Path) -> None:
 def test_phone_daemon_removed_and_version_bumped() -> None:
     """PR #10 removed half-wired PhoneDaemon / CLI daemon subcommand and bumped version to 0.2.0."""
     assert PACKAGE_VERSION == "0.2.0"
-    assert tspi_phone.__version__ == "0.2.0"
+    assert tspi_phone.__version__ == PACKAGE_VERSION
+    assert SERVER_INFO["version"] == PACKAGE_VERSION
+
+    pyproject_text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    try:
+        import tomllib  # Python 3.11+
+
+        pyproject_version = tomllib.loads(pyproject_text)["project"]["version"]
+    except ModuleNotFoundError:  # Python 3.10 fallback
+        import re
+
+        m_sec = re.search(r"(?ms)^\[project\]\s*(.*?)(?=^\[|\Z)", pyproject_text)
+        assert m_sec is not None
+        m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', m_sec.group(1))
+        assert m_ver is not None
+        pyproject_version = m_ver.group(1)
+    assert pyproject_version == PACKAGE_VERSION
+
     for sym in ("PhoneDaemon", "PhoneDaemonClient", "resolve_socket_path"):
         assert not hasattr(tspi_phone, sym)
         assert sym not in tspi_phone.__all__
