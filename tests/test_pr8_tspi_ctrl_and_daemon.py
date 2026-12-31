@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import io
 import struct
@@ -234,13 +235,13 @@ def test_toctou_benign_window_jump_raises_stale_element(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. PR #10 Convergence: PhoneDaemon Removal & v0.2.0 Version Sync
+# 5. PR #10 Convergence & v0.3.0 Version Sync
 # ---------------------------------------------------------------------------
 
 
 def test_phone_daemon_removed_and_version_bumped() -> None:
-    """PR #10 removed half-wired PhoneDaemon / CLI daemon subcommand and bumped version to 0.2.0."""
-    assert PACKAGE_VERSION == "0.2.0"
+    """PR #10 removed half-wired PhoneDaemon / CLI daemon subcommand; PR #13 bumped version to 0.3.0."""
+    assert PACKAGE_VERSION == "0.3.0"
     assert tspi_phone.__version__ == PACKAGE_VERSION
     assert SERVER_INFO["version"] == PACKAGE_VERSION
 
@@ -978,3 +979,42 @@ def test_pr11_r2_focused_containers_pruned_and_rejected_h4_callback_and_folding(
             assert not any("service call clipboard" in c for c in tr_same.shell_cmds)
     finally:
         fake.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. PR #13 Modular TspiCtrl Builder Bit-Identity & Java Reference Parity
+# ---------------------------------------------------------------------------
+
+
+def test_pr13_tspi_ctrl_dex_bit_identical_and_java_reference_present() -> None:
+    """PR #13 modularization MUST emit bit-for-bit identical 10,940 B DEX 035 and match docs/TspiCtrl.java."""
+    expected_len = 10940
+    expected_sha256 = "575a9842237099eb822d57b00e849caf48bf7881899ab82b68b40a4f2e4e2ceb"
+
+    dex1 = build_fastui_dex()
+    dex2 = build_fastui_dex()
+    assert dex1 == dex2
+    assert len(dex1) == expected_len
+    assert hashlib.sha256(dex1).hexdigest() == expected_sha256
+
+    java_ref = Path(__file__).resolve().parents[1] / "docs" / "TspiCtrl.java"
+    assert java_ref.is_file(), "Readable equivalent Java reference docs/TspiCtrl.java must exist"
+    java_src = java_ref.read_text(encoding="utf-8")
+    assert "public final class TspiFastUi" in java_src
+    assert "public static final class EvtListener" in java_src
+    assert expected_sha256 in java_src
+    for cmd in (
+        "QUIT",
+        "DUMP_C",
+        "DUMP_U",
+        "DUMP_W_C",
+        "DUMP_W_U",
+        "TAP",
+        "SWIPE",
+        "KEY",
+        "SHOT",
+        "SET_TEXT",
+        "EVENTS",
+        "WAIT_QUIET",
+    ):
+        assert f'"{cmd}"' in java_src, f"docs/TspiCtrl.java missing wire command {cmd}"

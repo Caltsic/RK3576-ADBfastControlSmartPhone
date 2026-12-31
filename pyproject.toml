@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tspi-phone"
-version = "0.2.0"
+version = "0.3.0"
 description = "Fast, stable, low-context ADB smartphone control engine (CLI, Python SDK, MCP server) for TaishanPi 3M (RK3576)"
 readme = "README.md"
 requires-python = ">=3.10"

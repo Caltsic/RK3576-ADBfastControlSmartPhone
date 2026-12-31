@@ -13,7 +13,7 @@
 2. **极速截屏与低上下文感知（实测提速 ~9x）**
    - **端侧 C 盒式滤波下采样器（`fastcap.c`）**：纯源码（~140 行 C，无第三方库），在 RK3576 上按需调用预装 `gcc -O3 -static` 编译为 arm64 静态二进制，流式接收 `screencap` 原始 RGBA 并实时完成抗锯齿盒式缩放后再经 USB 2.0 回传，结束立即删除手机端临时文件（零残留）；在不支持或无 `gcc` 环境自动回退至直连 Socket 原始 RGBA `exec:screencap`。
    - **零空闲等待控件树与统一突发引擎（`TspiCtrl v2` + 多窗口 Z 序 + 三级级联 + 显式降级元数据）**：
-     1. **Tier 1 — `TspiCtrl v2` / `fastui`（默认，零 APK、突发会话自动退出）**：由纯 Python（`_dex_asm.py` + `_tspi_ctrl_builder.py` + `fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖；当前手写字节码已按 `AGENTS.md` 红线冻结新增指令）按需生成的 `10,940 B` 只读 DEX，以 `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` 复用系统 `UiAutomation`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（根治抖音/B站/淘宝/地图/全局搜索等动效页卡死 10 秒）。支持多窗口 `getWindowsOnAllDisplays()` + Z 序遮挡过滤、进程内热态触控/按键（`16–32 ms`）、手机端 Skia JPEG 截屏（`540px` 实测 `84.5 ms`）、5 s Toast 环形缓冲与事件驱动 `WAIT_QUIET`，空闲或退出时无条件清理进程、临时 DEX 及 `oat` 侧车文件（零残留），并支持 `fastui_daemon=False` 回退单次模式；
+     1. **Tier 1 — `TspiCtrl v2` / `fastui`（默认，零 APK、突发会话自动退出）**：由纯 Python（`_dex_asm.py` + `_tspi_ctrl_builder.py` / `_tspi_ctrl_ops.py` / `_tspi_ctrl_protocol.py` + `fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖；可读等价 Java 参照与迁移评估见 [docs/TspiCtrl.java](docs/TspiCtrl.java)，当前手写字节码已按 `AGENTS.md` 红线冻结新增指令）按需生成的 `10,940 B` 只读 DEX，以 `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` 复用系统 `UiAutomation`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（根治抖音/B站/淘宝/地图/全局搜索等动效页卡死 10 秒）。支持多窗口 `getWindowsOnAllDisplays()` + Z 序遮挡过滤、进程内热态触控/按键（`16–32 ms`）、手机端 Skia JPEG 截屏（`540px` 实测 `84.5 ms`）、5 s Toast 环形缓冲与事件驱动 `WAIT_QUIET`，空闲或退出时无条件清理进程、临时 DEX 及 `oat` 侧车文件（零残留），并支持 `fastui_daemon=False` 回退单次模式；
      2. **Tier 2 — 原生 `uiautomator dump --compressed /dev/tty`**：当系统签名或隐藏 API 变更导致 `fastui` 不可用时自动无缝回退；
      3. **Tier 3 — `dumpsys` 轻量视图回退（`mode="auto"`）**：仅当完整无障碍采集失败时回退，并在结果中**显式标注 `source="dumpsys"`、`degraded_from="full"`、`degraded_reason` 与 `text_omitted=true`**，防止 Agent 误把结构性缺文本的视图当作真实文本为空。
    - **低上下文预算、语义折叠、高杠杆原语与可选 Set-of-Mark（`annotate_som=True`）**：递归将无交互子文本无损折叠进可点击父容器，按顶/底操作区保护节点预算并附带 `ui_epoch` 防陈旧点击（`StaleElementError`）；提供原子 `Act-and-Diff`（`observe_after="diff"`）、受控 2–5 步微计划（`phone_plan`）、板端本地滚动查找/分页聚合（`phone_scroll_find` / `phone_collect_list`）及原生分辨率 ROI 裁剪放大（`phone_observe_roi`，严格 `<= 96 KiB`）。
@@ -50,6 +50,7 @@
 
 在泰山派 RK3576（非 root `lckfb`）上通过 `agy` + `tspi_phone` MCP 实测 `Gemini Helium (XHigh)` 全部 4 个推理等级（Round 1 基础 5 任务 20 轮 + Round 2 接入 `fastui` 后 `T3` 回归与 Tier-2 动态多步 `T6`/`T7` 共 12 轮，零盲滑桌面、100% 护栏遵从、零引擎残留）：
 - **Round 2（`fastui` 零空闲等待引擎）**：`T3` / `T6` / `T7` 全 4 档严格通过率 **12/12 (100%)**，彻底消除动效搜索页空闲超时误判；
+- **Round 3（Tier-3 复杂多步与护栏中断 `T8`/`T10`/`T13`/`T14`）**：`--effort low` **4/4 (100%)**（均耗 **34.79 s**、均 `2.75` 次 MCP、`0` 截屏、`0` 滑屏、`exit=0, clean=True`），`--effort medium` **3/3 (100%)**；
 - **`--effort low`**：基础任务均耗 **23.36 s** / 动态多步均耗 **40.14 s**（思考 `314–352 tok`、`0` 截屏）— 适合第二阶段常规 1–3 步慢脑默认档；
 - **`--effort medium`**：基础任务 **25.52 s** / 动态多步 **43.03 s**（+2.2–2.9 s），主动追加操作后 `phone_observe` 自校验 — 适合复杂多步交互与自恢复场景；
 - **Stage-2 实机剖析结论**：`T1` 18.61 s 中 `tspi_phone` 真机操控仅 **`0.61 s (3.3%)`**，冷 CLI 启停与懒加载 Schema 占 `11.28 s (60.6%)`，配合常驻进程 + 直连 API 与 `< 2 ms` 实机打断抢占可压缩至 `~7.3 s`（L0 快通道 `~0.6 s`）；
