@@ -105,9 +105,10 @@ All `tspi_phone` PRs branch from `main`, run full unit tests + non-root `lckfb` 
   - **Controller Modularization**: extracted `_plan_runner.py` & `_scroll_ops.py` from `controller.py`.
   - **Post-Merge Audit Disposition of `daemon.py`**: PR #8 also included an experimental Unix-socket `PhoneDaemon` (`tspi-phone daemon`). Because Stage-2 runs an in-process `PhoneController` and `daemon.py` remained half-wired with a single-threaded blocking lock (regressing lock-free barge-in), **`PhoneDaemon` was cleanly removed in Convergence PR #10**.
 
-### Convergence Track — PR #9 & PR #10 (In-Repo Stabilization & `v0.2.0` Milestone Cut)
+### Convergence & Stage-1 Seal Track — PR #9 through PR #13 (`v0.2.0` → `v0.3.0`)
 - **PR #9 (Docs & Governance Convergence — Completed, `main @ 797dbb9`)**: Synced documentation, froze horizontal features & hand-assembled Dalvik bytecode, locked cross-repo boundaries (moving Phase 3 & Phase 4 out of `src/tspi_phone/`), and pruned stale remote branch refs.
-- **PR #10 (`PhoneDaemon` Removal & `v0.2.0` Milestone — Completed)**: Removed half-wired `src/tspi_phone/daemon.py` and `tspi-phone daemon` CLI subcommand, bumped `pyproject.toml` & `PACKAGE_VERSION` to `0.2.0`, and prepared the first clean Stage-1 milestone tag (`v0.2.0`) before pivoting to Stage-2 adoption.
+- **PR #10 (`PhoneDaemon` Removal & `v0.2.0` Milestone — Completed)**: Removed half-wired `src/tspi_phone/daemon.py` and `tspi-phone daemon` CLI subcommand, bumped `pyproject.toml` & `PACKAGE_VERSION` to `0.2.0`, and cut milestone tag `v0.2.0`.
+- **PR #11 – PR #13 (Stage-1 Real-Device Acceptance, Modular Cleanup & `v0.3.0` Final Seal — Completed)**: Closed all 5 complex real-device acceptance defects & 7 dual-reviewer findings (PR #11), modularized `controller.py` / `run_plan_impl` / `tests/_test_fakes.py` with zero behavior change (PR #12), and decomposed `_tspi_ctrl_builder.py` into `_tspi_ctrl_builder.py` + `_tspi_ctrl_ops.py` + `_tspi_ctrl_protocol.py` emitting bit-for-bit identical `10,940 B` DEX alongside readable reference [TspiCtrl.java](TspiCtrl.java) (`v0.3.0`).
 
 ### Phase 3 (External Repository — NOT in `src/tspi_phone/`): Stage-2 Persistent Agent Runtime (`liveFullDuplexRK3576drivePhone`)
 - **Ownership**: Lives strictly in the sibling Stage-2 repository **`liveFullDuplexRK3576drivePhone`** (or a dedicated upper-layer agent repo), consuming `tspi_phone.PhoneController` in-process.
