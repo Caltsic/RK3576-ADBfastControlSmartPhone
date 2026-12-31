@@ -17,9 +17,29 @@ import pytest
 from tspi_phone.cli import main as cli_main
 from tspi_phone.config import PhoneConfig, ScreenshotConfig, UiBudgetConfig
 from tspi_phone.controller import PhoneController
-from tspi_phone.daemon import PhoneDaemon, PhoneDaemonClient, _reject_nonfinite_json
-from tspi_phone.exceptions import GuardBlockedError, StaleElementError
+from tspi_phone.daemon import (
+    _ERROR_CODE_MAP,
+    PhoneDaemon,
+    PhoneDaemonClient,
+    _recv_line_bounded,
+    _reject_nonfinite_json,
+)
+from tspi_phone.exceptions import (
+    AdbTransportError,
+    DeviceAmbiguousError,
+    DeviceLockedError,
+    DeviceNotFoundError,
+    ElementNotFoundError,
+    EmulatorBlockedError,
+    GuardBlockedError,
+    LockTimeoutError,
+    PermissionMonitorError,
+    PhoneError,
+    StaleElementError,
+    TaskCancelledError,
+)
 from tspi_phone.fastui_dex import DEX_MAGIC_035, ENDIAN_CONSTANT, FastUiSession, build_fastui_dex
+from tspi_phone.guard import ActionGuard
 from tspi_phone.input_engine import keycode_to_int
 from tspi_phone.state import ScreenState
 from tspi_phone.transport import AdbTransport, ShellResult
@@ -496,5 +516,351 @@ def test_phone_daemon_rpc_guard_idle_release_and_nonfinite_rejection(tmp_path: P
             th.join(timeout=3.0)
             assert not th.is_alive()
             assert not sock_path.exists()
+    finally:
+        fake.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Stage-1 Adversarial Audit Regressions (H1-H6, M1-M5, L1-L4)
+# ---------------------------------------------------------------------------
+
+
+def test_h1_h2_m1_l4_dex_real_monitors_record_action_and_empty_display0_guard() -> None:
+    """[H1][H2][M1][L4] Verify real monitor-enter/exit lock, recordAction, and SparseArray.get in DEX."""
+    dex = build_fastui_dex()
+    # [H1] Dedicated sLock field present; real monitor-enter (0x1D) and monitor-exit (0x1E) opcodes emitted
+    assert b"sLock\x00" in dex
+    # [M1] recordAction helper stamps sLastStructMs after injected tap/swipe/key/set_text
+    assert b"recordAction\x00" in dex
+    # [L4] SparseArray.get(0) check guards empty display-0 window lists
+    assert b"get\x00" in dex and b"size\x00" in dex
+    # Verify actual bytecode contains monitor-enter/exit code units (0x061D / 0x061E for v6 in recordStruct)
+    assert struct.pack("<H", 0x061D) in dex
+    assert struct.pack("<H", 0x061E) in dex
+
+
+def test_h3_observe_respects_use_tspi_ctrl_shot_false(tmp_path: Path) -> None:
+    """[H3] observe() MUST forward ScreenshotConfig.use_tspi_ctrl_shot=False and never invoke TspiCtrl SHOT."""
+    fake = _FakeTspiCtrlV2Server()
+    try:
+        tr = _V2MockTransport(fake.port)
+        # Provide a minimal valid PNG for screencap -p fallback
+        png_buf = io.BytesIO()
+        if Image is not None:
+            Image.new("RGB", (60, 120), color=(10, 20, 30)).save(png_buf, format="PNG")
+        png_bytes = png_buf.getvalue() or b"\x89PNG\r\n\x1a\n"
+        tr.exec_bytes = lambda serial, cmd, **kw: png_bytes if "screencap -p" in cmd else b""  # type: ignore[method-assign]
+        cfg = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt"),
+            cache_dir=str(tmp_path / "cache"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+            screenshot=ScreenshotConfig(use_tspi_ctrl_shot=False, use_fastcap=False, prefer_raw_fallback=False),
+        )
+        with PhoneController(cfg, transport=tr) as phone:
+            obs = phone.observe(include_screenshot=(Image is not None))
+            assert obs.ui is not None and obs.ui.source == "fastui"
+            assert not any(c.startswith("SHOT ") for c in fake.commands)
+            if Image is not None:
+                assert obs.screenshot is not None and obs.screenshot.method != "tspi_ctrl"
+    finally:
+        fake.close()
+
+
+def test_h4_toctou_suppresses_confirm_callback_and_covers_swipe_key_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[H4] TOCTOU window shift never triggers confirm_callback and covers swipe/key/input_text (>80ms), not escape keys."""
+    fake = _FakeTspiCtrlV2Server()
+    try:
+        cb_calls: list[str] = []
+        guard = ActionGuard(confirm_callback=lambda d: (cb_calls.append(d.action_summary), True)[1])
+
+        # 1) Swipe slow-path (>80ms elapsed) with sudden Alipay jump MUST raise GuardBlockedError without calling callback
+        tr = _V2MockTransport(
+            fake.port,
+            state_sequence=[
+                ("com.example.shop", "com.example.shop/.Home", False),
+                ("com.eg.android.AlipayGphone", "com.eg.android.AlipayGphone/.Cashier", True),
+            ],
+        )
+        orig_shell = tr.shell
+
+        def _slow_first_state(serial: str, cmd: str, **kw: Any) -> ShellResult:
+            if "===WM===" in cmd and tr.state_idx == 0:
+                time.sleep(0.095)
+            return orig_shell(serial, cmd, **kw)
+
+        tr.shell = _slow_first_state  # type: ignore[method-assign]
+        cfg = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt1"),
+            cache_dir=str(tmp_path / "cache1"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg, transport=tr, guard=guard) as phone:
+            with pytest.raises(GuardBlockedError):
+                phone.swipe(direction="up", duration_ms=150)
+            assert cb_calls == []
+            assert not any(c.startswith("SWIPE ") for c in fake.commands)
+
+        # 2) Non-escape key("enter") triggers TOCTOU on >80ms shift, whereas escape key("back") is never blocked by TOCTOU
+        tr2 = _V2MockTransport(
+            fake.port,
+            state_sequence=[
+                ("com.example.shop", "com.example.shop/.Home", False),
+                ("com.example.other", "com.example.other/.Popup", False),
+                ("com.example.other", "com.example.other/.Popup", False),
+                ("com.eg.android.AlipayGphone", "com.eg.android.AlipayGphone/.Cashier", True),
+            ],
+        )
+        orig_shell2 = tr2.shell
+
+        def _slow_state2(serial: str, cmd: str, **kw: Any) -> ShellResult:
+            if "===WM===" in cmd and tr2.state_idx in (0, 2):
+                time.sleep(0.095)
+            return orig_shell2(serial, cmd, **kw)
+
+        tr2.shell = _slow_state2  # type: ignore[method-assign]
+        cfg2 = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt2"),
+            cache_dir=str(tmp_path / "cache2"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg2, transport=tr2, guard=guard) as phone2:
+            with pytest.raises(StaleElementError, match="Active window changed"):
+                phone2.key("enter")
+            # Safe escape key("back") MUST succeed even after a slow state() query
+            res_back = phone2.key("back")
+            assert res_back["ok"] is True
+    finally:
+        fake.close()
+
+
+def test_h5_set_text_excludes_password_and_clears_on_partial_readback_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[H5] ACTION_SET_TEXT skips password/FLAG_SECURE fields and forces clear_first=True on partial readback mismatch."""
+    fake = _FakeTspiCtrlV2Server()
+    try:
+        tr = _V2MockTransport(fake.port)
+        fake.mw_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Login' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' content-desc='搜索框' bounds='[100,200][900,320]' class='android.widget.EditText' clickable='true' />"
+            "<node text='' content-desc='密码框' bounds='[100,400][900,520]' class='android.widget.EditText' clickable='true' password='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        cfg = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt"),
+            cache_dir=str(tmp_path / "cache"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        captured_clear_flags: list[bool] = []
+        import tspi_phone.controller as ctrl_mod
+
+        orig_input_text = ctrl_mod._input_text
+
+        def _spy_input_text(*args: Any, **kwargs: Any) -> Any:
+            captured_clear_flags.append(bool(kwargs.get("clear_first", False)))
+            return orig_input_text(*args, **kwargs)
+
+        monkeypatch.setattr(ctrl_mod, "_input_text", _spy_input_text)
+
+        # 1) When screen has a password field, SET_TEXT MUST be skipped entirely
+        guard_allow = ActionGuard(confirm_callback=lambda _d: True)
+        with PhoneController(cfg, transport=tr, guard=guard_allow) as phone:
+            phone.input_text("s3cr3t", desc="密码框", clear_first=True)
+            assert not any(c.startswith("SET_TEXT ") for c in fake.commands)
+
+        # 2) On non-password empty field with clear_first=False, partial readback mismatch MUST force clear_first=True
+        fake.mw_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Search' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' content-desc='搜索框' bounds='[100,200][900,320]' class='android.widget.EditText' clickable='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        fake.set_text_readback_override = "partial_mutated"
+        captured_clear_flags.clear()
+        with PhoneController(cfg, transport=tr) as phone2:
+            res = phone2.input_text("完整文本", desc="搜索框", clear_first=False)
+            assert res["strategy"] == "clipboard_paste"
+            assert captured_clear_flags == [True]
+    finally:
+        fake.close()
+
+
+def test_h6_m3_m4_daemon_auto_temp_cleanup_slowloris_deadline_and_error_mapping(tmp_path: Path) -> None:
+    """[H6][M3][M4] Daemon cleans both preserved & active auto-temps on shutdown, bounds Slowloris, maps all errors."""
+    # [M4] Complete PhoneError subclass mapping + timeout_sec=0 rejection
+    for cls in (
+        EmulatorBlockedError,
+        DeviceNotFoundError,
+        DeviceAmbiguousError,
+        DeviceLockedError,
+        AdbTransportError,
+        PermissionMonitorError,
+        TaskCancelledError,
+        ElementNotFoundError,
+        StaleElementError,
+        LockTimeoutError,
+    ):
+        assert _ERROR_CODE_MAP[cls.code] is cls
+
+    client_bad = PhoneDaemonClient(tmp_path / "unused.sock", timeout_sec=5.0)
+    if hasattr(socket, "AF_UNIX"):
+        with pytest.raises(ValueError, match="timeout_sec"):
+            client_bad.call("ping", timeout_sec=0.0)
+
+    # [M3] _recv_line_bounded enforces total monotonic deadline against Slowloris drip
+    s_srv, s_cli = socket.socketpair()
+    try:
+        stop_drip = threading.Event()
+
+        def _drip() -> None:
+            while not stop_drip.is_set():
+                try:
+                    s_cli.sendall(b"a")
+                except OSError:
+                    break
+                time.sleep(0.04)
+
+        t_drip = threading.Thread(target=_drip, daemon=True)
+        t_drip.start()
+        t0 = time.monotonic()
+        with pytest.raises(socket.timeout):
+            _recv_line_bounded(s_srv, 1024, deadline=t0 + 0.16)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.6
+        stop_drip.set()
+        t_drip.join(timeout=1.0)
+    finally:
+        s_srv.close()
+        s_cli.close()
+
+    # [H6] Preserved (sleep) AND active controller auto-temps are BOTH unlinked on shutdown
+    fake = _FakeTspiCtrlV2Server()
+    try:
+        tr = _V2MockTransport(fake.port)
+        cfg = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "h6_rt"),
+            cache_dir=str(tmp_path / "h6_cache"),
+            ui=UiBudgetConfig(use_fastui=False),
+        )
+        daemon = PhoneDaemon(
+            cfg,
+            socket_path=tmp_path / "h6.sock",
+            idle_timeout_sec=5.0,
+            controller_factory=lambda c, g: PhoneController(c, transport=tr, guard=g),
+        )
+        shot1 = tmp_path / "auto_shot_1.jpg"
+        shot2 = tmp_path / "auto_shot_2.jpg"
+        shot1.write_bytes(b"jpg1")
+        shot2.write_bytes(b"jpg2")
+
+        # Open controller via state, register shot1, then sleep -> shot1 MUST survive while daemon is alive
+        assert daemon.handle_request({"method": "state"})["ok"] is True
+        assert daemon._ctrl is not None
+        daemon._ctrl._track_auto_temp(str(shot1))
+        assert daemon.handle_request({"method": "sleep"})["ok"] is True
+        assert shot1.exists()
+
+        # Re-open controller, register shot2, then shutdown -> BOTH shot1 and shot2 MUST be deleted!
+        assert daemon.handle_request({"method": "state"})["ok"] is True
+        assert daemon._ctrl is not None
+        daemon._ctrl._track_auto_temp(str(shot2))
+        assert daemon.handle_request({"method": "shutdown"})["ok"] is True
+        assert not shot1.exists()
+        assert not shot2.exists()
+    finally:
+        fake.close()
+
+
+def test_m2_l1_l2_l3_m5_remaining_stage1_regressions(tmp_path: Path) -> None:
+    """[M2][M5][L1][L2][L3] double_tap no triple-tap, _v2 cooldown, run_plan list toasts, long_press key, empty TYPE_SYSTEM."""
+    # [L3] Empty TYPE_SYSTEM overlay window (no emitted nodes) MUST NOT occlude underlying app controls
+    mw_xml = (
+        "<?xml version='1.0' encoding='UTF-8'?>"
+        "<displays><display id='0'>"
+        "<window index='0' title='EmptySys' bounds='[0,0][1080,2400]' active='true' focused='false' id='1' layer='5' type='TYPE_SYSTEM'>"
+        "<hierarchy rotation='0'><node text='' bounds='[0,0][1080,2400]' class='android.widget.FrameLayout' /></hierarchy></window>"
+        "<window index='1' title='App' bounds='[0,0][1080,2400]' active='false' focused='true' id='2' layer='1' type='TYPE_APPLICATION'>"
+        "<hierarchy rotation='0'><node text='主按钮' bounds='[300,1000][780,1150]' class='android.widget.Button' clickable='true' /></hierarchy></window>"
+        "</display></displays>"
+    )
+    els, _, _, _ = _parse_uiautomator_xml_full(mw_xml)
+    assert any(e.text == "主按钮" for e in els)
+
+    # [M5] _v2_request_locked records cooldown/permanent disable on startup failure
+    tr_bad = _V2MockTransport(1)
+    fu = FastUiSession(tr_bad, "3B157Q00CAX00000", use_daemon=True)
+    fu._ensure_daemon_running_locked = lambda **kw: (  # type: ignore[method-assign]
+        False,
+        False,
+        "java.lang.NoSuchMethodError: takeScreenshot",
+    )
+    assert fu.inject_tap(100, 100) is False
+    assert fu._failed is True and fu.failed is True
+
+    fu_trans = FastUiSession(tr_bad, "3B157Q00CAX00000", use_daemon=True)
+    fu_trans._ensure_daemon_running_locked = lambda **kw: (  # type: ignore[method-assign]
+        False,
+        False,
+        "transient startup timeout",
+    )
+    assert fu_trans.inject_tap(100, 100) is False
+    assert fu_trans._failed is False and fu_trans.failed is True
+
+    # [M2] double_tap partial failure on tap2 falls back to single tap (2 taps total, never 3)
+    # [L2] key(long_press=True) skips TspiCtrl KEY and runs `input keyevent --longpress`
+    # [L1] run_plan returns JSON-serializable `list` for toasts
+    fake = _FakeTspiCtrlV2Server()
+    try:
+        tr = _V2MockTransport(fake.port)
+        cfg = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt_m2"),
+            cache_dir=str(tmp_path / "cache_m2"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+            screenshot=ScreenshotConfig(use_tspi_ctrl_shot=False, use_fastcap=False),
+        )
+        with PhoneController(cfg, transport=tr) as phone:
+            # Warm up v2 session & verify [L1] run_plan emits JSON-serializable list for toasts
+            plan_res = phone.run_plan([{"op": "key", "key": "back"}], observe_after="diff", settle_sec=0.05)
+            assert isinstance(plan_res.get("toasts"), list)
+            assert plan_res["toasts"][0]["text"] == "已加入购物车"
+
+            # [L2] long_press=True bypasses TspiCtrl KEY and uses input keyevent --longpress
+            pre_keys = [c for c in fake.commands if c.startswith("KEY ")]
+            phone.key("power", long_press=True)
+            post_keys = [c for c in fake.commands if c.startswith("KEY ")]
+            assert post_keys == pre_keys
+            assert any("input keyevent --longpress" in c for c in tr.shell_cmds)
+
+            # [M2] tap1 succeeds, tap2 fails -> fallback executes single `input tap`, NOT double tap
+            tap_calls = {"n": 0}
+            assert phone._fastui is not None
+            orig_inject = phone._fastui.inject_tap
+
+            def _flaky_inject(x: int, y: int, **kw: Any) -> bool:
+                tap_calls["n"] += 1
+                if tap_calls["n"] == 1:
+                    return orig_inject(x, y, **kw)
+                return False
+
+            phone._fastui.inject_tap = _flaky_inject  # type: ignore[method-assign]
+            pre_shell_taps = [c for c in tr.shell_cmds if c.startswith("input tap")]
+            phone.double_tap(x=500, y=500, interval_ms=30)
+            post_shell_taps = [c for c in tr.shell_cmds if c.startswith("input tap")]
+            # Exactly ONE fallback shell tap (tap1 via TspiCtrl + tap2 via single shell tap = 2 taps, never 3)
+            assert len(post_shell_taps) - len(pre_shell_taps) == 1
+            assert "sleep" not in post_shell_taps[-1]
     finally:
         fake.close()

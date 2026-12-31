@@ -150,6 +150,7 @@ def build_tspi_ctrl_dex() -> bytes:
     f_fmt_jpeg = pool.add_field(cls_fmt, "JPEG", cls_fmt)
 
     # Static fields on TspiFastUi
+    f_s_lock = pool.add_field(cls_self, "sLock", cls_obj)
     f_s_ht = pool.add_field(cls_self, "sHandlerThread", cls_ht)
     f_s_ua = pool.add_field(cls_self, "sUa", cls_ua)
     f_s_last_ms = pool.add_field(cls_self, "sLastStructMs", "J")
@@ -207,6 +208,7 @@ def build_tspi_ctrl_dex() -> bytes:
     m_b64_enc = pool.add_method(cls_b64, "encodeToString", cls_str, (cls_byte_arr, "I"))
     m_b64_dec = pool.add_method(cls_b64, "decode", cls_byte_arr, (cls_str, "I"))
     m_sa_size = pool.add_method(cls_sa, "size", "I")
+    m_sa_get = pool.add_method(cls_sa, "get", cls_obj, ("I",))
 
     m_uaconn_init = pool.add_method(cls_ua_conn, "<init>", "V")
     m_ua_init = pool.add_method(cls_ua, "<init>", "V", (cls_looper, cls_iua_conn))
@@ -257,6 +259,7 @@ def build_tspi_ctrl_dex() -> bytes:
 
     m_clinit = pool.add_method(cls_self, "<clinit>", "V")
     m_rec_struct = pool.add_method(cls_self, "recordStruct", "V", ("I", "J"))
+    m_rec_action = pool.add_method(cls_self, "recordAction", "V")
     m_rec_toast = pool.add_method(cls_self, "recordToast", "V", ("J", cls_str, cls_str))
     m_connect = pool.add_method(cls_self, "connectAutomation", cls_ua)
     m_disconn = pool.add_method(cls_self, "disconnectAutomation", "V")
@@ -394,8 +397,11 @@ def build_tspi_ctrl_dex() -> bytes:
     # =========================================================================
     # Class 2: TspiFastUi
     # =========================================================================
-    # 1) <clinit>()V: init 8-slot toast ring buffers
+    # 1) <clinit>()V: init dedicated monitor lock + 8-slot toast ring buffers
     a = DexMethodAssembler()
+    a.new_instance(0, t_idx[cls_obj])
+    a.invoke_direct(m_idx[m_obj_init], 0)
+    a.sput_object(0, f_idx[f_s_lock])
     a.const16(0, 8)
     a.new_array(1, 0, t_idx[cls_long_arr])
     a.sput_object(1, f_idx[f_s_ttimes])
@@ -404,42 +410,77 @@ def build_tspi_ctrl_dex() -> bytes:
     a.return_void()
     insns_clinit, _ = a.finalize()
 
-    # 2) recordStruct(int etype, long now) synchronized: v6=etype, v7:v8=now
+    # 2) recordStruct(int etype, long now) guarded by monitor-enter/exit(sLock)
+    # registers=10: v0..v5 locals, v6=lock, v7=etype, v8:v9=now
     a = DexMethodAssembler()
+    a.sget_object(6, f_idx[f_s_lock])
+    a.monitor_enter(6)
+    a.label("rs_try_s")
     a.const_int(0, _TYPE_WINDOW_CONTENT_CHANGED)
-    a.if_ne(6, 0, "hard_struct")
+    a.if_ne(7, 0, "hard_struct")
     # Noisy-node damper for high-frequency TYPE_WINDOW_CONTENT_CHANGED
     a.sget_wide(0, f_idx[f_s_burst_ms])
-    a.sub_long(2, 7, 0)  # v2:v3 = now - burstStart
+    a.sub_long(2, 8, 0)  # v2:v3 = now - burstStart
     a.const_wide16(4, 400)
     a.cmp_long(0, 2, 4)
     a.if_gtz(0, "new_burst")
     a.sget(0, f_idx[f_s_burst_cnt])
     a.const4(1, 6)
-    a.if_ge(0, 1, "ret_only")
+    a.if_ge(0, 1, "rs_unlock")
     a.add_int_lit8(0, 0, 1)
     a.sput(0, f_idx[f_s_burst_cnt])
     a.goto16("update_s")
     a.label("new_burst")
-    a.sput_wide(7, f_idx[f_s_burst_ms])
+    a.sput_wide(8, f_idx[f_s_burst_ms])
     a.const4(0, 1)
     a.sput(0, f_idx[f_s_burst_cnt])
     a.goto16("update_s")
     a.label("hard_struct")
-    a.sput_wide(7, f_idx[f_s_burst_ms])
+    a.sput_wide(8, f_idx[f_s_burst_ms])
     a.const4(0, 0)
     a.sput(0, f_idx[f_s_burst_cnt])
     a.label("update_s")
-    a.sput_wide(7, f_idx[f_s_last_ms])
+    a.sput_wide(8, f_idx[f_s_last_ms])
     a.sget(0, f_idx[f_s_seq])
     a.add_int_lit8(0, 0, 1)
     a.sput(0, f_idx[f_s_seq])
-    a.label("ret_only")
+    a.label("rs_unlock")
+    a.label("rs_try_e")
+    a.monitor_exit(6)
     a.return_void()
-    insns_rec_struct, _ = a.finalize()
+    a.label("rs_catch")
+    a.move_exception(0)
+    a.monitor_exit(6)
+    a.throw(0)
+    insns_rec_struct, lbl_rs = a.finalize()
 
-    # 3) recordToast(long now, String pkg, String msg) synchronized: v6:v7=now, v8=pkg, v9=msg
+    # 2b) recordAction()V: stamp sLastStructMs on injected tap/swipe/key/set_text so WAIT_QUIET never returns in 3ms
+    # registers=4: v0:v1=now, v2=lock, v3=tmp
     a = DexMethodAssembler()
+    a.invoke_static(m_idx[m_clock_up])
+    a.move_result_wide(0)
+    a.sget_object(2, f_idx[f_s_lock])
+    a.monitor_enter(2)
+    a.label("ra_try_s")
+    a.sput_wide(0, f_idx[f_s_last_ms])
+    a.sput_wide(0, f_idx[f_s_burst_ms])
+    a.const4(3, 0)
+    a.sput(3, f_idx[f_s_burst_cnt])
+    a.label("ra_try_e")
+    a.monitor_exit(2)
+    a.return_void()
+    a.label("ra_catch")
+    a.move_exception(3)
+    a.monitor_exit(2)
+    a.throw(3)
+    insns_rec_action, lbl_ra = a.finalize()
+
+    # 3) recordToast(long now, String pkg, String msg) guarded by monitor-enter/exit(sLock)
+    # registers=10: v0..v4 locals, v5=lock, v6:v7=now, v8=pkg, v9=msg
+    a = DexMethodAssembler()
+    a.sget_object(5, f_idx[f_s_lock])
+    a.monitor_enter(5)
+    a.label("rt_try_s")
     a.sget(0, f_idx[f_s_thead])
     a.sget_object(1, f_idx[f_s_ttimes])
     a.aput_wide(6, 1, 0)
@@ -456,8 +497,14 @@ def build_tspi_ctrl_dex() -> bytes:
     a.add_int_lit8(0, 0, 1)
     a.and_int_lit8(0, 0, 7)
     a.sput(0, f_idx[f_s_thead])
+    a.label("rt_try_e")
+    a.monitor_exit(5)
     a.return_void()
-    insns_rec_toast, _ = a.finalize()
+    a.label("rt_catch")
+    a.move_exception(0)
+    a.monitor_exit(5)
+    a.throw(0)
+    insns_rec_toast, lbl_rt = a.finalize()
 
     # 4) connectAutomation() -> UiAutomation
     a = DexMethodAssembler()
@@ -563,6 +610,15 @@ def build_tspi_ctrl_dex() -> bytes:
     a.invoke_virtual(m_idx[m_sa_size], 0)
     a.move_result(1)
     a.if_lez(1, "active_only")
+    # Ensure display 0 actually has >= 1 window before dumping; else fall back to active_only retry
+    a.const4(2, 0)
+    a.invoke_virtual(m_idx[m_sa_get], 0, 2)
+    a.move_result_object(1)
+    a.if_eqz(1, "active_only")
+    a.check_cast(1, t_idx[cls_list])
+    a.invoke_interface(m_idx[m_list_size], 1)
+    a.move_result(2)
+    a.if_lez(2, "active_only")
     a.invoke_static(m_idx[m_dmg_inst])
     a.move_result_object(2)
     a.invoke_static(m_idx[m_dump_wins], 0, 11, 2)
@@ -640,6 +696,9 @@ def build_tspi_ctrl_dex() -> bytes:
     a.move_result(11)  # ok2
     a.invoke_virtual(m_idx[m_me_rec], 8)
     a.and_int(10, 10, 11)
+    a.if_eqz(10, "tap_ret")
+    a.invoke_static(m_idx[m_rec_action])
+    a.label("tap_ret")
     a.return_int(10)
     insns_tap, _ = a.finalize()
 
@@ -733,6 +792,9 @@ def build_tspi_ctrl_dex() -> bytes:
     a.move_result(15)  # ok2
     a.invoke_virtual(m_idx[m_me_rec], 8)
     a.and_int(14, 14, 15)
+    a.if_eqz(14, "sw_ret")
+    a.invoke_static(m_idx[m_rec_action])
+    a.label("sw_ret")
     a.return_int(14)
     insns_swipe, _ = a.finalize()
 
@@ -771,6 +833,9 @@ def build_tspi_ctrl_dex() -> bytes:
     a.invoke_virtual(m_idx[m_ua_inject], 12, 0, 9)
     a.move_result(11)  # ok2
     a.and_int(10, 10, 11)
+    a.if_eqz(10, "key_ret")
+    a.invoke_static(m_idx[m_rec_action])
+    a.label("key_ret")
     a.return_int(10)
     insns_key, _ = a.finalize()
 
@@ -907,6 +972,9 @@ def build_tspi_ctrl_dex() -> bytes:
     a.sget_object(4, f_idx[f_sys_out])
     a.invoke_virtual(m_idx[m_ps_pln], 4, 8)
     a.invoke_virtual(m_idx[m_ps_flush], 4)
+    a.if_eqz(5, "st_ret_ok")
+    a.invoke_static(m_idx[m_rec_action])
+    a.label("st_ret_ok")
     a.const4(0, 1)
     a.return_int(0)
     a.label("st_fail")
@@ -914,11 +982,14 @@ def build_tspi_ctrl_dex() -> bytes:
     a.return_int(0)
     insns_settext, _ = a.finalize()
 
-    # 13) drainEvents(String nonce) synchronized: v11=nonce
-    # registers=12: v0:v1=now, v2:v3=tmpLong, v4:v5=quiet/age, v6=seq/i, v7=8/lim, v8=sb, v9=out, v10=arr/msg
+    # 13) drainEvents(String nonce) guarded by monitor-enter/exit(sLock)
+    # registers=13: v0:v1=now, v2:v3=tmpLong, v4:v5=quiet/age, v6=seq/i, v7=8/lim, v8=sb, v9=out, v10=arr/msg, v11=lock, v12=nonce
     a = DexMethodAssembler()
     a.invoke_static(m_idx[m_clock_up])
     a.move_result_wide(0)  # v0:v1 = now
+    a.sget_object(11, f_idx[f_s_lock])
+    a.monitor_enter(11)
+    a.label("ev_try_s")
     a.sget_wide(2, f_idx[f_s_last_ms])
     a.const_wide16(4, 0)
     a.cmp_long(6, 2, 4)
@@ -933,7 +1004,7 @@ def build_tspi_ctrl_dex() -> bytes:
     a.invoke_direct(m_idx[m_sb_init], 8)
     a.const_string(7, s_idx["TSPI_EVTS_"])
     a.invoke_virtual(m_idx[m_sb_app_s], 8, 7)
-    a.invoke_virtual(m_idx[m_sb_app_s], 8, 11)
+    a.invoke_virtual(m_idx[m_sb_app_s], 8, 12)
     a.const_string(7, s_idx[" "])
     a.invoke_virtual(m_idx[m_sb_app_s], 8, 7)
     a.invoke_virtual(m_idx[m_sb_app_j], 8, 4, 5)
@@ -985,16 +1056,26 @@ def build_tspi_ctrl_dex() -> bytes:
     a.invoke_direct(m_idx[m_sb_init], 8)
     a.const_string(7, s_idx["TSPI_END_"])
     a.invoke_virtual(m_idx[m_sb_app_s], 8, 7)
-    a.invoke_virtual(m_idx[m_sb_app_s], 8, 11)
+    a.invoke_virtual(m_idx[m_sb_app_s], 8, 12)
     a.invoke_virtual(m_idx[m_sb_tostr], 8)
     a.move_result_object(8)
     a.invoke_virtual(m_idx[m_ps_pln], 9, 8)
     a.invoke_virtual(m_idx[m_ps_flush], 9)
+    a.label("ev_try_e")
+    a.monitor_exit(11)
     a.return_void()
-    insns_drain, _ = a.finalize()
+    a.label("ev_catch")
+    a.move_exception(0)
+    a.monitor_exit(11)
+    a.throw(0)
+    insns_drain, lbl_ev = a.finalize()
 
-    # 14) isQuietSince(int quietMs) synchronized -> int: v7=quietMs
+    # 14) isQuietSince(int quietMs) guarded by monitor-enter/exit(sLock) -> int
+    # registers=9: v0..v6 locals, v7=lock, v8=quietMs
     a = DexMethodAssembler()
+    a.sget_object(7, f_idx[f_s_lock])
+    a.monitor_enter(7)
+    a.label("iq_try_s")
     a.sget_wide(0, f_idx[f_s_last_ms])
     a.const_wide16(2, 0)
     a.cmp_long(4, 0, 2)
@@ -1002,15 +1083,22 @@ def build_tspi_ctrl_dex() -> bytes:
     a.invoke_static(m_idx[m_clock_up])
     a.move_result_wide(2)
     a.sub_long(2, 2, 0)  # since
-    a.int_to_long(4, 7)  # quietMs as long
+    a.int_to_long(4, 8)  # quietMs as long
     a.cmp_long(6, 2, 4)
     a.if_gez(6, "iq_yes")
     a.const4(0, 0)
-    a.return_int(0)
+    a.goto16("iq_unlock")
     a.label("iq_yes")
     a.const4(0, 1)
+    a.label("iq_unlock")
+    a.label("iq_try_e")
+    a.monitor_exit(7)
     a.return_int(0)
-    insns_quiet, _ = a.finalize()
+    a.label("iq_catch")
+    a.move_exception(0)
+    a.monitor_exit(7)
+    a.throw(0)
+    insns_quiet, lbl_iq = a.finalize()
 
     # 15) doWaitQuiet(int quietMs, int timeoutMs, String nonce) -> void: v9=quietMs, v10=timeoutMs, v11=nonce
     a = DexMethodAssembler()
@@ -1114,11 +1202,10 @@ def build_tspi_ctrl_dex() -> bytes:
     a.new_instance(11, t_idx[cls_file])
     a.invoke_direct(m_idx[m_file_init], 11, 3)
 
-    # Connect UiAutomation
+    # Connect UiAutomation inside outer try so HandlerThread is always cleaned up on failure (H2)
+    a.label("try_outer_s")
     a.invoke_static(m_idx[m_connect])
     a.move_result_object(10)  # v10 = ua
-
-    a.label("try_outer_s")
     a.if_nez(9, "daemon_start")
     # One-shot mode
     a.invoke_static(m_idx[m_dump_once], 10, 7, 8, 11)
@@ -1449,6 +1536,7 @@ def build_tspi_ctrl_dex() -> bytes:
         access_flags=ACC_PUBLIC | ACC_FINAL,
         superclass=cls_obj,
         static_fields=[
+            (f_s_lock, ACC_PRIVATE | ACC_STATIC | ACC_FINAL),
             (f_s_ht, ACC_PRIVATE | ACC_STATIC),
             (f_s_ua, ACC_PRIVATE | ACC_STATIC),
             (f_s_last_ms, ACC_PRIVATE | ACC_STATIC),
@@ -1460,9 +1548,34 @@ def build_tspi_ctrl_dex() -> bytes:
             (f_s_thead, ACC_PRIVATE | ACC_STATIC),
         ],
         methods=[
-            EncodedMethodSpec(m_clinit, ACC_STATIC | ACC_CONSTRUCTOR, 2, 0, 0, insns_clinit),
-            EncodedMethodSpec(m_rec_struct, ACC_STATIC | ACC_DECLARED_SYNCHRONIZED, 9, 3, 0, insns_rec_struct),
-            EncodedMethodSpec(m_rec_toast, ACC_STATIC | ACC_DECLARED_SYNCHRONIZED, 10, 4, 2, insns_rec_toast),
+            EncodedMethodSpec(m_clinit, ACC_STATIC | ACC_CONSTRUCTOR, 2, 0, 1, insns_clinit),
+            EncodedMethodSpec(
+                m_rec_struct,
+                ACC_STATIC,
+                10,
+                3,
+                0,
+                insns_rec_struct,
+                tries=[(lbl_rs["rs_try_s"], lbl_rs["rs_try_e"], lbl_rs["rs_catch"])],
+            ),
+            EncodedMethodSpec(
+                m_rec_action,
+                ACC_PRIVATE | ACC_STATIC,
+                4,
+                0,
+                0,
+                insns_rec_action,
+                tries=[(lbl_ra["ra_try_s"], lbl_ra["ra_try_e"], lbl_ra["ra_catch"])],
+            ),
+            EncodedMethodSpec(
+                m_rec_toast,
+                ACC_STATIC,
+                10,
+                4,
+                2,
+                insns_rec_toast,
+                tries=[(lbl_rt["rt_try_s"], lbl_rt["rt_try_e"], lbl_rt["rt_catch"])],
+            ),
             EncodedMethodSpec(
                 m_connect,
                 ACC_PRIVATE | ACC_STATIC,
@@ -1502,8 +1615,24 @@ def build_tspi_ctrl_dex() -> bytes:
             EncodedMethodSpec(m_do_key, ACC_PRIVATE | ACC_STATIC, 16, 4, 9, insns_key),
             EncodedMethodSpec(m_do_shot, ACC_PRIVATE | ACC_STATIC, 14, 4, 4, insns_shot),
             EncodedMethodSpec(m_do_settext, ACC_PRIVATE | ACC_STATIC, 12, 3, 3, insns_settext),
-            EncodedMethodSpec(m_drain_evts, ACC_PRIVATE | ACC_STATIC | ACC_DECLARED_SYNCHRONIZED, 12, 1, 3, insns_drain),
-            EncodedMethodSpec(m_is_quiet, ACC_PRIVATE | ACC_STATIC | ACC_DECLARED_SYNCHRONIZED, 8, 1, 2, insns_quiet),
+            EncodedMethodSpec(
+                m_drain_evts,
+                ACC_PRIVATE | ACC_STATIC,
+                13,
+                1,
+                3,
+                insns_drain,
+                tries=[(lbl_ev["ev_try_s"], lbl_ev["ev_try_e"], lbl_ev["ev_catch"])],
+            ),
+            EncodedMethodSpec(
+                m_is_quiet,
+                ACC_PRIVATE | ACC_STATIC,
+                9,
+                1,
+                2,
+                insns_quiet,
+                tries=[(lbl_iq["iq_try_s"], lbl_iq["iq_try_e"], lbl_iq["iq_catch"])],
+            ),
             EncodedMethodSpec(m_wait_quiet, ACC_PRIVATE | ACC_STATIC, 12, 3, 3, insns_waitq),
             EncodedMethodSpec(m_main, ACC_PUBLIC | ACC_STATIC, 24, 1, 8, insns_main, tries=main_tries),
         ],

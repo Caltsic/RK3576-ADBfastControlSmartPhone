@@ -590,13 +590,10 @@ class PhoneController:
             ss_cfg: ScreenshotConfig | None = None
             if include_screenshot:
                 base_ss = self.config.screenshot
-                ss_cfg = ScreenshotConfig(
+                ss_cfg = replace(
+                    base_ss,
                     max_width=base_ss.max_width if max_width is None else int(max_width),
-                    image_format=base_ss.image_format,
-                    jpeg_quality=base_ss.jpeg_quality,
                     max_inline_bytes=base_ss.max_inline_bytes if max_inline_bytes is None else int(max_inline_bytes),
-                    use_fastcap=base_ss.use_fastcap,
-                    prefer_raw_fallback=base_ss.prefer_raw_fallback,
                 ).validated()
 
             need_ui = ui_mode != "none" and cached_ui is None
@@ -992,6 +989,7 @@ class PhoneController:
                 action_target=action_target,
                 state=live_st,
                 confirm_token=None,
+                allow_callback=False,
             )
         raise StaleElementError(
             f"Active window changed before {action_kind} dispatch: "
@@ -1076,10 +1074,15 @@ class PhoneController:
         t0 = time.perf_counter()
         fu = self._fastui
         kc_int = keycode_to_int(kc)
-        if fu is not None and kc_int is not None and self.config.ui.use_fastui and self.config.ui.fastui_daemon:
+        if (
+            not long_press
+            and fu is not None
+            and kc_int is not None
+            and self.config.ui.use_fastui
+            and self.config.ui.fastui_daemon
+        ):
             try:
-                lp_ms = 650 if long_press else 0
-                if fu.inject_key(kc_int, long_press_ms=lp_ms, cancel_token=cancel_token):
+                if fu.inject_key(kc_int, long_press_ms=0, cancel_token=cancel_token):
                     return round((time.perf_counter() - t0) * 1000.0, 2)
             except TaskCancelledError:
                 raise
@@ -1304,16 +1307,22 @@ class PhoneController:
             fu = self._fastui
             if fu is not None and self.config.ui.use_fastui and self.config.ui.fastui_daemon and fu.supports_v2:
                 t_dt = time.perf_counter()
-                ok1 = fu.inject_tap(px, py, cancel_token=cancel_token)
-                if ok1:
-                    cancellable_sleep(cancel_token, eff_gap / 1000.0)
-                    ok2 = fu.inject_tap(px, py, cancel_token=cancel_token)
-                    if ok2:
-                        dt_elapsed = round((time.perf_counter() - t_dt) * 1000.0, 2)
-                    else:
-                        dt_elapsed = _double_tap(
-                            self.transport, serial, px, py, interval_ms=eff_gap, cancel_token=cancel_token
-                        ).elapsed_ms
+                ok1 = False
+                ok2 = False
+                try:
+                    ok1 = fu.inject_tap(px, py, cancel_token=cancel_token)
+                    if ok1:
+                        cancellable_sleep(cancel_token, eff_gap / 1000.0)
+                        ok2 = fu.inject_tap(px, py, cancel_token=cancel_token)
+                except TaskCancelledError:
+                    raise
+                except Exception:
+                    pass
+                if ok1 and ok2:
+                    dt_elapsed = round((time.perf_counter() - t_dt) * 1000.0, 2)
+                elif ok1:
+                    _tap(self.transport, serial, px, py, cancel_token=cancel_token)
+                    dt_elapsed = round((time.perf_counter() - t_dt) * 1000.0, 2)
                 else:
                     dt_elapsed = _double_tap(
                         self.transport, serial, px, py, interval_ms=eff_gap, cancel_token=cancel_token
@@ -1385,6 +1394,7 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             if direction is not None:
                 w = st.width or self.capabilities(cancel_token=cancel_token).width or 1080
@@ -1417,7 +1427,7 @@ class PhoneController:
                 st,
                 action_kind="swipe",
                 action_target=target_str,
-                check_needed=(confirm_token is not None),
+                check_needed=(confirm_token is not None or (time.monotonic() - st_ts) > 0.08),
                 cancel_token=cancel_token,
             )
 
@@ -1469,6 +1479,7 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             sx1, sy1 = self._resolve_pixel_point(x1, y1, normalized=normalized, state=st, cancel_token=cancel_token)
             sx2, sy2 = self._resolve_pixel_point(x2, y2, normalized=normalized, state=st, cancel_token=cancel_token)
@@ -1489,7 +1500,7 @@ class PhoneController:
                 st,
                 action_kind="drag_and_drop",
                 action_target=f"{sx1},{sy1}->{sx2},{sy2}",
-                check_needed=(confirm_token is not None),
+                check_needed=(confirm_token is not None or (time.monotonic() - st_ts) > 0.08),
                 cancel_token=cancel_token,
             )
 
@@ -1538,6 +1549,7 @@ class PhoneController:
         is_escape = kc.strip().lower() in SAFE_ESCAPE_KEYS
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             guard_ui = self._ui_cache if is_escape else self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
@@ -1551,7 +1563,7 @@ class PhoneController:
                 st,
                 action_kind="key",
                 action_target=kc,
-                check_needed=(confirm_token is not None),
+                check_needed=(not is_escape and (confirm_token is not None or (time.monotonic() - st_ts) > 0.08)),
                 cancel_token=cancel_token,
             )
             before_ui = guard_ui or self._ui_cache
@@ -1591,6 +1603,7 @@ class PhoneController:
         resolved = [resolve_keycode(k) for k in keys]
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
@@ -1604,7 +1617,7 @@ class PhoneController:
                 st,
                 action_kind="key_combo",
                 action_target="+".join(resolved),
-                check_needed=(confirm_token is not None),
+                check_needed=(confirm_token is not None or (time.monotonic() - st_ts) > 0.08),
                 cancel_token=cancel_token,
             )
             before_ui = guard_ui or self._ui_cache
@@ -1720,6 +1733,7 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             caps = self.capabilities(cancel_token=cancel_token)
 
@@ -1761,7 +1775,7 @@ class PhoneController:
                 st,
                 action_kind="input_text",
                 action_target=f"{target_summary}:len={len(text)}{submit_tag}",
-                check_needed=(confirm_token is not None),
+                check_needed=(confirm_token is not None or (time.monotonic() - st_ts) > 0.08),
                 cancel_token=cancel_token,
             )
 
@@ -1771,11 +1785,19 @@ class PhoneController:
                 self._fast_tap_locked(serial, px, py, cancel_token=cancel_token)
                 cancellable_sleep(cancel_token, 0.12)
 
-            # Hybrid zero-clipboard `ACTION_SET_TEXT` fast-path (self-verified via live readback)
+            # Hybrid zero-clipboard `ACTION_SET_TEXT` fast-path (self-verified via live readback).
+            # Exclude password fields and FLAG_SECURE screens where readback is masked/unverifiable.
+            is_pwd_or_secure = bool(
+                st.flag_secure
+                or (target_el is not None and target_el.password)
+                or (guard_ui is not None and guard_ui.has_password_field())
+            )
             res: InputResult | None = None
+            fallback_clear_first = clear_first
             can_try_set_text = (
                 strategy == "auto"
                 and bool(text)
+                and not is_pwd_or_secure
                 and (clear_first or (target_el is not None and not target_el.text))
                 and self._fastui is not None
                 and self.config.ui.use_fastui
@@ -1792,10 +1814,8 @@ class PhoneController:
                     st_out = None
                 if st_out is not None:
                     st_ok, readback = st_out
-                    is_pwd_target = bool(target_el and target_el.password)
-                    # Self-verify: require exact readback match (or masked non-empty readback on password field)
-                    verified = st_ok and (readback == text or (is_pwd_target and len(readback) == len(text)))
-                    if verified:
+                    # Self-verify: require exact unmasked readback match
+                    if st_ok and readback == text:
                         if submit:
                             self._fast_key_locked(serial, "KEYCODE_ENTER", cancel_token=cancel_token)
                         res = InputResult(
@@ -1805,6 +1825,10 @@ class PhoneController:
                             cleared_first=clear_first,
                             elapsed_ms=round((time.perf_counter() - t_in) * 1000.0, 2),
                         )
+                    elif st_ok and readback:
+                        # ACTION_SET_TEXT partially mutated the widget; force clear before fallback
+                        # so clipboard/ADB fallback never appends duplicate text onto partial output.
+                        fallback_clear_first = True
 
             if res is None:
                 res = _input_text(
@@ -1814,7 +1838,7 @@ class PhoneController:
                     strategy=strategy,
                     capabilities=caps,
                     state=st,
-                    clear_first=clear_first,
+                    clear_first=fallback_clear_first,
                     submit=submit,
                     clear_clipboard_after=clear_clipboard_after,
                     restore_clipboard=restore_clipboard,

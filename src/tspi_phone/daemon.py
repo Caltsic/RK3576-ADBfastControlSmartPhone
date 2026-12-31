@@ -28,18 +28,40 @@ from .config import (
 from .controller import PhoneController
 from .exceptions import (
     AdbTransportError,
+    DeviceAmbiguousError,
+    DeviceLockedError,
+    DeviceNotFoundError,
     ElementNotFoundError,
+    EmulatorBlockedError,
     GuardBlockedError,
+    LockTimeoutError,
+    PermissionMonitorError,
     PhoneError,
     StaleElementError,
+    TaskCancelledError,
 )
 from .fastpath import FastPathRouter
 from .guard import ActionGuard
 
 MAX_REQUEST_BYTES = 1 * 1024 * 1024      # 1 MiB cap against unbounded request memory
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024    # 16 MiB cap for base64/UI payloads
-REQUEST_RECV_TIMEOUT_SEC = 5.0
+REQUEST_RECV_TIMEOUT_SEC = 2.0
+MAX_SESSION_AUTO_TEMPS = 64
 DEFAULT_DAEMON_IDLE_TIMEOUT_SEC = DEFAULT_MCP_IDLE_TIMEOUT_SEC
+
+_ERROR_CODE_MAP: dict[str, type[PhoneError]] = {
+    EmulatorBlockedError.code: EmulatorBlockedError,
+    DeviceNotFoundError.code: DeviceNotFoundError,
+    DeviceAmbiguousError.code: DeviceAmbiguousError,
+    DeviceLockedError.code: DeviceLockedError,
+    AdbTransportError.code: AdbTransportError,
+    "adb_error": AdbTransportError,
+    PermissionMonitorError.code: PermissionMonitorError,
+    TaskCancelledError.code: TaskCancelledError,
+    ElementNotFoundError.code: ElementNotFoundError,
+    StaleElementError.code: StaleElementError,
+    LockTimeoutError.code: LockTimeoutError,
+}
 
 
 def resolve_socket_path(custom_path: str | Path | None = None, *, runtime_dir: str | None = None) -> str:
@@ -49,10 +71,20 @@ def resolve_socket_path(custom_path: str | Path | None = None, *, runtime_dir: s
     return str(get_runtime_dir(runtime_dir) / "daemon.sock")
 
 
-def _recv_line_bounded(sock: socket.socket, max_bytes: int) -> bytes:
-    """Receive one newline-terminated UTF-8 frame with strict upper byte bound."""
+def _recv_line_bounded(
+    sock: socket.socket,
+    max_bytes: int,
+    *,
+    deadline: float | None = None,
+) -> bytes:
+    """Receive one newline-terminated UTF-8 frame with strict upper byte bound and total deadline."""
     buf = bytearray()
     while True:
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise socket.timeout("Timed out waiting for complete daemon frame")
+            sock.settimeout(rem)
         chunk = sock.recv(min(65536, max_bytes - len(buf) + 1))
         if not chunk:
             break
@@ -126,7 +158,7 @@ class PhoneDaemon:
         self._last_activity: float = 0.0
         self._stop_evt = threading.Event()
         self._sock: socket.socket | None = None
-        self._session_auto_temps: set[str] = set()
+        self._session_auto_temps: list[str] = []
         self._requests_served: int = 0
 
     def _ensure_ctrl_locked(self) -> PhoneController:
@@ -137,6 +169,19 @@ class PhoneDaemon:
         self._last_activity = time.monotonic()
         return self._ctrl
 
+    def _prune_session_temps_locked(self) -> None:
+        kept: list[str] = []
+        for path_str in self._session_auto_temps:
+            if Path(path_str).exists():
+                kept.append(path_str)
+        while len(kept) > MAX_SESSION_AUTO_TEMPS:
+            old = kept.pop(0)
+            try:
+                Path(old).unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._session_auto_temps = kept
+
     def _close_ctrl_locked(self, *, preserve_auto_temps: bool) -> bool:
         ctrl = self._ctrl
         self._ctrl = None
@@ -144,13 +189,22 @@ class PhoneDaemon:
         if ctrl is None:
             return False
         if preserve_auto_temps:
-            # Keep auto-temp paths readable by clients until daemon exits
+            # Keep auto-temp paths readable by clients until daemon exits (normalized str paths, bounded)
             tracked = getattr(ctrl, "_auto_temp_files", None)
             if isinstance(tracked, list) and tracked:
-                self._session_auto_temps.update(tracked)
+                for item in tracked:
+                    p_str = str(item)
+                    if p_str not in self._session_auto_temps:
+                        self._session_auto_temps.append(p_str)
                 tracked.clear()
+            self._prune_session_temps_locked()
         try:
-            ctrl.close()
+            ctrl.close(remove_auto_temps=not preserve_auto_temps)
+        except TypeError:
+            try:
+                ctrl.close()
+            except Exception:
+                pass
         except Exception:
             pass
         return True
@@ -347,17 +401,32 @@ class PhoneDaemon:
         _probe_existing_socket(sock_path)
 
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask: int | None = None
         try:
-            srv.bind(self.socket_path)
+            if os.name == "posix":
+                old_umask = os.umask(0o177)
             try:
+                srv.bind(self.socket_path)
+            finally:
+                if old_umask is not None:
+                    os.umask(old_umask)
+            if os.name == "posix":
                 os.chmod(self.socket_path, 0o600)
-            except OSError:
-                pass
+            else:
+                try:
+                    os.chmod(self.socket_path, 0o600)
+                except OSError:
+                    pass
             srv.listen(8)
             srv.settimeout(0.5)
             self._sock = srv
         except BaseException:
             srv.close()
+            if sock_path.exists():
+                try:
+                    sock_path.unlink()
+                except OSError:
+                    pass
             raise
 
         def _on_signal(_signum: int, _frame: Any) -> None:
@@ -386,8 +455,8 @@ class PhoneDaemon:
 
                 with conn:
                     try:
-                        conn.settimeout(REQUEST_RECV_TIMEOUT_SEC)
-                        raw_bytes = _recv_line_bounded(conn, MAX_REQUEST_BYTES)
+                        req_deadline = time.monotonic() + REQUEST_RECV_TIMEOUT_SEC
+                        raw_bytes = _recv_line_bounded(conn, MAX_REQUEST_BYTES, deadline=req_deadline)
                         raw = raw_bytes.decode("utf-8").strip()
                         if not raw:
                             continue
@@ -446,13 +515,17 @@ class PhoneDaemonClient:
     ) -> Any:
         if not hasattr(socket, "AF_UNIX"):
             raise AdbTransportError("Unix domain sockets are not supported on this platform")
+        eff_timeout = self.timeout_sec if timeout_sec is None else float(timeout_sec)
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
+            raise ValueError(f"timeout_sec must be a finite positive number, got {timeout_sec!r}")
+        deadline = time.monotonic() + eff_timeout
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout_sec or self.timeout_sec)
+        sock.settimeout(eff_timeout)
         try:
             sock.connect(self.socket_path)
             payload = json.dumps({"method": method, "params": params or {}}, ensure_ascii=False) + "\n"
             sock.sendall(payload.encode("utf-8"))
-            raw_bytes = _recv_line_bounded(sock, MAX_RESPONSE_BYTES)
+            raw_bytes = _recv_line_bounded(sock, MAX_RESPONSE_BYTES, deadline=deadline)
             if not raw_bytes:
                 raise AdbTransportError("tspi-phone daemon closed connection without a response")
             data = json.loads(raw_bytes.decode("utf-8"))
@@ -472,11 +545,8 @@ class PhoneDaemonClient:
                 conf = {k: v for k, v in data.items() if k not in ("ok", "error", "message")}
                 raise GuardBlockedError(msg, confirmation=conf)
             det = data.get("details") if isinstance(data.get("details"), dict) else None
-            if err == "stale_element":
-                raise StaleElementError(msg, details=det)
-            if err == "element_not_found":
-                raise ElementNotFoundError(msg, details=det)
-            if err == "adb_error":
-                raise AdbTransportError(msg, details=det)
+            exc_cls = _ERROR_CODE_MAP.get(err)
+            if exc_cls is not None:
+                raise exc_cls(msg, details=det)
             raise PhoneError(msg, code=err, details=det)
         return data.get("result")

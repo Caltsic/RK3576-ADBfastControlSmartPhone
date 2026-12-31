@@ -1079,15 +1079,22 @@ def _parse_uiautomator_xml_full(
             if "UNKNOWN" in wtype and not active and not focused:
                 continue
             windows_summary.append(w_meta)
+            before_cands = len(candidates)
             for hier in win_el.findall("hierarchy"):
                 for top in hier:
                     if top.tag == "node":
                         _walk(top)
+            emitted_in_win = len(candidates) - before_cands
             # Register opaque/interactive higher-layer windows as Z-order occluders for lower layers
+            # (require visible nodes emitted for TYPE_SYSTEM so transparent/empty overlays never blank out app UI)
             if wb is not None and warea > 0:
                 is_occluder = (
                     wtype in ("TYPE_APPLICATION", "TYPE_INPUT_METHOD")
-                    or (wtype == "TYPE_SYSTEM" and (active or focused or (root_area > 0 and warea >= int(root_area * 0.25))))
+                    or (
+                        wtype == "TYPE_SYSTEM"
+                        and emitted_in_win > 0
+                        and (active or focused or (root_area > 0 and warea >= int(root_area * 0.25)))
+                    )
                 )
                 if is_occluder:
                     occluding_rects.append(wb)

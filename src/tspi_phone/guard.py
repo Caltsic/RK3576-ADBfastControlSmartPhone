@@ -709,6 +709,7 @@ class ActionGuard:
         swipe_span_px: float | None = None,
         binding_extra: str = "",
         confirm_token: str | None = None,
+        allow_callback: bool = True,
     ) -> GuardDecision:
         """Evaluate guard policy; raise `GuardBlockedError` with single-use `confirm_token` if blocked."""
         risk, reasons = self.assess_risk(
@@ -752,7 +753,7 @@ class ActionGuard:
             )
 
         # Check optional synchronous human confirmation callback (Stage-2 voice/UI hook)
-        cb = self._confirm_callback
+        cb = self._confirm_callback if allow_callback else None
         if cb is not None:
             pending = GuardDecision(
                 allowed=False,

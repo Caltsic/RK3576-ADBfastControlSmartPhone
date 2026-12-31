@@ -49,6 +49,17 @@ __all__ = [
 ]
 
 
+_V2_FATAL_LINKAGE_TOKENS: tuple[str, ...] = (
+    "NoSuchMethodError",
+    "NoSuchFieldError",
+    "ClassNotFoundException",
+    "NoClassDefFoundError",
+    "VerifyError",
+    "LinkageError",
+    "UnsatisfiedLinkError",
+)
+
+
 def build_fastui_dex() -> bytes:
     """Assemble the standalone `TspiFastUi` v2 / `TspiCtrl` DEX 035 binary purely in Python stdlib."""
     return build_tspi_ctrl_dex()
@@ -444,8 +455,11 @@ class FastUiSession:
             if not self.daemon_active:
                 if not auto_start:
                     return None
-                ok, fresh_start, _err = self._ensure_daemon_running_locked(deadline=deadline, cancel_token=cancel_token)
+                ok, fresh_start, err_txt = self._ensure_daemon_running_locked(deadline=deadline, cancel_token=cancel_token)
                 if not ok:
+                    if err_txt != "__UNSUPPORTED__":
+                        is_fatal = any(tok in err_txt for tok in _V2_FATAL_LINKAGE_TOKENS)
+                        self._mark_failed_locked(permanent=is_fatal)
                     return None
             else:
                 fresh_start = False

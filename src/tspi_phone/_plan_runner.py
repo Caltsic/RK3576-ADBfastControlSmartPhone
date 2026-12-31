@@ -174,7 +174,7 @@ def finalize_plan_result(
             )
             out["state"] = obs.state.as_dict()
             if obs.toasts:
-                out["toasts"] = obs.toasts
+                out["toasts"] = list(obs.toasts)
             if obs.ui is not None:
                 out["observation"] = compute_ui_diff(
                     before_ui,

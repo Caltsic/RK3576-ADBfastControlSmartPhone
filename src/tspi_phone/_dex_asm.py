@@ -230,7 +230,15 @@ class DexMethodAssembler:
         assert 0 <= dst <= 255 and 0 <= str_idx <= 0xFFFF
         self.emit(0x1A | (dst << 8), str_idx)
 
-    # --- Objects, arrays & casts ---
+    # --- Objects, arrays, monitors & casts ---
+    def monitor_enter(self, reg: int) -> None:
+        assert 0 <= reg <= 255
+        self.emit(0x1D | (reg << 8))
+
+    def monitor_exit(self, reg: int) -> None:
+        assert 0 <= reg <= 255
+        self.emit(0x1E | (reg << 8))
+
     def check_cast(self, reg: int, type_idx: int) -> None:
         assert 0 <= reg <= 255 and 0 <= type_idx <= 0xFFFF
         self.emit(0x1F | (reg << 8), type_idx)
