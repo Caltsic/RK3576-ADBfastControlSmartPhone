@@ -645,6 +645,7 @@ def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeSt
 
     has_client_section = False
     in_client_section = False
+    in_service_section = False
     in_editor_info = False
 
     for line in raw_output.splitlines():
@@ -655,6 +656,7 @@ def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeSt
             # Discard stale history lines emitted earlier in `dumpsys input_method`
             has_client_section = True
             in_client_section = True
+            in_service_section = False
             in_editor_info = False
             field_focused = False
             input_type = None
@@ -663,23 +665,29 @@ def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeSt
             continue
         if s.startswith("Input method service state"):
             in_client_section = False
+            in_service_section = True
             in_editor_info = False
             continue
 
-        if (
-            "mInputShown=true" in s
-            or "isInputViewShown=true" in s
-            or ("mDecorViewVisible=true" in s and "mWindowVisible=true" in s)
-        ):
+        if in_service_section:
+            if "mDecorViewVisible=true" in s and "mWindowVisible=true" in s:
+                ime_visible = True
+            elif "mDecorViewVisible=false" in s or "mWindowVisible=false" in s:
+                ime_visible = False
+        elif "mInputShown=true" in s or "isInputViewShown=true" in s:
             ime_visible = True
-        if not focused_window:
-            fm = _IME_FOCUSED_RE.search(s)
-            if fm:
-                focused_window = fm.group(1).strip()
+
+        fm = _IME_FOCUSED_RE.search(s)
+        if fm:
+            focused_window = fm.group(1).strip()
 
         if in_client_section and s.startswith("mCurrentEditorInfo"):
-            in_editor_info = not s.endswith("null")
-            continue
+            if s.endswith("null"):
+                in_editor_info = False
+                continue
+            in_editor_info = True
+            if s.endswith(":"):
+                continue
 
         # Parse served view & EditorInfo (prefer live client section; fallback to flat snippet if no header)
         if in_client_section or not has_client_section:
@@ -859,7 +867,12 @@ def parse_app_functions_output(
 
     if package is not None:
         pkg_clean = package.strip()
-        funcs = [f for f in funcs if f.get("package") == pkg_clean]
+        funcs = [
+            f
+            for f in funcs
+            if f.get("package") == pkg_clean
+            or (not f.get("package") and str(f.get("id", "")).startswith(pkg_clean + "."))
+        ]
 
     return {
         "supported": True,

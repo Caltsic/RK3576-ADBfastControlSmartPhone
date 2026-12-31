@@ -86,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_roi = sub.add_parser("observe-roi", parents=[json_parent], help="Capture native-resolution normalized ROI crop & zoom (<=96KiB)")
     sp_roi.add_argument("--roi", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"), required=True)
     sp_roi.add_argument("-o", "--output", default=None, help="Output file path")
-    sp_roi.add_argument("--max-width", type=int, default=DEFAULT_SCREENSHOT_MAX_WIDTH)
+    sp_roi.add_argument("--max-width", type=int, default=None, help="Output crop width cap in px (default 1080; 0 for unscaled)")
     sp_roi.add_argument("--som", dest="annotate_som", action="store_true", help="Draw crop-local #ref Set-of-Mark boxes")
 
     # screenshot
@@ -285,8 +285,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _make_config(ns: argparse.Namespace) -> PhoneConfig:
     no_fastcap = bool(getattr(ns, "no_fastcap", False))
+    raw_mw = getattr(ns, "max_width", None)
     ss_cfg = ScreenshotConfig(
-        max_width=getattr(ns, "max_width", DEFAULT_SCREENSHOT_MAX_WIDTH),
+        max_width=DEFAULT_SCREENSHOT_MAX_WIDTH if raw_mw is None else raw_mw,
         image_format=getattr(ns, "image_format", "jpeg"),
         jpeg_quality=getattr(ns, "quality", DEFAULT_SCREENSHOT_JPEG_QUALITY),
         use_fastcap=not no_fastcap,

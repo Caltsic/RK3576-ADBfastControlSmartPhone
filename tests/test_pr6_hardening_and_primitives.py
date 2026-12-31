@@ -1904,10 +1904,71 @@ def test_real_android16_ime_app_functions_and_roi_sharpness(tmp_path: Path) -> N
     parsed_pkg = parse_app_functions_output(a16_af_dump, package="com.coloros.alarmclock")
     assert parsed_pkg["count"] == 1 and parsed_pkg["functions"][0]["id"] == "com.coloros.alarmclock.AlarmFunction#createAlarm"
 
-    # 3) observe_roi preserves native sharpness up to 1080px instead of shrinking back to 540px
+    # 3) observe_roi preserves native sharpness up to 1080px across SDK, MCP, and CLI (not shrunk back to 540px)
+    from tspi_phone.cli import _make_config, build_parser
+
     tr_sharp = _ScriptedTransport(["<hierarchy rotation='0'><node text='清晰' bounds='[100,100][400,200]' class='android.widget.Button' clickable='true' /></hierarchy>"])
     tr_sharp.png_bytes = _make_png(1264, 2780)
     with _make_ctrl(tr_sharp, tmp_path) as phone_s:
         roi_out = phone_s.observe_roi([0.0, 0.0, 1.0, 0.5], include_base64=True)
         assert roi_out["screenshot"]["width"] == 1080
         assert roi_out["screenshot"]["inline_bytes"] <= 65_536
+
+    cfg_mcp_roi = PhoneConfig(
+        serial="3B157Q00CAX00000",
+        runtime_dir=str(tmp_path),
+        screenshot=ScreenshotConfig(use_fastcap=False, prefer_raw_fallback=False, max_inline_bytes=65_536),
+        ui=UiBudgetConfig(use_fastui=False),
+    )
+    sess_roi = MCPPhoneSession(cfg_mcp_roi, controller_factory=lambda c, g: PhoneController(c, transport=tr_sharp, guard=g))
+    try:
+        r_mcp_roi = handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": {"name": "phone_observe_roi", "arguments": {"roi": [0.0, 0.0, 1.0, 0.5], "return_image": False}},
+            },
+            sess_roi,
+        )
+        assert r_mcp_roi is not None and r_mcp_roi["result"].get("isError") is not True
+        meta_mcp_roi = json.loads(r_mcp_roi["result"]["content"][0]["text"])
+        assert meta_mcp_roi["screenshot"]["width"] == 1080
+    finally:
+        sess_roi.close()
+
+    ns_roi = build_parser().parse_args(["observe-roi", "--roi", "0", "0", "1", "0.5"])
+    assert ns_roi.max_width is None
+    assert _make_config(ns_roi).screenshot.max_width == 540
+
+    # 4) R5-M1 / R2C-M2 / R5-L1: stale historical mInputShown=true & old mCurFocusedWindow overridden by live service/window;
+    #    single-line mCurrentEditorInfo=... parsed; bare cmd app_function output survives package filter.
+    stale_then_closed = (
+        "      mInputShown=true\n"
+        "      mCurFocusedWindow=Window{1 u0 com.old.app/com.old.app.OldAct}\n"
+        "      mCurFocusedWindow=Window{2 u0 com.android.launcher/com.android.launcher.Launcher}\n"
+        "Input method client state for android.view.inputmethod.InputMethodManager@1d02ae2:\n"
+        "  mServedView=com.android.internal.policy.DecorView{b2b70be}[Launcher]\n"
+        "  mCurrentEditorInfo=EditorInfo{inputType=0x0 imeOptions=0x0}\n"
+        "Input method service state for com.sohu.inputmethod.sogouoem.SogouIME@4ebdb47:\n"
+        "  mDecorViewVisible=false mDecorViewWasVisible=true mWindowVisible=false\n"
+    )
+    st_override = parse_ime_state_output(stale_then_closed)
+    assert st_override.ime_visible is False
+    assert st_override.field_focused is False
+    assert st_override.focused_window == "com.android.launcher/com.android.launcher.Launcher"
+
+    single_line_pwd = (
+        "Input method client state for android.view.inputmethod.InputMethodManager@1:\n"
+        "  mServedView=android.widget.EditText{99}\n"
+        "  mCurrentEditorInfo=EditorInfo{inputType=0x81 imeOptions=0x6 packageName=com.bank.app}\n"
+        "Input method service state for ime:\n"
+        "  mDecorViewVisible=true mWindowVisible=true\n"
+    )
+    st_pwd = parse_ime_state_output(single_line_pwd)
+    assert st_pwd.ime_visible is True and st_pwd.field_focused is True
+    assert st_pwd.is_password_input is True and st_pwd.ime_action == "done" and st_pwd.focused_window == "com.bank.app"
+
+    bare_cmd_af = parse_app_functions_output("com.foo.MyFunc#run\ncom.bar.Other#go\n", package="com.foo")
+    assert bare_cmd_af["supported"] is True and bare_cmd_af["count"] == 1
+    assert bare_cmd_af["functions"][0]["id"] == "com.foo.MyFunc#run"

@@ -99,7 +99,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "Normalized crop box [x1, y1, x2, y2] in [0.0, 1.0] with span >= 0.05.",
                 },
                 "output_path": {"type": "string", "description": "Optional save path for cropped image."},
-                "max_width": {"type": "integer", "description": "Output crop width cap in px (default 540)."},
+                "max_width": {"type": "integer", "description": "Output crop width cap in px (default 1080; 0 for unscaled native crop)."},
                 "return_image": {"type": "boolean", "description": "Include MCP inline image block (default true; false for agy read_file)."},
                 "max_inline_bytes": {"type": "integer", "description": "Inline JPEG byte cap (default 98304)."},
                 "annotate_som": {"type": "boolean", "description": "Draw crop-local #ref Set-of-Mark boxes (default false)."},
@@ -836,11 +836,11 @@ class MCPPhoneSession:
             if not isinstance(raw_roi, list) or len(raw_roi) != 4:
                 raise ValueError("phone_observe_roi requires 'roi' as a 4-number array [x1, y1, x2, y2]")
             out_path = _opt_str(args, "output_path", None)
-            max_width = _opt_int(args, "max_width", DEFAULT_SCREENSHOT_MAX_WIDTH)
+            max_width = _opt_int(args, "max_width", None)
             return_image = _opt_bool(args, "return_image", True)
             max_inline_bytes = _opt_int(args, "max_inline_bytes", DEFAULT_MAX_INLINE_BYTES)
             annotate_som = _opt_bool(args, "annotate_som", False)
-            assert max_width is not None and max_inline_bytes is not None
+            assert max_inline_bytes is not None
 
             res = ctrl.observe_roi(
                 raw_roi,
