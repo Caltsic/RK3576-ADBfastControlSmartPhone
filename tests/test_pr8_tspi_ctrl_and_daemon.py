@@ -1,10 +1,10 @@
-"""Unit tests for PR #8: TspiCtrl v2 DEX 035, multi-window Z-order occlusion, Toasts, TOCTOU, and PhoneDaemon."""
+"""Unit tests for PR #8 TspiCtrl v2 DEX 035, multi-window Z-order occlusion, Toasts, TOCTOU (PhoneDaemon removed in PR #10)."""
 
 from __future__ import annotations
 
 import base64
+import importlib
 import io
-import json
 import socket
 import struct
 import threading
@@ -14,31 +14,14 @@ from typing import Any
 
 import pytest
 
-from tspi_phone.cli import main as cli_main
-from tspi_phone.config import PhoneConfig, ScreenshotConfig, UiBudgetConfig
+import tspi_phone
+from tspi_phone.cli import build_parser
+from tspi_phone.config import PACKAGE_VERSION, PhoneConfig, ScreenshotConfig, UiBudgetConfig
 from tspi_phone.controller import PhoneController
-from tspi_phone.daemon import (
-    _ERROR_CODE_MAP,
-    PhoneDaemon,
-    PhoneDaemonClient,
-    _probe_existing_socket,
-    _recv_line_bounded,
-    _reject_nonfinite_json,
-    _unlink_if_same_socket,
-)
 from tspi_phone.exceptions import (
     AdbTransportError,
-    DeviceAmbiguousError,
-    DeviceLockedError,
-    DeviceNotFoundError,
-    ElementNotFoundError,
-    EmulatorBlockedError,
     GuardBlockedError,
-    LockTimeoutError,
-    PermissionMonitorError,
-    PhoneError,
     StaleElementError,
-    TaskCancelledError,
 )
 from tspi_phone.fastui_dex import DEX_MAGIC_035, ENDIAN_CONSTANT, FastUiSession, build_fastui_dex
 from tspi_phone.guard import ActionGuard
@@ -468,76 +451,26 @@ def test_toctou_benign_window_jump_raises_stale_element(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Shared Unix-Socket PhoneDaemon + PhoneDaemonClient + CLI
+# 5. PR #10 Convergence: PhoneDaemon Removal & v0.2.0 Version Sync
 # ---------------------------------------------------------------------------
 
 
-def test_phone_daemon_rpc_guard_idle_release_and_nonfinite_rejection(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(ValueError):
-        _reject_nonfinite_json("NaN")
-
-    # CLI invalid idle timeout emits clean JSON error
-    rc = cli_main(["daemon", "start", "--idle-timeout", "nan", "--json"])
-    out = json.loads(capsys.readouterr().out)
-    assert rc == 1 and out["ok"] is False and out["error"] == "invalid_argument"
-
-    fake = _FakeTspiCtrlV2Server()
-    try:
-        tr = _V2MockTransport(fake.port)
-        cfg = PhoneConfig(
-            serial="3B157Q00CAX00000",
-            runtime_dir=str(tmp_path / "dm_rt"),
-            cache_dir=str(tmp_path / "cache"),
-            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
-            screenshot=ScreenshotConfig(use_tspi_ctrl_shot=True, use_fastcap=False),
-        )
-        sock_path = tmp_path / "d.sock"
-        daemon = PhoneDaemon(
-            cfg,
-            socket_path=sock_path,
-            idle_timeout_sec=1.0,
-            controller_factory=lambda c, g: PhoneController(c, transport=tr, guard=g),
-        )
-
-        # Direct in-process handle_request checks (always runs even if platform lacks AF_UNIX)
-        st0 = daemon.handle_request({"method": "status"})
-        assert st0["ok"] is True and st0["result"]["controller_open"] is False
-        bad_ct = daemon.handle_request({"method": "tap", "params": {"x": 10, "y": 10, "cancel_token": "x"}})
-        assert bad_ct["ok"] is False and bad_ct["error"] == "invalid_argument"
-
-        if hasattr(socket, "AF_UNIX"):
-            th = threading.Thread(target=daemon.serve_forever, daemon=True)
-            th.start()
-            client = PhoneDaemonClient(sock_path, timeout_sec=10.0)
-            for _ in range(40):
-                if client.is_available():
-                    break
-                time.sleep(0.05)
-            assert client.is_available()
-
-            obs = client.call("observe", {"include_screenshot": False})
-            assert obs["state"]["package"] == "com.example.shop"
-            assert obs["ui"]["source"] == "fastui"
-            st_open = client.call("status")
-            assert st_open["controller_open"] is True and st_open["requests_served"] == 1
-
-            # Explicit sleep releases PhoneController immediately while keeping daemon alive
-            sl = client.call("sleep")
-            assert sl["was_open"] is True and sl["controller_open"] is False
-            assert client.call("status")["controller_open"] is False
-
-            # Clean shutdown unlinks socket and stops server
-            sd = client.call("shutdown")
-            assert sd["shutting_down"] is True
-            th.join(timeout=3.0)
-            assert not th.is_alive()
-            assert not sock_path.exists()
-    finally:
-        fake.close()
+def test_phone_daemon_removed_and_version_bumped() -> None:
+    """PR #10 removed half-wired PhoneDaemon / CLI daemon subcommand and bumped version to 0.2.0."""
+    assert PACKAGE_VERSION == "0.2.0"
+    assert tspi_phone.__version__ == "0.2.0"
+    for sym in ("PhoneDaemon", "PhoneDaemonClient", "resolve_socket_path"):
+        assert not hasattr(tspi_phone, sym)
+        assert sym not in tspi_phone.__all__
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("tspi_phone.daemon")
+    with pytest.raises(SystemExit) as exc_info:
+        build_parser().parse_args(["daemon", "status"])
+    assert exc_info.value.code == 2
 
 
 # ---------------------------------------------------------------------------
-# 6. Stage-1 Adversarial Audit Regressions (H1-H6, M1-M5, L1-L4)
+# 6. Stage-1 Adversarial Audit Regressions (H1-H5, M1-M2, M5, L1-L4)
 # ---------------------------------------------------------------------------
 
 
@@ -712,116 +645,6 @@ def test_h5_set_text_excludes_password_and_clears_on_partial_readback_mismatch(
         fake.close()
 
 
-def test_h6_m3_m4_daemon_auto_temp_cleanup_slowloris_deadline_and_error_mapping(tmp_path: Path) -> None:
-    """[H6][M3][M4] Daemon cleans both preserved & active auto-temps on shutdown, bounds Slowloris, maps all errors."""
-    # [M4] Complete PhoneError subclass mapping + timeout_sec=0 rejection
-    for cls in (
-        EmulatorBlockedError,
-        DeviceNotFoundError,
-        DeviceAmbiguousError,
-        DeviceLockedError,
-        AdbTransportError,
-        PermissionMonitorError,
-        TaskCancelledError,
-        ElementNotFoundError,
-        StaleElementError,
-        LockTimeoutError,
-    ):
-        assert _ERROR_CODE_MAP[cls.code] is cls
-
-    client_bad = PhoneDaemonClient(tmp_path / "unused.sock", timeout_sec=5.0)
-    if hasattr(socket, "AF_UNIX"):
-        with pytest.raises(ValueError, match="timeout_sec"):
-            client_bad.call("ping", timeout_sec=0.0)
-        with pytest.raises(ValueError, match="timeout_sec"):
-            client_bad.call("ping", timeout_sec=True)  # type: ignore[arg-type]
-
-    # [M6] Failed srv.bind() (e.g. concurrent EADDRINUSE race) MUST NOT unlink peer daemon's socket
-    if hasattr(socket, "AF_UNIX"):
-        peer_sock = tmp_path / "peer_live.sock"
-        peer_sock.write_bytes(b"live-peer-placeholder")
-        d_race = PhoneDaemon(
-            PhoneConfig(serial="3B157Q00CAX00000", runtime_dir=str(tmp_path / "m6_rt"), cache_dir=str(tmp_path / "m6_c")),
-            socket_path=peer_sock,
-            idle_timeout_sec=5.0,
-        )
-        import tspi_phone.daemon as daemon_mod
-
-        orig_probe = daemon_mod._probe_existing_socket
-        try:
-            # Simulate peer binding between _probe_existing_socket() and srv.bind()
-            daemon_mod._probe_existing_socket = lambda _p: None  # type: ignore[assignment]
-            with pytest.raises(OSError):
-                d_race.serve_forever()
-            assert peer_sock.exists(), "M6 regression: failed bind unlinked concurrent peer socket!"
-        finally:
-            daemon_mod._probe_existing_socket = orig_probe  # type: ignore[assignment]
-
-    # [M3] _recv_line_bounded enforces total monotonic deadline against Slowloris drip
-    s_srv, s_cli = socket.socketpair()
-    try:
-        stop_drip = threading.Event()
-
-        def _drip() -> None:
-            while not stop_drip.is_set():
-                try:
-                    s_cli.sendall(b"a")
-                except OSError:
-                    break
-                time.sleep(0.04)
-
-        t_drip = threading.Thread(target=_drip, daemon=True)
-        t_drip.start()
-        t0 = time.monotonic()
-        with pytest.raises(socket.timeout):
-            _recv_line_bounded(s_srv, 1024, deadline=t0 + 0.16)
-        elapsed = time.monotonic() - t0
-        assert elapsed < 0.6
-        stop_drip.set()
-        t_drip.join(timeout=1.0)
-    finally:
-        s_srv.close()
-        s_cli.close()
-
-    # [H6] Preserved (sleep) AND active controller auto-temps are BOTH unlinked on shutdown
-    fake = _FakeTspiCtrlV2Server()
-    try:
-        tr = _V2MockTransport(fake.port)
-        cfg = PhoneConfig(
-            serial="3B157Q00CAX00000",
-            runtime_dir=str(tmp_path / "h6_rt"),
-            cache_dir=str(tmp_path / "h6_cache"),
-            ui=UiBudgetConfig(use_fastui=False),
-        )
-        daemon = PhoneDaemon(
-            cfg,
-            socket_path=tmp_path / "h6.sock",
-            idle_timeout_sec=5.0,
-            controller_factory=lambda c, g: PhoneController(c, transport=tr, guard=g),
-        )
-        shot1 = tmp_path / "auto_shot_1.jpg"
-        shot2 = tmp_path / "auto_shot_2.jpg"
-        shot1.write_bytes(b"jpg1")
-        shot2.write_bytes(b"jpg2")
-
-        # Open controller via state, register shot1, then sleep -> shot1 MUST survive while daemon is alive
-        assert daemon.handle_request({"method": "state"})["ok"] is True
-        assert daemon._ctrl is not None
-        daemon._ctrl._track_auto_temp(str(shot1))
-        assert daemon.handle_request({"method": "sleep"})["ok"] is True
-        assert shot1.exists()
-
-        # Re-open controller, register shot2, then shutdown -> BOTH shot1 and shot2 MUST be deleted!
-        assert daemon.handle_request({"method": "state"})["ok"] is True
-        assert daemon._ctrl is not None
-        daemon._ctrl._track_auto_temp(str(shot2))
-        assert daemon.handle_request({"method": "shutdown"})["ok"] is True
-        assert not shot1.exists()
-        assert not shot2.exists()
-    finally:
-        fake.close()
-
-
 def test_m2_l1_l2_l3_m5_remaining_stage1_regressions(tmp_path: Path) -> None:
     """[M2][M5][L1][L2][L3] double_tap no triple-tap, _v2 cooldown, run_plan list toasts, long_press key, empty TYPE_SYSTEM."""
     # [L3] Empty TYPE_SYSTEM overlay window (no emitted nodes) MUST NOT occlude underlying app controls
@@ -906,36 +729,8 @@ def test_m2_l1_l2_l3_m5_remaining_stage1_regressions(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Stage-2 Adversarial Audit Regressions (H1, H2, M1, M2, L1-L3)
+# 7. Stage-2 Adversarial Audit Regressions (H2, M1, M2, L1-L3)
 # ---------------------------------------------------------------------------
-
-
-def test_stage2_h1_probe_never_unlinks_regular_file_and_inode_guarded_unlink(tmp_path: Path) -> None:
-    """[Stage-2 H1] _probe_existing_socket rejects non-socket regular files without deleting them."""
-    reg = tmp_path / "important_user_file.txt"
-    reg.write_text("do not delete", encoding="utf-8")
-    with pytest.raises(AdbTransportError, match="not a Unix socket"):
-        _probe_existing_socket(reg)
-    assert reg.exists() and reg.read_text(encoding="utf-8") == "do not delete"
-
-    # _unlink_if_same_socket must never unlink a path with a mismatched (st_dev, st_ino) or non-socket
-    _unlink_if_same_socket(reg, (0, 0))
-    assert reg.exists()
-    if hasattr(socket, "AF_UNIX"):
-        sp = tmp_path / "s_real.sock"
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            s.bind(str(sp))
-            _unlink_if_same_socket(sp, (-1, -1))
-            assert sp.exists()
-            import os as _os
-
-            st = _os.lstat(sp)
-            _unlink_if_same_socket(sp, (st.st_dev, st.st_ino))
-            assert not sp.exists()
-        finally:
-            s.close()
-            sp.unlink(missing_ok=True)
 
 
 def test_stage2_h2_m1_l2_l3_non_idempotent_mutation_cold_escape_and_toast_order(

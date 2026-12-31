@@ -4,17 +4,17 @@ This document candidly records the current verified state of `tspi_phone`, histo
 
 ---
 
-## 0. Current Verified Snapshot (`main @ 1c1348a` — Stage-1 Convergence)
+## 0. Current Verified Snapshot (`v0.2.0` — Stage-1 Convergence Complete)
 
-- **Repository Baseline**: PR #1 through PR #8 merged into `main` (`1c1348a`), zero required third-party dependencies (`dependencies = []`), local unit suite **`121 passed, 6 skipped`**, and full SHA-256 parity synced to TaishanPi 3M (RK3576, Debian 12 arm64, non-root `lckfb`) + `realme RMX5090` (Android 16 / SDK 36, ColorOS V16.1.0, `doctor` `ok=true, hygiene.clean=true`).
-- **Key Verified Real-Hardware Metrics (`1c1348a`)**:
+- **Repository Baseline**: PR #1 through PR #10 (`v0.2.0`, `pyproject.toml` & `PACKAGE_VERSION == "0.2.0"`), zero required third-party dependencies (`dependencies = []`), local unit suite **`119 passed, 6 skipped`**, and synced to TaishanPi 3M (RK3576, Debian 12 arm64, non-root `lckfb`) + `realme RMX5090` (Android 16 / SDK 36, ColorOS V16.1.0, `doctor` `ok=true, hygiene.clean=true`).
+- **Key Verified Real-Hardware Metrics (`1c1348a` / `v0.2.0`)**:
   - `TspiCtrl v2` pure-Python DEX (`10,940 B`, `dexdump -c` `rc=0`): warm Skia JPEG `SHOT 540px` **`84.5 ms` (`43.1 KiB`)**, native `1264×2780` q=92 **`98.8 ms`**, zero-clipboard Chinese+Emoji `SET_TEXT` **`7.7–33.4 ms`**, warm `TAP`/`KEY` **`16–32 ms`**, cold `key("home")` **`227 ms`** (`daemon_active=False`), `WAIT_QUIET(180,600)` **`187.8 ms`**.
   - Security & runtime safety: anti-`emulator-5554` isolation, Two-Tier Action-Scoped `ActionGuard` + cross-window Pre-Prune Security Scan, TOCTOU pre-action window-fingerprint lock, `ui_epoch` fencing, lock-free async MCP barge-in, and zero residue on board/phone.
-- **Architectural Convergence & Scope Freeze (PR #9 – PR #10)**:
+- **Architectural Convergence & Scope Freeze (PR #9 – PR #10 Completed)**:
   - **Repository boundary locked**: `src/tspi_phone/` is frozen as the Stage-1 smartphone control engine; Phase 3 (Agent runtime / Live Voice) belongs to `liveFullDuplexRK3576drivePhone`, and Phase 4 (NPU/vision sidecar) belongs to separate plugin repos.
   - **Hand-assembled Dalvik bytecode frozen**: `_tspi_ctrl_builder.py` / `_dex_asm.py` accept bug/security fixes only (no new hand-assembled commands).
-  - **PR #9 (Docs & Governance Convergence — Completed)**: Sync docs/redlines and prune stale remote refs.
-  - **PR #10 (Next)**: Remove half-wired `daemon.py` / `tspi-phone daemon` (which regressed lock-free barge-in and is unneeded for Stage-2's in-process `PhoneController`), bump version to `0.2.0`, and tag `v0.2.0`, then pivot immediately to real-device integration in `liveFullDuplexRK3576drivePhone`.
+  - **PR #9 (Completed — `main @ 797dbb9`)**: Synced docs/redlines and pruned stale remote refs.
+  - **PR #10 (Completed — `v0.2.0`)**: Removed half-wired `daemon.py` / `tspi-phone daemon` (which regressed lock-free barge-in and is unneeded for Stage-2's in-process `PhoneController`) and bumped version to `0.2.0`, ready to pivot to real-device integration in `liveFullDuplexRK3576drivePhone`.
 
 ---
 
@@ -205,4 +205,4 @@ PR #6 formalizes the 4-phase complex-task architecture roadmap ([ARCHITECTURE_AN
   - **Zero-clipboard self-verified Chinese `ACTION_SET_TEXT`**: live Chinese+Emoji input in **`7.7–33.4 ms`** (`strategy='tspi_ctrl_set_text'`, existing clipboard 100% preserved; excludes password/`FLAG_SECURE` fields and forces `clear_first=True` fallback on mismatch).
   - **Live `OnAccessibilityEventListener`**: 5 s synchronized Toast/Snackbar ring buffer (`EVENTS`, chronological sort) + inter-event continuous-ticker damper quiescence (`WAIT_QUIET(180,600)` `187.8 ms`) + TOCTOU pre-action window-fingerprint lock across mutating actions.
   - **Controller Modularization**: extracted `_plan_runner.py` & `_scroll_ops.py` from `controller.py`.
-  - **Post-Merge Audit Disposition of `daemon.py`**: PR #8 shipped an experimental non-root Unix-socket `PhoneDaemon` (`tspi-phone daemon start|status|sleep|stop`). Post-PR #8 review identified that it remained half-wired (neither CLI nor MCP routed through it), used a single-threaded blocking lock that regressed lock-free barge-in, and forwarded `**params` without an explicit parameter allowlist; since Stage-2 uses in-process `PhoneController`, **`PhoneDaemon` is scheduled for clean removal in PR #10**.
+  - **Post-Merge Audit Disposition of `daemon.py`**: PR #8 shipped an experimental non-root Unix-socket `PhoneDaemon` (`tspi-phone daemon start|status|sleep|stop`). Post-PR #8 review identified that it remained half-wired (neither CLI nor MCP routed through it), used a single-threaded blocking lock that regressed lock-free barge-in, and forwarded `**params` without an explicit parameter allowlist; since Stage-2 uses in-process `PhoneController`, **`PhoneDaemon` was cleanly removed in PR #10**.

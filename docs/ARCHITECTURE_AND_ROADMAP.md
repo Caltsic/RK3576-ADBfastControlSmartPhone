@@ -103,11 +103,11 @@ All `tspi_phone` PRs branch from `main`, run full unit tests + non-root `lckfb` 
   - **Live `OnAccessibilityEventListener` (`TspiFastUi$EvtListener`)**: 5 s `monitor-enter`/`monitor-exit`-synchronized Toast/Snackbar ring buffer (`EVENTS`, sorted chronologically) + inter-event continuous-ticker damper quiescence (`WAIT_QUIET(180,600)` `187.8 ms`).
   - **TOCTOU Pre-Action Window-Fingerprint Lock**: re-verifies active package/window/`FLAG_SECURE` across `tap`/`double_tap`/`swipe`/`drag_and_drop`/non-escape `key`/`key_combo`/`input_text`.
   - **Controller Modularization**: extracted `_plan_runner.py` & `_scroll_ops.py` from `controller.py`.
-  - **Post-Merge Audit Disposition of `daemon.py`**: PR #8 also included an experimental Unix-socket `PhoneDaemon` (`tspi-phone daemon`). Because Stage-2 runs an in-process `PhoneController` and `daemon.py` remained half-wired with a single-threaded blocking lock (regressing lock-free barge-in), **`PhoneDaemon` is scheduled for clean removal in Convergence PR #10**.
+  - **Post-Merge Audit Disposition of `daemon.py`**: PR #8 also included an experimental Unix-socket `PhoneDaemon` (`tspi-phone daemon`). Because Stage-2 runs an in-process `PhoneController` and `daemon.py` remained half-wired with a single-threaded blocking lock (regressing lock-free barge-in), **`PhoneDaemon` was cleanly removed in Convergence PR #10**.
 
-### Convergence Track — PR #9 & PR #10 (In-Repo Stabilization & Milestone Cut)
-- **PR #9 (Docs & Governance Convergence — Completed)**: Sync documentation, freeze horizontal features & hand-assembled Dalvik bytecode, lock cross-repo boundaries (moving Phase 3 & Phase 4 out of `src/tspi_phone/`), and prune stale remote branch refs.
-- **PR #10 (Next)**: Remove half-wired `src/tspi_phone/daemon.py` and `tspi-phone daemon` CLI subcommand, bump `pyproject.toml` to `0.2.0`, and tag the first clean Stage-1 milestone (`v0.2.0`) before shifting focus to Stage-2 adoption.
+### Convergence Track — PR #9 & PR #10 (In-Repo Stabilization & `v0.2.0` Milestone Cut)
+- **PR #9 (Docs & Governance Convergence — Completed, `main @ 797dbb9`)**: Synced documentation, froze horizontal features & hand-assembled Dalvik bytecode, locked cross-repo boundaries (moving Phase 3 & Phase 4 out of `src/tspi_phone/`), and pruned stale remote branch refs.
+- **PR #10 (`PhoneDaemon` Removal & `v0.2.0` Milestone — Completed)**: Removed half-wired `src/tspi_phone/daemon.py` and `tspi-phone daemon` CLI subcommand, bumped `pyproject.toml` & `PACKAGE_VERSION` to `0.2.0`, and prepared the first clean Stage-1 milestone tag (`v0.2.0`) before pivoting to Stage-2 adoption.
 
 ### Phase 3 (External Repository — NOT in `src/tspi_phone/`): Stage-2 Persistent Agent Runtime (`liveFullDuplexRK3576drivePhone`)
 - **Ownership**: Lives strictly in the sibling Stage-2 repository **`liveFullDuplexRK3576drivePhone`** (or a dedicated upper-layer agent repo), consuming `tspi_phone.PhoneController` in-process.
