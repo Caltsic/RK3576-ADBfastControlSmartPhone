@@ -16,11 +16,20 @@ from urllib.parse import unquote, urlsplit
 from .config import GuardConfig
 from .exceptions import GuardBlockedError
 from .state import ScreenState
-from .ui_tree import UiElement, UiSnapshot
+from .ui_tree import (
+    COMMIT_UI_KEYWORDS,
+    CRITICAL_MODAL_KEYWORDS,
+    GENERIC_CONFIRM_KEYWORDS,
+    PASSIVE_PAYMENT_KEYWORDS,
+    SENSITIVE_UI_KEYWORDS,
+    UiElement,
+    UiSnapshot,
+)
 
-# Packages where ANY mutating action requires human confirmation
+# Packages where ANY mutating action requires human confirmation (Tier-A full-screen lock)
 SENSITIVE_PACKAGES: frozenset[str] = frozenset(
     {
+        "com.eg.android.AlipayGphone",
         "com.unionpay",
         "com.finshell.wallet",
         "com.heytap.wallet",
@@ -47,7 +56,13 @@ SENSITIVE_PACKAGES: frozenset[str] = frozenset(
         "cn.com.cmbc",
         "com.android.packageinstaller",
         "com.google.android.packageinstaller",
+        "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller",
+        "com.oplus.permissioncontroller",
         "com.oplus.securitypermission",
+        "com.miui.securitycenter",
+        "com.lbe.security.miui",
+        "com.huawei.systemmanager",
     }
 )
 
@@ -78,39 +93,9 @@ SENSITIVE_ACTIVITY_TOKENS: tuple[str, ...] = (
     "applock",
 )
 
-# Sensitive visible UI button/dialog keywords (Chinese + English)
-SENSITIVE_UI_KEYWORDS: tuple[str, ...] = (
-    "确认支付",
-    "立即支付",
-    "确认付款",
-    "立即付款",
-    "去支付",
-    "免密支付",
-    "刷脸支付",
-    "指纹支付",
-    "微信支付",
-    "支付宝支付",
-    "确认转账",
-    "立即转账",
-    "输入支付密码",
-    "支付密码",
-    "验证支付密码",
-    "恢复出厂",
-    "清除所有数据",
-    "格式化",
-    "确认卸载",
-    "激活设备管理器",
-    "永久删除",
-    "注销账号",
-    "confirm payment",
-    "pay now",
-    "complete purchase",
-    "transfer money",
-    "enter payment password",
-    "factory reset",
-    "erase all data",
-    "delete account",
-)
+# Sensitive UI keyword tiers are sourced from `ui_tree` so pre-prune scans and ActionGuard stay in sync.
+_GENERIC_CONFIRM_EXACT: frozenset[str] = frozenset(k.lower() for k in GENERIC_CONFIRM_KEYWORDS)
+_SUBMIT_KEYS: frozenset[str] = frozenset({"enter", "return", "keycode_enter", "center", "keycode_dpad_center"})
 
 # Safe escape keys that MUST always remain unblocked so an agent/user can exit a sensitive screen
 SAFE_ESCAPE_KEYS: frozenset[str] = frozenset(
@@ -328,6 +313,27 @@ class ActionGuard:
             del self._pending_tokens[token]
             return True
 
+    def has_pending_tokens(self) -> bool:
+        """Return True if any non-expired confirmation tokens are awaiting human approval."""
+        now = time.monotonic()
+        with self._lock:
+            self._prune_expired_locked(now)
+            return bool(self._pending_tokens)
+
+    @staticmethod
+    def _matches_generic_confirm(label: str) -> str | None:
+        cleaned = " ".join(label.replace(" · ", " ").strip().lower().split())
+        if not cleaned:
+            return None
+        if cleaned in _GENERIC_CONFIRM_EXACT:
+            return cleaned
+        # Match standalone ASCII tokens (e.g. "ok", "confirm") or short Chinese confirm labels (<=6 chars)
+        tokens = re.findall(r"[a-z]+|[\u4e00-\u9fff]+", cleaned)
+        for tok in tokens:
+            if tok in _GENERIC_CONFIRM_EXACT:
+                return tok
+        return None
+
     def assess_risk(
         self,
         *,
@@ -336,8 +342,20 @@ class ActionGuard:
         state: ScreenState,
         target_element: UiElement | None = None,
         ui_snapshot: UiSnapshot | None = None,
+        submit: bool = False,
     ) -> tuple[str, list[str]]:
-        """Inspect screen state, window flags, and UI text for payment/sensitive risks."""
+        """Inspect screen state, window flags, and pre-prune UI tiers for payment/sensitive risks.
+
+        Enforces Two-Tier Action-Scoped policy (V2):
+        - Tier-A (full-screen hard lock): FLAG_SECURE, sensitive packages/activities, password fields,
+          or CRITICAL_MODAL_KEYWORDS anywhere on screen (pre-prune or visible) block ALL non-escape mutations.
+        - Tier-B (action-scoped + fail-closed commit gate):
+          * Clicking/targeting COMMIT_UI_KEYWORDS, PASSIVE_PAYMENT_KEYWORDS, or extra_sensitive_keywords blocks.
+          * When screen carries commit keywords (pre-prune or visible), generic confirm buttons ("确定"/"确认"/etc.),
+            unresolved blind coordinate taps/drags (`target_element is None`), Enter/key_combo, and `submit=True`
+            block fail-closed — while safe scrolling (`swipe`) and resolved non-sensitive taps (address/note/cancel)
+            remain unblocked to avoid checkout-page deadlocks.
+        """
         if not self.config.enabled:
             return "none", []
 
@@ -354,11 +372,11 @@ class ActionGuard:
             if level == "critical" or risk == "none":
                 risk = level
 
-        # 1. Window FLAG_SECURE (payments, banking, passwords, OTP screens)
+        # 1. Window FLAG_SECURE (payments, banking, passwords, OTP screens) — Tier-A
         if self.config.block_flag_secure and state.flag_secure:
             _escalate("critical", f"focused window has FLAG_SECURE ({state.focused_window or state.package})")
 
-        # 2. Sensitive packages & activity names
+        # 2. Sensitive packages & activity names — Tier-A
         if self.config.block_sensitive_packages:
             pkg_low = (state.package or "").lower()
             act_low = f"{state.activity} {state.focused_window}".lower()
@@ -372,7 +390,7 @@ class ActionGuard:
                     _escalate("critical", f"sensitive activity/window detected ({tok}): {state.activity or state.focused_window}")
                     break
 
-            # Special handling for launch_app / stop_app / open_url / open_setting (safe-by-default)
+            # Special handling for launch_app / stop_app / open_url / open_setting / open_deeplink (safe-by-default)
             target_clean = (action_target or "").strip()
             target_low = target_clean.lower()
             if action_kind in ("launch_app", "stop_app"):
@@ -387,6 +405,21 @@ class ActionGuard:
                         if tok in target_low:
                             _escalate("critical", f"{action_kind} targets sensitive component ({tok}): {target_clean}")
                             break
+            elif action_kind == "open_deeplink":
+                # action_target format: "<package>|<uri>"
+                dl_pkg, _, dl_uri = target_clean.partition("|")
+                dl_pkg_low = dl_pkg.strip().lower()
+                dl_uri_low = dl_uri.strip().lower()
+                if (
+                    not dl_pkg_low
+                    or dl_pkg_low in blocked_pkgs
+                    or any(tok in dl_pkg_low for tok in ("wallet", "alipay", "unionpay", "bank"))
+                ):
+                    _escalate("critical", f"open_deeplink targets sensitive package: {dl_pkg}")
+                for tok in SENSITIVE_ACTIVITY_TOKENS:
+                    if tok in dl_uri_low:
+                        _escalate("critical", f"open_deeplink targets sensitive URI token ({tok}): {dl_uri}")
+                        break
             elif action_kind == "open_url":
                 try:
                     parsed = urlsplit(target_clean)
@@ -410,27 +443,68 @@ class ActionGuard:
                 if base_action not in SAFE_SETTING_ACTIONS:
                     _escalate("high", f"open_setting targets sensitive/unlisted setting: {target_clean}")
 
-        # 3. Password fields & sensitive UI keywords
+        # 3. Password fields & Two-Tier UI keywords (Pre-Prune + Action-Scoped, V2)
         if self.config.block_sensitive_keywords:
-            keywords = tuple(k.lower() for k in (SENSITIVE_UI_KEYWORDS + self.config.extra_sensitive_keywords))
+            extra_kws = tuple(k.lower() for k in self.config.extra_sensitive_keywords)
+            crit_kws = tuple(k.lower() for k in CRITICAL_MODAL_KEYWORDS)
+            commit_kws = tuple(k.lower() for k in COMMIT_UI_KEYWORDS) + extra_kws
+            all_target_kws = crit_kws + commit_kws + tuple(k.lower() for k in PASSIVE_PAYMENT_KEYWORDS)
 
             if target_element is not None:
                 if target_element.password:
                     _escalate("critical", "target UI element is a password input field")
                 target_text = f"{target_element.text} {target_element.desc}".replace(" · ", " ").lower()
-                for kw in keywords:
-                    if kw in target_text:
+                target_compact = target_text.replace(" ", "")
+                for kw in all_target_kws:
+                    if kw in target_text or (not kw.isascii() and kw in target_compact):
                         _escalate("critical", f"target element matches sensitive keyword {kw!r}")
                         break
 
             if ui_snapshot is not None:
+                # Tier-A: Password field anywhere (pre-prune or visible) -> full-screen lock
                 if ui_snapshot.has_password_field():
                     _escalate("high", "password input field visible on screen")
+
                 all_text = " ".join(ui_snapshot.visible_texts()).replace(" · ", " ").lower()
-                for kw in keywords:
-                    if kw in all_text:
-                        _escalate("critical", f"sensitive screen text detected: {kw!r}")
-                        break
+                all_compact = all_text.replace(" ", "")
+
+                # Tier-A: Critical modal/destructive keywords anywhere (pre-prune or visible) -> full-screen lock
+                crit_hit: str | None = ui_snapshot.raw_critical_modal_hits[0] if ui_snapshot.raw_critical_modal_hits else None
+                if crit_hit is None:
+                    for kw in crit_kws:
+                        if kw in all_text or (not kw.isascii() and kw in all_compact):
+                            crit_hit = kw
+                            break
+                if crit_hit is not None:
+                    _escalate("critical", f"critical sensitive modal/screen text detected: {crit_hit!r}")
+
+                # Tier-B: Commit/payment presence (pre-prune or visible) -> action-scoped fail-closed gate
+                commit_hit: str | None = ui_snapshot.raw_commit_hits[0] if ui_snapshot.raw_commit_hits else None
+                if commit_hit is None:
+                    for kw in commit_kws:
+                        if kw in all_text or (not kw.isascii() and kw in all_compact):
+                            commit_hit = kw
+                            break
+                if commit_hit is not None:
+                    if action_kind in ("tap", "double_tap", "long_press", "drag_and_drop"):
+                        if target_element is None:
+                            _escalate(
+                                "critical",
+                                f"unresolved coordinate {action_kind} blocked fail-closed on commit screen ({commit_hit!r})",
+                            )
+                        else:
+                            gen = self._matches_generic_confirm(f"{target_element.text} {target_element.desc}")
+                            if gen is not None:
+                                _escalate(
+                                    "critical",
+                                    f"generic confirm action ({gen!r}) blocked on commit screen ({commit_hit!r})",
+                                )
+                    elif action_kind == "key" and action_target.strip().lower() in _SUBMIT_KEYS:
+                        _escalate("critical", f"submit key {action_target!r} blocked on commit screen ({commit_hit!r})")
+                    elif action_kind == "key_combo":
+                        _escalate("critical", f"key_combo blocked on commit screen ({commit_hit!r})")
+                    elif action_kind == "input_text" and submit:
+                        _escalate("critical", f"input_text(submit=True) blocked on commit screen ({commit_hit!r})")
 
         return risk, reasons
 
@@ -442,6 +516,7 @@ class ActionGuard:
         state: ScreenState,
         target_element: UiElement | None = None,
         ui_snapshot: UiSnapshot | None = None,
+        submit: bool = False,
         confirm_token: str | None = None,
     ) -> GuardDecision:
         """Evaluate guard policy; raise `GuardBlockedError` with single-use `confirm_token` if blocked."""
@@ -451,6 +526,7 @@ class ActionGuard:
             state=state,
             target_element=target_element,
             ui_snapshot=ui_snapshot,
+            submit=submit,
         )
         screen_ctx = {
             "package": state.package,

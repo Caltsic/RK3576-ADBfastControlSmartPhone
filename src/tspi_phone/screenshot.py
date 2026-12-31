@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import math
 import os
 import platform
 import secrets
@@ -611,3 +612,125 @@ def capture_screenshot(
         runtime_dir=runtime_dir,
         som_elements=som_elements,
     )
+
+
+def _validate_roi_box(roi: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    if len(roi) != 4:
+        raise ValueError("roi must be a 4-tuple (x1, y1, x2, y2) in normalized [0, 1] coordinates")
+    vals: list[float] = []
+    for name, v in zip(("x1", "y1", "x2", "y2"), roi):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"roi {name} must be a finite number, got {v!r}")
+        fv = float(v)
+        if not math.isfinite(fv) or not (0.0 <= fv <= 1.0):
+            raise ValueError(f"roi {name} must be in [0.0, 1.0], got {fv}")
+        vals.append(fv)
+    x1, y1, x2, y2 = vals
+    if x2 - x1 < 0.05 or y2 - y1 < 0.05:
+        raise ValueError(f"roi span must be >= 0.05 in both axes, got ({x1}, {y1}, {x2}, {y2})")
+    return x1, y1, x2, y2
+
+
+def capture_roi_screenshot(
+    transport: AdbTransport,
+    serial: str,
+    roi: tuple[float, float, float, float],
+    *,
+    output_path: str | None = None,
+    config: ScreenshotConfig | None = None,
+    capabilities: PhoneCapabilities | None = None,
+    include_base64: bool = False,
+    runtime_dir: str | None = None,
+    som_elements: Any = None,
+    cancel_token: CancelLike | None = None,
+) -> tuple[ScreenshotResult, dict[str, Any]]:
+    """Capture a native-resolution ROI crop (2-4x sharper than 540px full preview) within inline byte cap.
+
+    Bypasses `fastcap` downscaling so dense icons/text keep full native pixel fidelity before cropping.
+    """
+    if Image is None:
+        raise AdbTransportError("Pillow (PIL) is required for native-resolution ROI crop")
+    x1, y1, x2, y2 = _validate_roi_box(roi)
+    base_cfg = (config or ScreenshotConfig()).validated()
+    # Capture native full-resolution image (no pre-downscale)
+    native_cfg = ScreenshotConfig(
+        max_width=0,
+        image_format=base_cfg.image_format,
+        jpeg_quality=base_cfg.jpeg_quality,
+        max_inline_bytes=base_cfg.max_inline_bytes,
+        use_fastcap=False,
+        prefer_raw_fallback=base_cfg.prefer_raw_fallback,
+    ).validated()
+
+    t0 = time.perf_counter()
+    im, _, orig_w, orig_h, method = capture_pil_image(
+        transport,
+        serial,
+        config=native_cfg,
+        capabilities=capabilities,
+        fastcap_session=None,
+        cancel_token=cancel_token,
+    )
+    if im is None:
+        raise AdbTransportError("Failed to decode native image for ROI crop")
+
+    w, h = im.width, im.height
+    px1 = max(0, min(w - 2, int(round(x1 * w))))
+    py1 = max(0, min(h - 2, int(round(y1 * h))))
+    px2 = max(px1 + 2, min(w, int(round(x2 * w))))
+    py2 = max(py1 + 2, min(h, int(round(y2 * h))))
+    cropped = im.crop((px1, py1, px2, py2))
+
+    # Scale cropped ROI into target max_width (default 540px) while preserving crisp zoom
+    target_w = base_cfg.max_width or 540
+    if cropped.width > target_w:
+        nh = max(1, int(round(cropped.height * target_w / cropped.width)))
+        cropped = cropped.resize((target_w, nh), Image.Resampling.BILINEAR)
+
+    # Translate intersecting SoM elements into crop-local coordinates if requested
+    local_som: list[Any] | None = None
+    if som_elements:
+        from dataclasses import replace as _dc_replace
+
+        cw = px2 - px1
+        ch = py2 - py1
+        sx_nat = w / float(orig_w or w)
+        sy_nat = h / float(orig_h or h)
+        local_som = []
+        for el in som_elements:
+            b = getattr(el, "bounds", None)
+            if not b:
+                continue
+            el_l = int(round(b[0] * sx_nat))
+            el_t = int(round(b[1] * sy_nat))
+            el_r = int(round(b[2] * sx_nat))
+            el_b = int(round(b[3] * sy_nat))
+            il = max(px1, el_l) - px1
+            it = max(py1, el_t) - py1
+            ir = min(px2, el_r) - px1
+            ib = min(py2, el_b) - py1
+            if ir > il and ib > it:
+                local_som.append(_dc_replace(el, bounds=(il, it, ir, ib)))
+        orig_crop_w, orig_crop_h = cw, ch
+    else:
+        orig_crop_w, orig_crop_h = px2 - px1, py2 - py1
+
+    res = finalize_screenshot(
+        cropped,
+        None,
+        orig_crop_w,
+        orig_crop_h,
+        f"roi_{method}",
+        t0,
+        output_path=output_path,
+        config=base_cfg,
+        include_base64=include_base64,
+        runtime_dir=runtime_dir,
+        som_elements=local_som,
+    )
+    roi_meta = {
+        "roi_normalized": [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)],
+        "roi_pixels": [px1, py1, px2, py2],
+        "full_screen": [w, h],
+    }
+    return res, roi_meta

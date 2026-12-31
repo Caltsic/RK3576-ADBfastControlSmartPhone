@@ -26,7 +26,10 @@ DEFAULT_UI_CACHE_TTL_SEC = 1.5
 DEFAULT_FASTUI_DAEMON_IDLE_SEC = 8.0
 
 DEFAULT_GUARD_CONFIRM_TTL_SEC = 60.0
+DEFAULT_GUARD_UI_MAX_AGE_SEC = 3.0
 DEFAULT_MCP_IDLE_TIMEOUT_SEC = 20.0
+DEFAULT_FASTUI_DAEMON_ACTIVE_IDLE_SEC = 18.0
+DEFAULT_FASTUI_DAEMON_POST_TASK_IDLE_SEC = 3.0
 
 
 def get_runtime_dir(explicit: str | None = None) -> Path:
@@ -132,12 +135,23 @@ class GuardConfig:
     block_flag_secure: bool = True
     block_sensitive_packages: bool = True
     block_sensitive_keywords: bool = True
+    refresh_ui_for_guard: bool = True
+    guard_ui_max_age_sec: float = DEFAULT_GUARD_UI_MAX_AGE_SEC
     extra_blocked_packages: tuple[str, ...] = ()
     extra_sensitive_keywords: tuple[str, ...] = ()
 
     def validated(self) -> "GuardConfig":
         if self.confirm_ttl_sec <= 0.0 or self.confirm_ttl_sec > 600.0:
             raise ValueError(f"confirm_ttl_sec must be in (0, 600], got {self.confirm_ttl_sec}")
+        if not isinstance(self.refresh_ui_for_guard, bool):
+            raise ValueError(f"refresh_ui_for_guard must be a bool, got {self.refresh_ui_for_guard!r}")
+        if (
+            isinstance(self.guard_ui_max_age_sec, bool)
+            or not isinstance(self.guard_ui_max_age_sec, (int, float))
+            or not math.isfinite(self.guard_ui_max_age_sec)
+            or not (0.0 <= self.guard_ui_max_age_sec <= 60.0)
+        ):
+            raise ValueError(f"guard_ui_max_age_sec must be in [0, 60], got {self.guard_ui_max_age_sec!r}")
         return self
 
 

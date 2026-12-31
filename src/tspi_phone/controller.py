@@ -17,7 +17,14 @@ try:
 except ImportError:  # Windows local test environment
     grp = None  # type: ignore[assignment]
 
-from .config import PhoneConfig, ScreenshotConfig, UiBudgetConfig, get_runtime_dir
+from .config import (
+    DEFAULT_FASTUI_DAEMON_ACTIVE_IDLE_SEC,
+    DEFAULT_FASTUI_DAEMON_POST_TASK_IDLE_SEC,
+    PhoneConfig,
+    ScreenshotConfig,
+    UiBudgetConfig,
+    get_runtime_dir,
+)
 from .discovery import (
     DeviceInfo,
     DeviceLock,
@@ -26,10 +33,16 @@ from .discovery import (
     probe_capabilities,
     select_device,
 )
-from .exceptions import AdbTransportError, ElementNotFoundError
+from .exceptions import (
+    AdbTransportError,
+    ElementNotFoundError,
+    GuardBlockedError,
+    StaleElementError,
+    TaskCancelledError,
+)
 from .fastpath import DEFAULT_APP_ALIASES
 from .fastui_dex import FastUiSession, ensure_local_fastui_dex
-from .guard import ActionGuard, HumanConfirmCallback
+from .guard import SAFE_ESCAPE_KEYS, ActionGuard, HumanConfirmCallback
 from .input_engine import (
     _require_int,
     check_touch_injection,
@@ -51,19 +64,26 @@ from .screenshot import (
     FastcapSession,
     ScreenshotResult,
     capture_pil_image,
+    capture_roi_screenshot,
     capture_screenshot,
     ensure_local_fastcap_binary,
     finalize_screenshot,
 )
 from .state import ScreenState, query_screen_state
 from .system_ops import (
+    ImeState,
     SystemInfo,
+    build_safe_deeplink,
     control_statusbar as _control_statusbar,
     is_am_start_failed,
+    list_app_functions as _list_app_functions,
+    list_safe_deeplinks,
     normalize_statusbar_panel,
+    open_deeplink as _open_deeplink,
     open_global_search as _open_global_search,
     open_setting as _open_setting,
     open_url as _open_url,
+    query_ime_state,
     query_system_info,
     resolve_setting_action,
     validate_package_name,
@@ -71,7 +91,21 @@ from .system_ops import (
 )
 from .tasks import CancellationToken, cancellable_sleep
 from .transport import AdbTransport, CancelLike
-from .ui_tree import UiElement, UiSnapshot, dump_ui_tree
+from .ui_tree import (
+    COMMIT_UI_KEYWORDS,
+    CRITICAL_MODAL_KEYWORDS,
+    UiElement,
+    UiSnapshot,
+    compute_ui_diff,
+    dump_ui_tree,
+)
+
+_PLAN_IRREVERSIBLE_NONFINAL_KEYWORDS: tuple[str, ...] = (
+    CRITICAL_MODAL_KEYWORDS
+    + COMMIT_UI_KEYWORDS
+    + ("发送", "提交", "删除", "send", "submit", "delete")
+)
+_VALID_OBSERVE_AFTER: frozenset[str] = frozenset({"none", "diff", "full"})
 
 
 @dataclass(frozen=True)
@@ -135,9 +169,22 @@ class PhoneController:
         self._fastui: FastUiSession | None = None
         self._ui_cache: UiSnapshot | None = None
         self._ui_cache_request_mode: str | None = None
+        self._ui_epoch: int = 0
         self._auto_temp_files: list[Path] = []
         self._is_open = False
         self._atexit_registered = False
+
+    @property
+    def ui_epoch(self) -> int:
+        with self._mu:
+            return self._ui_epoch
+
+    def set_active_task_ttl(self, active: bool) -> None:
+        """Adjust `fastui` burst-daemon TTL for active multi-step tasks vs quick post-task release (V6)."""
+        with self._mu:
+            if self._fastui is not None:
+                ttl = DEFAULT_FASTUI_DAEMON_ACTIVE_IDLE_SEC if active else DEFAULT_FASTUI_DAEMON_POST_TASK_IDLE_SEC
+                self._fastui.set_daemon_idle_sec(ttl)
 
     @property
     def is_open(self) -> bool:
@@ -237,8 +284,16 @@ class PhoneController:
 
     def invalidate_ui_cache(self) -> None:
         with self._mu:
+            self._ui_epoch += 1
             self._ui_cache = None
             self._ui_cache_request_mode = None
+
+    def _store_ui_cache_locked(self, snap: UiSnapshot, request_mode: str) -> UiSnapshot:
+        self._ui_epoch += 1
+        stamped = replace(snap, ui_epoch=self._ui_epoch)
+        self._ui_cache = stamped
+        self._ui_cache_request_mode = request_mode
+        return stamped
 
     def _track_auto_temp(self, path: str, *, max_keep: int = 8) -> None:
         p = Path(path)
@@ -313,19 +368,12 @@ class PhoneController:
             return None
         degraded_from = None if mode == "fast" else c.degraded_from
         degraded_reason = None if mode == "fast" else c.degraded_reason
-        return UiSnapshot(
-            mode=c.mode,
-            elements=c.elements,
-            total_raw_nodes=c.total_raw_nodes,
-            pruned_nodes=c.pruned_nodes,
-            truncated=c.truncated,
+        return replace(
+            c,
             elapsed_ms=0.0,
-            timestamp=c.timestamp,
             cached=True,
-            source=c.source,
             degraded_from=degraded_from,
             degraded_reason=degraded_reason,
-            text_omitted=c.text_omitted,
         )
 
     def _dump_ui_unlocked(
@@ -401,9 +449,7 @@ class PhoneController:
                 fastui=self._fastui,
                 cancel_token=cancel_token,
             )
-            self._ui_cache = snap
-            self._ui_cache_request_mode = mode
-            return snap
+            return self._store_ui_cache_locked(snap, mode)
 
     def observe(
         self,
@@ -603,8 +649,7 @@ class PhoneController:
                     raise errors[0]
 
                 if need_ui and ui_snap is not None:
-                    self._ui_cache = ui_snap
-                    self._ui_cache_request_mode = ui_mode
+                    ui_snap = self._store_ui_cache_locked(ui_snap, ui_mode)
 
             assert st_res is not None
             shot: ScreenshotResult | None = None
@@ -644,6 +689,7 @@ class PhoneController:
         self,
         *,
         ref: int | None = None,
+        expected_epoch: int | None = None,
         text: str | None = None,
         desc: str | None = None,
         res_id: str | None = None,
@@ -653,12 +699,20 @@ class PhoneController:
         if ref is not None:
             snap = self._ui_cache
             if snap is None:
-                snap = self.ui_tree(mode="full", cancel_token=cancel_token)
+                raise StaleElementError(
+                    f"UI element ref #{ref} is stale or has no active snapshot (call observe first).",
+                    details={"ref": ref, "expected_epoch": expected_epoch, "current_epoch": self._ui_epoch},
+                )
+            if expected_epoch is not None and snap.ui_epoch != expected_epoch:
+                raise StaleElementError(
+                    f"UI snapshot epoch mismatch for ref #{ref}: expected {expected_epoch}, current {snap.ui_epoch}.",
+                    details={"ref": ref, "expected_epoch": expected_epoch, "current_epoch": snap.ui_epoch},
+                )
             el = snap.find_by_ref(int(ref))
             if el is None:
                 raise ElementNotFoundError(
                     f"UI element ref #{ref} not found in current UI snapshot (call observe first).",
-                    details={"ref": ref, "available_refs": len(snap.elements)},
+                    details={"ref": ref, "available_refs": len(snap.elements), "ui_epoch": snap.ui_epoch},
                 )
             return el
 
@@ -680,9 +734,85 @@ class PhoneController:
     def _fresh_cached_ui_for_guard(self) -> UiSnapshot | None:
         if self._ui_cache is None:
             return None
-        if (time.monotonic() - self._ui_cache.timestamp) <= max(5.0, self.config.ui.cache_ttl_sec * 3):
+        max_age = float(self.guard.config.guard_ui_max_age_sec)
+        if (time.monotonic() - self._ui_cache.timestamp) <= max_age:
             return self._ui_cache
         return None
+
+    def _ensure_ui_for_guard(
+        self,
+        *,
+        cancel_token: CancelLike | None = None,
+        preserve_cache: bool = False,
+    ) -> UiSnapshot | None:
+        """Return a fresh `UiSnapshot` for ActionGuard, auto-refreshing on stale/missing cache (V1).
+
+        When `preserve_cache=True` (used for `#ref` retries waiting on human confirmation), refreshes
+        a transient snapshot for guard scanning without clobbering `self._ui_cache` / `ui_epoch`.
+        """
+        fresh = self._fresh_cached_ui_for_guard()
+        if fresh is not None:
+            return fresh
+        if not (self.guard.config.enabled and self.guard.config.block_sensitive_keywords and self.guard.config.refresh_ui_for_guard):
+            return self._ui_cache
+        try:
+            if preserve_cache:
+                return self._dump_ui_unlocked(
+                    self.serial,
+                    mode="auto",
+                    budget=self.config.ui,
+                    fastui=self._fastui,
+                    cancel_token=cancel_token,
+                )
+            return self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
+        except TaskCancelledError:
+            raise
+        except AdbTransportError:
+            return self._ui_cache
+
+    @staticmethod
+    def _validate_observe_after(observe_after: str, settle_sec: float) -> tuple[str, float]:
+        if not isinstance(observe_after, str) or observe_after not in _VALID_OBSERVE_AFTER:
+            raise ValueError(f"observe_after must be one of none|diff|full, got {observe_after!r}")
+        if isinstance(settle_sec, bool) or not isinstance(settle_sec, (int, float)) or not math.isfinite(settle_sec):
+            raise ValueError(f"settle_sec must be a finite number, got {settle_sec!r}")
+        s = float(settle_sec)
+        if not (0.0 <= s <= 5.0):
+            raise ValueError(f"settle_sec must be in [0.0, 5.0], got {s}")
+        return observe_after, s
+
+    def _attach_post_observe_locked(
+        self,
+        out: dict[str, Any],
+        *,
+        observe_after: str,
+        settle_sec: float,
+        before_state: ScreenState,
+        before_ui: UiSnapshot | None,
+        cancel_token: CancelLike | None,
+    ) -> dict[str, Any]:
+        if observe_after == "none":
+            return out
+        if settle_sec > 0.0:
+            cancellable_sleep(cancel_token, settle_sec)
+        obs = self.observe(
+            include_screenshot=False,
+            ui_mode="auto",
+            force_refresh=True,
+            cancel_token=cancel_token,
+        )
+        out["state"] = obs.state.as_dict()
+        if obs.ui is not None:
+            out["observation"] = compute_ui_diff(
+                before_ui,
+                obs.ui,
+                before_state=before_state,
+                after_state=obs.state,
+                mode=observe_after,
+                max_chars=self.config.ui.max_chars,
+            )
+            out["ui_epoch"] = obs.ui.ui_epoch
+        return out
 
     @staticmethod
     def _require_non_neg_int(val: Any, name: str) -> int:
@@ -695,6 +825,7 @@ class PhoneController:
         x: float | None,
         y: float | None,
         ref: int | None,
+        expected_epoch: int | None,
         text: str | None,
         desc: str | None,
         res_id: str | None,
@@ -702,24 +833,26 @@ class PhoneController:
         normalized: bool,
         state: ScreenState,
         cancel_token: CancelLike | None,
-    ) -> tuple[int, int, str, UiElement | None]:
-        """Resolve tap/double_tap target coordinates, guard label, and optional matched element."""
+    ) -> tuple[int, int, str, UiElement | None, UiSnapshot | None]:
+        """Resolve tap/double_tap target coordinates, guard label, matched element, and fresh guard snapshot."""
         if ref is not None or text is not None or desc is not None or res_id is not None:
             target_el = self._resolve_target_element(
                 ref=ref,
+                expected_epoch=expected_epoch,
                 text=text,
                 desc=desc,
                 res_id=res_id,
                 exact=exact,
                 cancel_token=cancel_token,
             )
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token, preserve_cache=(ref is not None))
             px, py = target_el.center
-            return px, py, f"ref:{target_el.ref}:{target_el.label}", target_el
+            return px, py, f"ref:{target_el.ref}:{target_el.label}", target_el, guard_ui
         if x is not None and y is not None:
             px, py = self._resolve_pixel_point(x, y, normalized=normalized, state=state, cancel_token=cancel_token)
-            cached_ui = self._fresh_cached_ui_for_guard()
-            target_el = cached_ui.element_at(px, py) if cached_ui is not None else None
-            return px, py, f"{px},{py}", target_el
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
+            target_el = guard_ui.element_at(px, py) if guard_ui is not None else None
+            return px, py, f"{px},{py}", target_el, guard_ui
         raise ValueError(f"{action_name} requires either (x, y), ref, or text/desc/res_id locator")
 
     def _resolve_pixel_point(
@@ -755,26 +888,31 @@ class PhoneController:
         x: float | None = None,
         y: float | None = None,
         ref: int | None = None,
+        expected_epoch: int | None = None,
         text: str | None = None,
         desc: str | None = None,
         res_id: str | None = None,
         exact: bool = False,
         normalized: bool = False,
         long_press_ms: int = 0,
+        observe_after: str = "none",
+        settle_sec: float = 0.25,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Tap or long-press by `#ref`, locator (`text`/`desc`/`res_id`), or `(x, y)` coordinates."""
         raw_lp = self._require_non_neg_int(long_press_ms, "long_press_ms")
         eff_lp = max(100, min(10000, raw_lp)) if raw_lp > 0 else 0
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
-            px, py, target_str, target_el = self._resolve_tap_target(
+            px, py, target_str, target_el, guard_ui = self._resolve_tap_target(
                 action_name="tap",
                 x=x,
                 y=y,
                 ref=ref,
+                expected_epoch=expected_epoch,
                 text=text,
                 desc=desc,
                 res_id=res_id,
@@ -789,10 +927,11 @@ class PhoneController:
                 action_target=target_str,
                 state=st,
                 target_element=target_el,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
 
+            before_ui = guard_ui or self._ui_cache
             res = _tap(self.transport, serial, px, py, long_press_ms=eff_lp, cancel_token=cancel_token)
             self.invalidate_ui_cache()
             out: dict[str, Any] = {
@@ -806,7 +945,14 @@ class PhoneController:
                 out["long_press_ms"] = eff_lp
             if target_el is not None:
                 out["element"] = target_el.compact_dict()
-            return out
+            return self._attach_post_observe_locked(
+                out,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def double_tap(
         self,
@@ -814,26 +960,31 @@ class PhoneController:
         x: float | None = None,
         y: float | None = None,
         ref: int | None = None,
+        expected_epoch: int | None = None,
         text: str | None = None,
         desc: str | None = None,
         res_id: str | None = None,
         exact: bool = False,
         normalized: bool = False,
         interval_ms: int = 80,
+        observe_after: str = "none",
+        settle_sec: float = 0.25,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Double-tap by `#ref`, UI locator, or `(x, y)` coordinates within Android DoubleTapTimeout."""
         raw_gap = self._require_non_neg_int(interval_ms, "interval_ms")
         eff_gap = max(20, min(400, raw_gap))
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
-            px, py, target_str, target_el = self._resolve_tap_target(
+            px, py, target_str, target_el, guard_ui = self._resolve_tap_target(
                 action_name="double_tap",
                 x=x,
                 y=y,
                 ref=ref,
+                expected_epoch=expected_epoch,
                 text=text,
                 desc=desc,
                 res_id=res_id,
@@ -848,10 +999,11 @@ class PhoneController:
                 action_target=target_str,
                 state=st,
                 target_element=target_el,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
 
+            before_ui = guard_ui or self._ui_cache
             res = _double_tap(self.transport, serial, px, py, interval_ms=eff_gap, cancel_token=cancel_token)
             self.invalidate_ui_cache()
             out: dict[str, Any] = {
@@ -864,17 +1016,35 @@ class PhoneController:
             }
             if target_el is not None:
                 out["element"] = target_el.compact_dict()
-            return out
+            return self._attach_post_observe_locked(
+                out,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def tap_ref(
         self,
         ref: int,
         *,
+        expected_epoch: int | None = None,
         long_press_ms: int = 0,
+        observe_after: str = "none",
+        settle_sec: float = 0.25,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
-        return self.tap(ref=ref, long_press_ms=long_press_ms, confirm_token=confirm_token, cancel_token=cancel_token)
+        return self.tap(
+            ref=ref,
+            expected_epoch=expected_epoch,
+            long_press_ms=long_press_ms,
+            observe_after=observe_after,
+            settle_sec=settle_sec,
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+        )
 
     def swipe(
         self,
@@ -887,12 +1057,15 @@ class PhoneController:
         direction: str | None = None,
         distance_ratio: float = 0.55,
         duration_ms: int = 280,
+        observe_after: str = "none",
+        settle_sec: float = 0.25,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Swipe by explicit endpoints (pixel or normalized 0..1) or semantic direction."""
         raw_dur = self._require_non_neg_int(duration_ms, "duration_ms")
         eff_dur = max(30, min(10000, raw_dur))
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
@@ -908,14 +1081,16 @@ class PhoneController:
             else:
                 raise ValueError("swipe requires either direction or (x1, y1, x2, y2)")
 
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="swipe",
                 action_target=target_str,
                 state=st,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
 
+            before_ui = guard_ui or self._ui_cache
             res = _swipe(
                 self.transport,
                 serial,
@@ -927,7 +1102,7 @@ class PhoneController:
                 cancel_token=cancel_token,
             )
             self.invalidate_ui_cache()
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
                 "action": "swipe",
                 "from": [sx1, sy1],
@@ -935,6 +1110,14 @@ class PhoneController:
                 "duration_ms": eff_dur,
                 "elapsed_ms": res.elapsed_ms,
             }
+            return self._attach_post_observe_locked(
+                out,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def drag_and_drop(
         self,
@@ -945,29 +1128,33 @@ class PhoneController:
         *,
         normalized: bool = False,
         duration_ms: int = 600,
+        observe_after: str = "none",
+        settle_sec: float = 0.25,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Drag and drop from (x1, y1) to (x2, y2) via native Android `input draganddrop`."""
         raw_dur = self._require_non_neg_int(duration_ms, "duration_ms")
         eff_dur = max(100, min(15000, raw_dur))
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
             sx1, sy1 = self._resolve_pixel_point(x1, y1, normalized=normalized, state=st, cancel_token=cancel_token)
             sx2, sy2 = self._resolve_pixel_point(x2, y2, normalized=normalized, state=st, cancel_token=cancel_token)
-            cached_ui = self._fresh_cached_ui_for_guard()
-            start_el = cached_ui.element_at(sx1, sy1) if cached_ui is not None else None
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
+            start_el = guard_ui.element_at(sx1, sy1) if guard_ui is not None else None
 
             self.guard.check_or_raise(
                 action_kind="drag_and_drop",
                 action_target=f"{sx1},{sy1}->{sx2},{sy2}",
                 state=st,
                 target_element=start_el,
-                ui_snapshot=cached_ui,
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
 
+            before_ui = guard_ui or self._ui_cache
             res = _drag_and_drop(
                 self.transport,
                 serial,
@@ -979,7 +1166,7 @@ class PhoneController:
                 cancel_token=cancel_token,
             )
             self.invalidate_ui_cache()
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
                 "action": "drag_and_drop",
                 "from": [sx1, sy1],
@@ -987,41 +1174,65 @@ class PhoneController:
                 "duration_ms": eff_dur,
                 "elapsed_ms": res.elapsed_ms,
             }
+            return self._attach_post_observe_locked(
+                out,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def key(
         self,
         key: str | int,
         *,
         long_press: bool = False,
+        observe_after: str = "none",
+        settle_sec: float = 0.25,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Inject an Android key event (safe escape keys bypass guard automatically)."""
         kc = resolve_keycode(key)
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
+        is_escape = kc.strip().lower() in SAFE_ESCAPE_KEYS
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
+            guard_ui = self._ui_cache if is_escape else self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="key",
                 action_target=kc,
                 state=st,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
+            before_ui = guard_ui or self._ui_cache
             res = _keyevent(self.transport, serial, kc, long_press=long_press, cancel_token=cancel_token)
             self.invalidate_ui_cache()
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
                 "action": "key",
                 "keycode": kc,
                 "elapsed_ms": res.elapsed_ms,
             }
+            return self._attach_post_observe_locked(
+                out,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def key_combo(
         self,
         keys: Sequence[str | int],
         *,
         hold_ms: int = 0,
+        observe_after: str = "none",
+        settle_sec: float = 0.25,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
@@ -1030,17 +1241,20 @@ class PhoneController:
             raise ValueError("key_combo requires a list/tuple of at least 2 keys (e.g. ['ctrl', 'a'])")
         raw_hold = self._require_non_neg_int(hold_ms, "hold_ms")
         eff_hold = max(10, min(5000, raw_hold)) if raw_hold > 0 else 0
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         resolved = [resolve_keycode(k) for k in keys]
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="key_combo",
                 action_target="+".join(resolved),
                 state=st,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
+            before_ui = guard_ui or self._ui_cache
             res = _key_combo(self.transport, serial, resolved, hold_ms=eff_hold, cancel_token=cancel_token)
             self.invalidate_ui_cache()
             out: dict[str, Any] = {
@@ -1051,7 +1265,14 @@ class PhoneController:
             }
             if eff_hold > 0:
                 out["hold_ms"] = eff_hold
-            return out
+            return self._attach_post_observe_locked(
+                out,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def clipboard_get(
         self,
@@ -1063,11 +1284,12 @@ class PhoneController:
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="clipboard_get",
                 action_target="primary_clip",
                 state=st,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
             if st.locked:
@@ -1088,11 +1310,12 @@ class PhoneController:
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="clipboard_set",
                 action_target=f"len={len(text)}",
                 state=st,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
             _set_clipboard_text(self.transport, serial, text, cancel_token=cancel_token)
@@ -1108,11 +1331,12 @@ class PhoneController:
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="clipboard_clear",
                 action_target="primary_clip",
                 state=st,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
             cleared = _clear_clipboard(self.transport, serial, cancel_token=cancel_token)
@@ -1123,6 +1347,7 @@ class PhoneController:
         text: str,
         *,
         ref: int | None = None,
+        expected_epoch: int | None = None,
         locator_text: str | None = None,
         desc: str | None = None,
         res_id: str | None = None,
@@ -1131,10 +1356,13 @@ class PhoneController:
         submit: bool = False,
         clear_clipboard_after: bool = False,
         restore_clipboard: bool = False,
+        observe_after: str = "none",
+        settle_sec: float = 0.25,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Input Chinese/Unicode/ASCII text, optionally focusing a target element first."""
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
@@ -1144,22 +1372,26 @@ class PhoneController:
             if ref is not None or locator_text is not None or desc is not None or res_id is not None:
                 target_el = self._resolve_target_element(
                     ref=ref,
+                    expected_epoch=expected_epoch,
                     text=locator_text,
                     desc=desc,
                     res_id=res_id,
                     cancel_token=cancel_token,
                 )
 
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token, preserve_cache=(ref is not None))
             target_summary = f"ref:{target_el.ref}" if target_el is not None else "focused_field"
             self.guard.check_or_raise(
                 action_kind="input_text",
                 action_target=f"{target_summary}:len={len(text)}",
                 state=st,
                 target_element=target_el,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
+                submit=submit,
                 confirm_token=confirm_token,
             )
 
+            before_ui = guard_ui or self._ui_cache
             if target_el is not None:
                 px, py = target_el.center
                 _tap(self.transport, serial, px, py, cancel_token=cancel_token)
@@ -1183,12 +1415,21 @@ class PhoneController:
             out["ok"] = True
             if target_el is not None:
                 out["element"] = target_el.compact_dict()
-            return out
+            return self._attach_post_observe_locked(
+                out,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def launch_app(
         self,
         app_or_package: str,
         *,
+        observe_after: str = "none",
+        settle_sec: float = 0.35,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
@@ -1196,19 +1437,22 @@ class PhoneController:
         raw = app_or_package.strip()
         if not raw:
             raise ValueError("app_or_package must not be empty")
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         resolved = DEFAULT_APP_ALIASES.get(raw.lower(), raw)
 
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="launch_app",
                 action_target=resolved,
                 state=st,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
 
+            before_ui = guard_ui or self._ui_cache
             t0 = time.perf_counter()
             if "/" in resolved:
                 cmd = f"am start -W -n {shlex.quote(resolved)}"
@@ -1245,17 +1489,27 @@ class PhoneController:
                     details={"target": resolved},
                 )
             self.invalidate_ui_cache()
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
                 "action": "launch_app",
                 "target": resolved,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
+            return self._attach_post_observe_locked(
+                out,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def stop_app(
         self,
         app_or_package: str,
         *,
+        observe_after: str = "none",
+        settle_sec: float = 0.25,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
@@ -1263,23 +1517,34 @@ class PhoneController:
         raw = app_or_package.strip()
         if not raw:
             raise ValueError("app_or_package must not be empty")
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         pkg = DEFAULT_APP_ALIASES.get(raw.lower(), raw).split("/", 1)[0]
 
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="stop_app",
                 action_target=pkg,
                 state=st,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
+            before_ui = guard_ui or self._ui_cache
             res = self.transport.shell(serial, f"am force-stop {shlex.quote(pkg)}", timeout_sec=8.0, cancel_token=cancel_token)
             if not res.ok:
                 raise AdbTransportError(f"am force-stop {pkg!r} failed: {res.combined[:200]}")
             self.invalidate_ui_cache()
-            return {"ok": True, "action": "stop_app", "package": pkg, "elapsed_ms": res.elapsed_ms}
+            out: dict[str, Any] = {"ok": True, "action": "stop_app", "package": pkg, "elapsed_ms": res.elapsed_ms}
+            return self._attach_post_observe_locked(
+                out,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def list_apps(
         self,
@@ -1310,39 +1575,95 @@ class PhoneController:
                 "packages": pkgs[:cap],
             }
 
+    def list_safe_deeplinks(self) -> list[dict[str, Any]]:
+        """Return metadata for allowlisted read-only/search deep-link templates."""
+        return list_safe_deeplinks()
+
+    def open_deeplink(
+        self,
+        app: str,
+        route: str,
+        params: dict[str, Any] | None = None,
+        *,
+        observe_after: str = "none",
+        settle_sec: float = 0.35,
+        confirm_token: str | None = None,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Open an allowlisted read-only/search deep-link pinned to `-p <exact_package>` (guard-checked)."""
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
+        spec, uri = build_safe_deeplink(app, route, params)
+        with self._mu:
+            serial = self.serial
+            st = self.state(cancel_token=cancel_token)
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
+            self.guard.check_or_raise(
+                action_kind="open_deeplink",
+                action_target=f"{spec.package}|{uri}",
+                state=st,
+                ui_snapshot=guard_ui,
+                confirm_token=confirm_token,
+            )
+            before_ui = guard_ui or self._ui_cache
+            res = _open_deeplink(self.transport, serial, app, route, params, cancel_token=cancel_token)
+            self.invalidate_ui_cache()
+            return self._attach_post_observe_locked(
+                res,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
+
     def open_url(
         self,
         url: str,
         *,
+        observe_after: str = "none",
+        settle_sec: float = 0.35,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Open an HTTP(S) URL or Android deep-link URI (guard-checked for sensitive schemes)."""
         clean = validate_url_uri(url)
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="open_url",
                 action_target=clean,
                 state=st,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
+            before_ui = guard_ui or self._ui_cache
             res = _open_url(self.transport, serial, clean, cancel_token=cancel_token)
             self.invalidate_ui_cache()
-            return res
+            return self._attach_post_observe_locked(
+                res,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def open_setting(
         self,
         setting: str,
         *,
         package: str | None = None,
+        observe_after: str = "none",
+        settle_sec: float = 0.35,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Open an Android Settings screen directly via standard Intent action (guard-checked)."""
         intent_action = resolve_setting_action(setting)
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         validated_pkg: str | None = None
         guard_target = intent_action
         if intent_action == "android.settings.APPLICATION_DETAILS_SETTINGS":
@@ -1352,76 +1673,815 @@ class PhoneController:
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="open_setting",
                 action_target=guard_target,
                 state=st,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
+            before_ui = guard_ui or self._ui_cache
             res = _open_setting(self.transport, serial, setting, package=validated_pkg, cancel_token=cancel_token)
             self.invalidate_ui_cache()
-            return res
+            return self._attach_post_observe_locked(
+                res,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def open_global_search(
         self,
         *,
+        observe_after: str = "none",
+        settle_sec: float = 0.35,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Launch system global search (`android.search.action.GLOBAL_SEARCH`, guard-checked)."""
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
+            guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="open_search",
                 action_target="GLOBAL_SEARCH",
                 state=st,
-                ui_snapshot=self._fresh_cached_ui_for_guard(),
+                ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
+            before_ui = guard_ui or self._ui_cache
             res = _open_global_search(self.transport, serial, cancel_token=cancel_token)
             self.invalidate_ui_cache()
-            return res
+            return self._attach_post_observe_locked(
+                res,
+                observe_after=obs_mode,
+                settle_sec=eff_settle,
+                before_state=st,
+                before_ui=before_ui,
+                cancel_token=cancel_token,
+            )
 
     def statusbar(
         self,
         panel: str = "notifications",
         *,
+        observe_after: str = "none",
+        settle_sec: float = 0.25,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Control notification shade (`notifications` | `settings` | `collapse`)."""
         canonical, _ = normalize_statusbar_panel(panel)
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
+            st: ScreenState | None = None
+            before_ui = self._ui_cache
             if canonical != "collapse":
                 st = self.state(cancel_token=cancel_token)
+                guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
                 self.guard.check_or_raise(
                     action_kind="statusbar",
                     action_target=canonical,
                     state=st,
-                    ui_snapshot=self._fresh_cached_ui_for_guard(),
+                    ui_snapshot=guard_ui,
                     confirm_token=confirm_token,
                 )
+                before_ui = guard_ui or self._ui_cache
+            elif obs_mode != "none":
+                st = self.state(cancel_token=cancel_token)
             res = _control_statusbar(self.transport, serial, panel=canonical, cancel_token=cancel_token)
             self.invalidate_ui_cache()
+            if obs_mode != "none" and st is not None:
+                return self._attach_post_observe_locked(
+                    res,
+                    observe_after=obs_mode,
+                    settle_sec=eff_settle,
+                    before_state=st,
+                    before_ui=before_ui,
+                    cancel_token=cancel_token,
+                )
             return res
 
     def expand_statusbar(
         self,
         *,
         panel: str = "notifications",
+        observe_after: str = "none",
+        settle_sec: float = 0.25,
         confirm_token: str | None = None,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Backwards-compatible helper delegating to `statusbar()`."""
-        return self.statusbar(panel=panel, confirm_token=confirm_token, cancel_token=cancel_token)
+        return self.statusbar(
+            panel=panel,
+            observe_after=observe_after,
+            settle_sec=settle_sec,
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+        )
 
     def system_info(self, *, cancel_token: CancelLike | None = None) -> SystemInfo:
         """Query lightweight read-only battery, Wi-Fi, Bluetooth, and media volume telemetry."""
         with self._mu:
             return query_system_info(self.transport, self.serial, cancel_token=cancel_token)
+
+    def ime_state(self, *, cancel_token: CancelLike | None = None) -> ImeState:
+        """Query zero-screenshot IME visibility, focus, password inputType, and Enter action."""
+        with self._mu:
+            return query_ime_state(self.transport, self.serial, cancel_token=cancel_token)
+
+    def list_app_functions(
+        self,
+        *,
+        package: str | None = None,
+        limit: int = 40,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Discover registered Android 16 `@AppFunction` entries via `cmd app_function`."""
+        with self._mu:
+            return _list_app_functions(
+                self.transport,
+                self.serial,
+                package=package,
+                limit=limit,
+                cancel_token=cancel_token,
+            )
+
+    def observe_roi(
+        self,
+        roi: Sequence[float],
+        *,
+        output_path: str | None = None,
+        max_width: int | None = None,
+        include_base64: bool = False,
+        max_inline_bytes: int | None = None,
+        annotate_som: bool = False,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Capture a native-resolution normalized ROI crop (2-4x sharper than 540px preview) within byte cap."""
+        if isinstance(roi, (str, bytes)) or len(roi) != 4:
+            raise ValueError("roi must be a 4-element sequence [x1, y1, x2, y2] in [0.0, 1.0]")
+        roi_tuple = (roi[0], roi[1], roi[2], roi[3])
+        with self._mu:
+            serial = self.serial
+            caps = self.capabilities(cancel_token=cancel_token)
+            st = self.state(cancel_token=cancel_token)
+            base = self.config.screenshot
+            cfg = ScreenshotConfig(
+                max_width=base.max_width if max_width is None else int(max_width),
+                image_format=base.image_format,
+                jpeg_quality=base.jpeg_quality,
+                max_inline_bytes=base.max_inline_bytes if max_inline_bytes is None else int(max_inline_bytes),
+                use_fastcap=False,
+                prefer_raw_fallback=base.prefer_raw_fallback,
+            ).validated()
+            som_els: Any = None
+            if annotate_som:
+                snap = self._cached_ui_if_valid("auto", force_refresh=False)
+                if snap is None:
+                    snap = self.ui_tree(mode="auto", cancel_token=cancel_token)
+                som_els = snap.elements
+            shot, roi_meta = capture_roi_screenshot(
+                self.transport,
+                serial,
+                roi_tuple,
+                output_path=output_path,
+                config=cfg,
+                capabilities=caps,
+                include_base64=include_base64,
+                runtime_dir=self.config.runtime_dir,
+                som_elements=som_els,
+                cancel_token=cancel_token,
+            )
+            if not output_path:
+                self._track_auto_temp(shot.path)
+            return {
+                "ok": True,
+                "state": st.as_dict(),
+                "roi": roi_meta,
+                "screenshot": shot.as_dict(include_base64=include_base64),
+            }
+
+    def scroll_find(
+        self,
+        *,
+        text: str | None = None,
+        desc: str | None = None,
+        res_id: str | None = None,
+        exact: bool = False,
+        direction: str = "down",
+        max_swipes: int = 6,
+        distance_ratio: float = 0.55,
+        duration_ms: int = 280,
+        settle_sec: float = 0.3,
+        tap_on_found: bool = False,
+        observe_after: str = "none",
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Autonomously scroll and search locally on RK3576 without round-tripping to the LLM per page."""
+        def _clean(val: str | None, name: str) -> str | None:
+            if val is None:
+                return None
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"{name} must be a non-empty string")
+            return val.strip()
+
+        c_text = _clean(text, "text")
+        c_desc = _clean(desc, "desc")
+        c_res_id = _clean(res_id, "res_id")
+        if c_text is None and c_desc is None and c_res_id is None:
+            raise ValueError("scroll_find requires at least one of text, desc, or res_id")
+        if direction not in ("up", "down", "left", "right"):
+            raise ValueError(f"direction must be up|down|left|right, got {direction!r}")
+        m_swipes = self._require_non_neg_int(max_swipes, "max_swipes")
+        if m_swipes > 15:
+            raise ValueError(f"max_swipes must be in 0..15, got {m_swipes}")
+        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
+
+        t0 = time.perf_counter()
+        swipes_done = 0
+        prev_hash = ""
+        end_of_list = False
+        last_snap: UiSnapshot | None = None
+
+        for attempt in range(m_swipes + 1):
+            if cancel_token is not None:
+                cancel_token.check()
+            snap = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
+            last_snap = snap
+            matches = snap.find_matches(text=c_text, desc=c_desc, res_id=c_res_id, exact=exact)
+            if matches:
+                matches.sort(key=lambda e: (0 if (e.clickable or e.editable) else 1, e.area))
+                best = matches[0]
+                out: dict[str, Any] = {
+                    "found": True,
+                    "swipes": swipes_done,
+                    "ui_epoch": snap.ui_epoch,
+                    "element": best.compact_dict(),
+                    "tapped": False,
+                }
+                if tap_on_found:
+                    tap_res = self.tap(
+                        ref=best.ref,
+                        expected_epoch=snap.ui_epoch,
+                        observe_after=obs_mode,
+                        settle_sec=eff_settle,
+                        cancel_token=cancel_token,
+                    )
+                    out["tapped"] = True
+                    out["tap_result"] = tap_res
+                    out["ui_epoch"] = tap_res.get("ui_epoch", self.ui_epoch)
+                out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return out
+
+            if attempt > 0 and snap.ui_hash and snap.ui_hash == prev_hash:
+                end_of_list = True
+                break
+            prev_hash = snap.ui_hash
+            if attempt >= m_swipes:
+                break
+
+            self.swipe(
+                direction=direction,
+                distance_ratio=distance_ratio,
+                duration_ms=duration_ms,
+                cancel_token=cancel_token,
+            )
+            swipes_done += 1
+            if eff_settle > 0.0:
+                cancellable_sleep(cancel_token, eff_settle)
+
+        return {
+            "found": False,
+            "swipes": swipes_done,
+            "end_of_list": end_of_list,
+            "ui_epoch": last_snap.ui_epoch if last_snap is not None else self.ui_epoch,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    def collect_list(
+        self,
+        *,
+        direction: str = "down",
+        max_pages: int = 4,
+        max_items: int = 40,
+        distance_ratio: float = 0.60,
+        duration_ms: int = 280,
+        settle_sec: float = 0.35,
+        clickable_only: bool = False,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Scroll and aggregate deduplicated list items locally across pages for single-turn synthesis."""
+        if direction not in ("up", "down", "left", "right"):
+            raise ValueError(f"direction must be up|down|left|right, got {direction!r}")
+        m_pages = _require_int(max_pages, "max_pages", min_val=1)
+        if m_pages > 10:
+            raise ValueError(f"max_pages must be in 1..10, got {m_pages}")
+        m_items = _require_int(max_items, "max_items", min_val=1)
+        if m_items > 100:
+            raise ValueError(f"max_items must be in 1..100, got {m_items}")
+        _, eff_settle = self._validate_observe_after("none", settle_sec)
+
+        t0 = time.perf_counter()
+        items: list[dict[str, Any]] = []
+        item_keys: list[tuple[str, str, str]] = []
+        seen_keys: set[tuple[str, str, str]] = set()
+        pages_scanned = 0
+        swipes_done = 0
+        end_of_list = False
+        prev_hash = ""
+        last_snap: UiSnapshot | None = None
+
+        for page in range(m_pages):
+            if cancel_token is not None:
+                cancel_token.check()
+            snap = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
+            last_snap = snap
+            pages_scanned += 1
+
+            if page > 0 and snap.ui_hash and snap.ui_hash == prev_hash:
+                end_of_list = True
+                break
+            prev_hash = snap.ui_hash
+
+            new_on_page = 0
+            for el in snap.elements:
+                if clickable_only and not (el.clickable or el.editable):
+                    continue
+                if not (el.text or el.desc):
+                    continue
+                key = (el.text, el.desc, el.res_id)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                entry: dict[str, Any] = {"page": page}
+                if el.text:
+                    entry["text"] = el.text
+                if el.desc:
+                    entry["desc"] = el.desc
+                if el.res_id:
+                    entry["id"] = el.res_id
+                if el.clickable:
+                    entry["clickable"] = True
+                items.append(entry)
+                item_keys.append(key)
+                new_on_page += 1
+                if len(items) >= m_items:
+                    break
+
+            if len(items) >= m_items:
+                break
+            if page > 0 and new_on_page == 0:
+                end_of_list = True
+                break
+            if page + 1 >= m_pages:
+                break
+
+            self.swipe(
+                direction=direction,
+                distance_ratio=distance_ratio,
+                duration_ms=duration_ms,
+                cancel_token=cancel_token,
+            )
+            swipes_done += 1
+            if eff_settle > 0.0:
+                cancellable_sleep(cancel_token, eff_settle)
+
+        # Attach live `#ref` ONLY to items still visible on the final snapshot (prevents stale off-screen taps)
+        if last_snap is not None:
+            live_refs: dict[tuple[str, str, str], int] = {}
+            for el in last_snap.elements:
+                live_refs.setdefault((el.text, el.desc, el.res_id), el.ref)
+            for key, entry in zip(item_keys, items):
+                if key in live_refs:
+                    entry["ref"] = live_refs[key]
+
+        return {
+            "ok": True,
+            "pages_scanned": pages_scanned,
+            "swipes": swipes_done,
+            "count": len(items),
+            "end_of_list": end_of_list,
+            "truncated": len(items) >= m_items,
+            "ui_epoch": last_snap.ui_epoch if last_snap is not None else self.ui_epoch,
+            "items": items,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    def _check_plan_expect(
+        self,
+        expect: dict[str, Any],
+        *,
+        cancel_token: CancelLike | None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Evaluate a fail-fast step assertion (`package`, `text`, `desc`, `res_id`, `ime_visible`)."""
+        e_pkg = expect.get("package")
+        e_text = expect.get("text")
+        e_desc = expect.get("desc")
+        e_res_id = expect.get("res_id")
+        e_ime = expect.get("ime_visible")
+        e_exact = bool(expect.get("exact", False))
+        e_timeout = float(expect.get("timeout_sec", 1.5))
+        if not math.isfinite(e_timeout) or not (0.0 <= e_timeout <= 10.0):
+            raise ValueError(f"expect.timeout_sec must be in [0.0, 10.0], got {e_timeout!r}")
+
+        if e_pkg is not None or e_text is not None or e_desc is not None or e_res_id is not None:
+            wres = self.wait_for(
+                text=e_text,
+                desc=e_desc,
+                res_id=e_res_id,
+                package=e_pkg,
+                exact=e_exact,
+                timeout_sec=max(0.1, e_timeout),
+                poll_interval_sec=0.25,
+                cancel_token=cancel_token,
+            )
+            if not wres.get("found"):
+                return False, {"reason": "expect_wait_timeout", "expect": expect, "wait": wres}
+
+        if e_ime is not None:
+            if not isinstance(e_ime, bool):
+                raise ValueError("expect.ime_visible must be a boolean")
+            deadline = time.monotonic() + e_timeout
+            while True:
+                st = self.state(cancel_token=cancel_token)
+                if st.ime_visible == e_ime:
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False, {"reason": "expect_ime_mismatch", "expected": e_ime, "actual": st.ime_visible}
+                cancellable_sleep(cancel_token, min(0.2, rem))
+
+        return True, {"ok": True}
+
+    def run_plan(
+        self,
+        steps: Sequence[dict[str, Any]],
+        *,
+        settle_sec: float = 0.25,
+        observe_after: str = "diff",
+        max_steps: int = 5,
+        cancel_token: CancelLike | None = None,
+    ) -> dict[str, Any]:
+        """Execute a controlled speculative micro-plan (2-3 steps typical, hard cap 5) under 5 safety laws.
+
+        Laws enforced:
+        1) Hard cap `1 <= len(steps) <= max_steps <= 5`.
+        2) NO batch `confirm_token` (sensitive actions must be confirmed individually).
+        3) NO stale `#ref` in steps with `idx >= 1` (use text/desc/res_id locators after step 0).
+        4) Irreversibility fence: non-final steps cannot submit, press Enter, or tap commit/send/delete targets.
+        5) Per-step fresh `ActionGuard` + atomic halt on `GuardBlockedError` or failed `expect` assertions.
+        """
+        cap = _require_int(max_steps, "max_steps", min_val=1)
+        if cap > 5:
+            raise ValueError(f"max_steps must be in 1..5, got {cap}")
+        if isinstance(steps, (str, bytes)) or not steps:
+            raise ValueError("steps must be a non-empty list of step objects")
+        step_list = list(steps)
+        if len(step_list) > cap:
+            raise ValueError(f"phone_plan hard cap is {cap} steps, got {len(step_list)}")
+        obs_mode, base_settle = self._validate_observe_after(observe_after, settle_sec)
+
+        allowed_ops = frozenset(
+            {"tap", "double_tap", "swipe", "input", "key", "wait", "launch", "open_deeplink", "open_setting", "sleep"}
+        )
+
+        def _p_bool(d: dict[str, Any], key: str, default: bool, step_i: int) -> bool:
+            v = d.get(key)
+            if v is None:
+                return default
+            if not isinstance(v, bool):
+                raise ValueError(f"Plan step #{step_i} {key!r} must be a boolean, got {v!r}")
+            return v
+
+        def _p_int(d: dict[str, Any], key: str, default: int | None, step_i: int) -> int | None:
+            v = d.get(key)
+            if v is None:
+                return default
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise ValueError(f"Plan step #{step_i} {key!r} must be an integer, got {v!r}")
+            return v
+
+        def _p_num(d: dict[str, Any], key: str, default: float, step_i: int) -> float:
+            v = d.get(key)
+            if v is None:
+                return default
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                raise ValueError(f"Plan step #{step_i} {key!r} must be a finite number, got {v!r}")
+            return float(v)
+
+        # Upfront static validation (Laws 1-4) BEFORE touching the phone
+        for idx, step in enumerate(step_list):
+            if not isinstance(step, dict):
+                raise ValueError(f"Plan step #{idx} must be a dict, got {type(step).__name__}")
+            op = step.get("op")
+            if not isinstance(op, str) or op not in allowed_ops:
+                raise ValueError(f"Plan step #{idx} has unsupported op {op!r}; allowed: {sorted(allowed_ops)}")
+            # Law 2: Never allow confirm_token in speculative batches
+            if step.get("confirm_token"):
+                raise ValueError(
+                    f"Plan step #{idx} cannot specify confirm_token; sensitive actions must be confirmed individually"
+                )
+            step_ref = _p_int(step, "ref", None, idx)
+            # Law 3: Never allow stale #ref in step index >= 1
+            if idx >= 1 and step_ref is not None:
+                raise ValueError(
+                    f"Plan step #{idx} cannot use #ref because earlier steps mutate the UI tree; use text/desc/res_id locator"
+                )
+            # Law 4: Irreversibility fence on non-final steps
+            is_final = idx == len(step_list) - 1
+            if not is_final:
+                if op == "input" and _p_bool(step, "submit", False, idx):
+                    raise ValueError(f"Non-final plan step #{idx} cannot set submit=true (irreversibility fence)")
+                if op == "key":
+                    if step.get("key") is None:
+                        raise ValueError(f"Plan step #{idx} op='key' requires 'key'")
+                    kc = resolve_keycode(step["key"]).lower()
+                    if kc in ("keycode_enter", "keycode_dpad_center"):
+                        raise ValueError(f"Non-final plan step #{idx} cannot press submit key {kc!r} (irreversibility fence)")
+                if op in ("tap", "double_tap"):
+                    probe_parts: list[str] = []
+                    for field in ("text", "desc", "res_id"):
+                        v = step.get(field)
+                        if isinstance(v, str) and v.strip():
+                            probe_parts.append(v.strip())
+                    if idx == 0 and step_ref is not None:
+                        with self._mu:
+                            el0 = self._ui_cache.find_by_ref(step_ref) if self._ui_cache is not None else None
+                        if el0 is not None:
+                            probe_parts.extend([el0.text, el0.desc])
+                    probe_text = " ".join(probe_parts).replace(" · ", " ").lower()
+                    probe_compact = probe_text.replace(" ", "")
+                    for kw in _PLAN_IRREVERSIBLE_NONFINAL_KEYWORDS:
+                        k = kw.lower()
+                        if k in probe_text or (not k.isascii() and k in probe_compact):
+                            raise ValueError(
+                                f"Non-final plan step #{idx} targets irreversible keyword {kw!r} (irreversibility fence)"
+                            )
+            exp = step.get("expect")
+            if exp is not None and not isinstance(exp, dict):
+                raise ValueError(f"Plan step #{idx} 'expect' must be an object")
+
+        t0 = time.perf_counter()
+        plan_before_state = self.state(cancel_token=cancel_token)
+        with self._mu:
+            plan_before_ui = self._ui_cache
+        step_results: list[dict[str, Any]] = []
+
+        for idx, step in enumerate(step_list):
+            if cancel_token is not None:
+                cancel_token.check()
+            op = str(step["op"])
+            step_settle = _p_num(step, "settle_sec", base_settle, idx)
+            if not (0.0 <= step_settle <= 5.0):
+                raise ValueError(f"Plan step #{idx} settle_sec must be in [0.0, 5.0]")
+
+            try:
+                if op == "tap":
+                    lp = _p_int(step, "long_press_ms", 0, idx)
+                    assert lp is not None
+                    res = self.tap(
+                        x=step.get("x"),
+                        y=step.get("y"),
+                        ref=_p_int(step, "ref", None, idx),
+                        expected_epoch=_p_int(step, "expected_epoch", None, idx),
+                        text=step.get("text"),
+                        desc=step.get("desc"),
+                        res_id=step.get("res_id"),
+                        exact=_p_bool(step, "exact", False, idx),
+                        normalized=_p_bool(step, "normalized", False, idx),
+                        long_press_ms=lp,
+                        cancel_token=cancel_token,
+                    )
+                elif op == "double_tap":
+                    iv = _p_int(step, "interval_ms", 80, idx)
+                    assert iv is not None
+                    res = self.double_tap(
+                        x=step.get("x"),
+                        y=step.get("y"),
+                        ref=_p_int(step, "ref", None, idx),
+                        expected_epoch=_p_int(step, "expected_epoch", None, idx),
+                        text=step.get("text"),
+                        desc=step.get("desc"),
+                        res_id=step.get("res_id"),
+                        exact=_p_bool(step, "exact", False, idx),
+                        normalized=_p_bool(step, "normalized", False, idx),
+                        interval_ms=iv,
+                        cancel_token=cancel_token,
+                    )
+                elif op == "swipe":
+                    dur = _p_int(step, "duration_ms", 280, idx)
+                    assert dur is not None
+                    res = self.swipe(
+                        direction=step.get("direction"),
+                        x1=step.get("x1"),
+                        y1=step.get("y1"),
+                        x2=step.get("x2"),
+                        y2=step.get("y2"),
+                        normalized=_p_bool(step, "normalized", False, idx),
+                        distance_ratio=_p_num(step, "distance_ratio", 0.55, idx),
+                        duration_ms=dur,
+                        cancel_token=cancel_token,
+                    )
+                elif op == "input":
+                    if "text" not in step or not isinstance(step["text"], str):
+                        raise ValueError(f"Plan step #{idx} op='input' requires string 'text'")
+                    res = self.input_text(
+                        step["text"],
+                        ref=_p_int(step, "ref", None, idx),
+                        expected_epoch=_p_int(step, "expected_epoch", None, idx),
+                        locator_text=step.get("locator_text"),
+                        desc=step.get("desc"),
+                        res_id=step.get("res_id"),
+                        strategy=str(step.get("strategy", "auto")),
+                        clear_first=_p_bool(step, "clear_first", False, idx),
+                        submit=_p_bool(step, "submit", False, idx),
+                        clear_clipboard_after=_p_bool(step, "clear_clipboard_after", False, idx),
+                        restore_clipboard=_p_bool(step, "restore_clipboard", False, idx),
+                        cancel_token=cancel_token,
+                    )
+                elif op == "key":
+                    if step.get("key") is None:
+                        raise ValueError(f"Plan step #{idx} op='key' requires 'key'")
+                    res = self.key(
+                        step["key"],
+                        long_press=_p_bool(step, "long_press", False, idx),
+                        cancel_token=cancel_token,
+                    )
+                elif op == "wait":
+                    res = self.wait_for(
+                        text=step.get("text"),
+                        desc=step.get("desc"),
+                        res_id=step.get("res_id"),
+                        package=step.get("package"),
+                        exact=_p_bool(step, "exact", False, idx),
+                        timeout_sec=_p_num(step, "timeout_sec", 5.0, idx),
+                        poll_interval_sec=_p_num(step, "poll_interval_sec", 0.35, idx),
+                        cancel_token=cancel_token,
+                    )
+                    if not res.get("found"):
+                        step_results.append({"index": idx, "op": op, "ok": False, "result": res})
+                        return self._finalize_plan_result(
+                            ok=False,
+                            total_steps=len(step_list),
+                            completed_steps=idx,
+                            failed_step_index=idx,
+                            error="wait_timeout",
+                            message=f"Plan step #{idx} wait timed out",
+                            step_results=step_results,
+                            observe_after=obs_mode,
+                            before_state=plan_before_state,
+                            before_ui=plan_before_ui,
+                            started_at=t0,
+                            cancel_token=cancel_token,
+                        )
+                elif op == "launch":
+                    res = self.launch_app(str(step.get("app", "")), cancel_token=cancel_token)
+                elif op == "open_deeplink":
+                    res = self.open_deeplink(
+                        str(step.get("app", "")),
+                        str(step.get("route", "")),
+                        step.get("params"),
+                        cancel_token=cancel_token,
+                    )
+                elif op == "open_setting":
+                    res = self.open_setting(
+                        str(step.get("setting", "")),
+                        package=step.get("package"),
+                        cancel_token=cancel_token,
+                    )
+                else:  # op == "sleep"
+                    sec = float(step.get("seconds", 0.3))
+                    if not math.isfinite(sec) or not (0.0 <= sec <= 5.0):
+                        raise ValueError(f"Plan step #{idx} sleep seconds must be in [0.0, 5.0]")
+                    cancellable_sleep(cancel_token, sec)
+                    res = {"ok": True, "action": "sleep", "seconds": sec}
+            except GuardBlockedError as exc:
+                conf = dict(exc.confirmation)
+                conf["completed_steps"] = idx
+                conf["failed_step_index"] = idx
+                conf["total_steps"] = len(step_list)
+                raise GuardBlockedError(str(exc), confirmation=conf) from exc
+            except TaskCancelledError:
+                raise
+            except (ElementNotFoundError, StaleElementError, AdbTransportError) as exc:
+                step_results.append({"index": idx, "op": op, "ok": False, "error": exc.code, "message": str(exc)})
+                return self._finalize_plan_result(
+                    ok=False,
+                    total_steps=len(step_list),
+                    completed_steps=idx,
+                    failed_step_index=idx,
+                    error=exc.code,
+                    message=str(exc),
+                    step_results=step_results,
+                    observe_after=obs_mode,
+                    before_state=plan_before_state,
+                    before_ui=plan_before_ui,
+                    started_at=t0,
+                    cancel_token=cancel_token,
+                )
+
+            step_results.append({"index": idx, "op": op, "ok": True, "result": res})
+
+            if idx < len(step_list) - 1 and step_settle > 0.0 and op not in ("wait", "sleep"):
+                cancellable_sleep(cancel_token, step_settle)
+
+            exp = step.get("expect")
+            if exp:
+                ok_exp, exp_detail = self._check_plan_expect(exp, cancel_token=cancel_token)
+                if not ok_exp:
+                    step_results[-1]["expect_failed"] = exp_detail
+                    return self._finalize_plan_result(
+                        ok=False,
+                        total_steps=len(step_list),
+                        completed_steps=idx + 1,
+                        failed_step_index=idx,
+                        error="expect_failed",
+                        message=f"Plan step #{idx} post-assertion failed: {exp_detail.get('reason')}",
+                        step_results=step_results,
+                        observe_after=obs_mode,
+                        before_state=plan_before_state,
+                        before_ui=plan_before_ui,
+                        started_at=t0,
+                        cancel_token=cancel_token,
+                    )
+
+        if base_settle > 0.0 and obs_mode != "none":
+            cancellable_sleep(cancel_token, base_settle)
+        return self._finalize_plan_result(
+            ok=True,
+            total_steps=len(step_list),
+            completed_steps=len(step_list),
+            failed_step_index=None,
+            error=None,
+            message=None,
+            step_results=step_results,
+            observe_after=obs_mode,
+            before_state=plan_before_state,
+            before_ui=plan_before_ui,
+            started_at=t0,
+            cancel_token=cancel_token,
+        )
+
+    def _finalize_plan_result(
+        self,
+        *,
+        ok: bool,
+        total_steps: int,
+        completed_steps: int,
+        failed_step_index: int | None,
+        error: str | None,
+        message: str | None,
+        step_results: list[dict[str, Any]],
+        observe_after: str,
+        before_state: ScreenState,
+        before_ui: UiSnapshot | None,
+        started_at: float,
+        cancel_token: CancelLike | None,
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "ok": ok,
+            "total_steps": total_steps,
+            "completed_steps": completed_steps,
+            "steps": step_results,
+            "elapsed_ms": round((time.perf_counter() - started_at) * 1000.0, 2),
+        }
+        if failed_step_index is not None:
+            out["failed_step_index"] = failed_step_index
+        if error is not None:
+            out["error"] = error
+        if message is not None:
+            out["message"] = message
+        if observe_after != "none":
+            try:
+                obs = self.observe(
+                    include_screenshot=False,
+                    ui_mode="auto",
+                    force_refresh=True,
+                    cancel_token=cancel_token,
+                )
+                out["state"] = obs.state.as_dict()
+                if obs.ui is not None:
+                    out["observation"] = compute_ui_diff(
+                        before_ui,
+                        obs.ui,
+                        before_state=before_state,
+                        after_state=obs.state,
+                        mode=observe_after,
+                        max_chars=self.config.ui.max_chars,
+                    )
+                    out["ui_epoch"] = obs.ui.ui_epoch
+            except TaskCancelledError:
+                raise
+            except AdbTransportError:
+                pass
+        return out
 
     def wait_for(
         self,

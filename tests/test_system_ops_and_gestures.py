@@ -337,10 +337,11 @@ def test_controller_normalized_gestures_system_ops_and_fast_package_wait() -> No
                 phone.wait_for(**bad_kwargs)  # type: ignore[arg-type]
 
         # wait_for(package=...) uses fast state polling and NEVER invokes uiautomator
+        before_wait = tr.uiauto_calls
         tr.pkg = "com.android.settings"
         w = phone.wait_for(package="com.android.settings", timeout_sec=1.0)
         assert w["found"] is True
-        assert tr.uiauto_calls == 0
+        assert tr.uiauto_calls == before_wait
 
         # New L0 fastpath routes: setting:bluetooth, 全局搜索, 收起通知栏
         router = FastPathRouter(phone)

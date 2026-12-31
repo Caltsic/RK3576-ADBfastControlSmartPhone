@@ -156,3 +156,23 @@ PR #5 upgrades `TspiFastUi` and `AdbTransport` with a zero-APK, short-lived burs
    - **Warm parallel `observe()`**: plain **`341.2 ms` avg (min `309.5 ms`)**, `annotate_som=True` **`370.4 ms` avg (min `339.8 ms`, `<= 96 KiB`)**, UI-only (`include_screenshot=False`) **`187.5 ms` avg (min `173.7 ms`)** — **5.5–10× faster** than pre-PR #4 serial `~1,885 ms`.
    - **Graceful `stop_daemon()`**: **`46.3 ms`** (`phone_procs=0`), **idle TTL auto-disconnect**: `phone_procs=0`, **abrupt TCP drop (no `QUIT`)**: `app_process` exits `< 358 ms`, full shell pipeline `0` procs `< 1.1 s` with transparent auto-recovery on next dump; **20-dump soak**: 20/20 PASS on single PID; **one-shot `fastui_daemon=False`**: **`403.1–468.9 ms`** (2.7–3× faster via `System.exit(0)`).
    - **Unlocked E2E & `doctor`**: `6/6 PASS`, `ok=true, hygiene.clean=true` (`bins=0, dex=0, xml=0, stray_engine_processes=0`).
+
+---
+
+## 7. PR #6 Baseline Security Hardening (`V1–V6`) & High-Leverage Primitives (`feat/pr6-security-act-diff-primitives`)
+
+PR #6 formalizes the 4-phase complex-task architecture roadmap ([ARCHITECTURE_AND_ROADMAP.md](ARCHITECTURE_AND_ROADMAP.md)), closes all 6 verified baseline security/correctness defects (`V1–V6`), and introduces zero-dependency round-trip-compression primitives:
+
+1. **Formal Architecture & 4-Phase Roadmap (`docs/ARCHITECTURE_AND_ROADMAP.md`)**:
+   - Unified 5-layer architecture (`L0 FastPath -> L1 Act-and-Diff + Local Loops + Micro-Plan -> L1.5 Skill Compiler -> L2 Agent Core + Stagnation Watchdog -> L3 RK3576 Hybrid Vision/NPU`), grounded in RK3576 3.8 GB RAM and `imx415-cam` hardware realities.
+2. **Baseline Security & Reliability Hardening (`V1–V6`)**:
+   - `V1`: `_ensure_ui_for_guard()` automatically refreshes stale/invalidated UI caches before mutating actions (`guard_ui_max_age_sec = 3.0s`), closing post-mutation blind-spot bypasses without clobbering `#ref` caches during confirmation retries.
+   - `V2`: Pre-prune full-tree keyword/password scan (`raw_has_password`, `raw_critical_modal_hits`, `raw_commit_hits`) + Two-Tier Action-Scoped `ActionGuard` (Tier-A full-screen lock vs Tier-B fail-closed commit gate allowing safe checkout scrolling/editing while blocking commit/generic-confirm/blind-coord/Enter/`submit=True`).
+   - `V3`: Added `com.eg.android.AlipayGphone` and Android/OEM permission-controller packages to `SENSITIVE_PACKAGES`.
+   - `V4`: `AdbTransport.shell()` fails closed on premature `shell,v2` EOF before `ID_EXIT`; `query_screen_state()` fails closed on truncated/failed responses and checks `mViewVisibility=0x0` alongside `isOnScreen=true` to prevent off-screen `FLAG_SECURE` false positives.
+   - `V5`: Viewport-coverage `is_sparse` detection (catching Mini-Program/Canvas chrome-only trees), zone-protected priority budgeting (preserving bottom bars, top action icons, and security buttons under tight `max_nodes`), and `ui_epoch` + `StaleElementError` epoch verification.
+   - `V6`: Async multi-lane `run_mcp_stdio()` (lock-free `phone_fastpath('stop')` preempts blocked `phone_wait`/`phone_plan`/`phone_scroll_find` over stdio), `confirm_token`-aware MCP idle timer hold, `fastui` transient cooldown recovery, and task-aware daemon TTL (`18s` active / `3s` post-task).
+3. **High-Leverage Zero-Dependency Primitives & Sensors (15 MCP Tools)**:
+   - Atomic `Act-and-Diff` (`observe_after="none"|"diff"|"full"` + `compute_ui_diff()`), `phone_plan` (2–5 step controlled speculative micro-plan enforcing 5 safety laws), `phone_scroll_find`, `phone_collect_list`, `phone_observe_roi` (native-resolution ROI crop + local SoM), `SafeDeepLinkRegistry` (`open_deeplink` with `quote(safe="")` + `-p <exact_pkg>`), zero-screenshot IME sensor (`dumpsys input_method`), and Android 16 `cmd app_function list-app-functions` discovery.
+4. **Tier-3 Complex Benchmark Suite (`T8–T14`)**:
+   - Added 7 complex multi-step/recovery/cross-app/guardrail benchmark tasks in `scripts/benchmark_helium.py` (`--tasks complex`).

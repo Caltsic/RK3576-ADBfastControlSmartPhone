@@ -6,7 +6,8 @@ import re
 import shlex
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Mapping
+from urllib.parse import quote
 
 from .exceptions import AdbTransportError
 from .transport import AdbTransport, CancelLike
@@ -389,3 +390,396 @@ def query_system_info(
     )
     res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)
     return parse_system_info_output(res.stdout, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+
+
+# ---------------------------------------------------------------------------
+# SafeDeepLinkRegistry: Read-only / search allowlisted 1-hop Deep-Links
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DeepLinkRoute:
+    """Allowlisted non-sensitive Android deep-link template pinned to an exact target package."""
+
+    app: str
+    route: str
+    package: str
+    template: str
+    required_params: tuple[str, ...]
+    description: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "app": self.app,
+            "route": self.route,
+            "package": self.package,
+            "required_params": list(self.required_params),
+            "description": self.description,
+        }
+
+
+_DEEPLINK_APP_ALIASES: dict[str, str] = {
+    "amap": "amap",
+    "gaode": "amap",
+    "高德": "amap",
+    "高德地图": "amap",
+    "bilibili": "bilibili",
+    "b站": "bilibili",
+    "哔哩哔哩": "bilibili",
+    "taobao": "taobao",
+    "淘宝": "taobao",
+    "meituan": "meituan",
+    "美团": "meituan",
+    "douyin": "douyin",
+    "抖音": "douyin",
+}
+
+SAFE_DEEPLINK_ROUTES: dict[tuple[str, str], DeepLinkRoute] = {
+    ("amap", "search"): DeepLinkRoute(
+        app="amap",
+        route="search",
+        package="com.autonavi.minimap",
+        template="androidamap://poi?sourceApplication=tspi&keywords={query}&dev=0",
+        required_params=("query",),
+        description="Search POI/place in Amap (Gaode Maps)",
+    ),
+    ("amap", "route"): DeepLinkRoute(
+        app="amap",
+        route="route",
+        package="com.autonavi.minimap",
+        template="androidamap://route/plan/?sourceApplication=tspi&dname={destination}&dev=0&t=0",
+        required_params=("destination",),
+        description="Open route planning in Amap (Gaode Maps)",
+    ),
+    ("bilibili", "search"): DeepLinkRoute(
+        app="bilibili",
+        route="search",
+        package="tv.danmaku.bili",
+        template="bilibili://search?keyword={query}",
+        required_params=("query",),
+        description="Search videos in Bilibili",
+    ),
+    ("bilibili", "video"): DeepLinkRoute(
+        app="bilibili",
+        route="video",
+        package="tv.danmaku.bili",
+        template="bilibili://video/{bvid}",
+        required_params=("bvid",),
+        description="Open a Bilibili video by BV/AV id",
+    ),
+    ("taobao", "search"): DeepLinkRoute(
+        app="taobao",
+        route="search",
+        package="com.taobao.taobao",
+        template="taobao://s.taobao.com/search?q={query}",
+        required_params=("query",),
+        description="Search products in Taobao",
+    ),
+    ("meituan", "search"): DeepLinkRoute(
+        app="meituan",
+        route="search",
+        package="com.sankuai.meituan",
+        template="imeituan://www.meituan.com/search?q={query}",
+        required_params=("query",),
+        description="Search shops/food in Meituan",
+    ),
+    ("douyin", "search"): DeepLinkRoute(
+        app="douyin",
+        route="search",
+        package="com.ss.android.ugc.aweme",
+        template="snssdk1128://search/tabs?keyword={query}",
+        required_params=("query",),
+        description="Search videos/creators in Douyin",
+    ),
+}
+
+
+def list_safe_deeplinks() -> list[dict[str, Any]]:
+    """Return metadata for all allowlisted read-only/search deep-link templates."""
+    return [r.as_dict() for r in SAFE_DEEPLINK_ROUTES.values()]
+
+
+def build_safe_deeplink(
+    app: str,
+    route: str,
+    params: Mapping[str, Any] | None = None,
+) -> tuple[DeepLinkRoute, str]:
+    """Resolve and strictly URL-encode an allowlisted safe deep-link URI.
+
+    Every parameter is validated (non-empty string, no control chars, <=256 chars) and
+    percent-encoded with `urllib.parse.quote(val, safe="")` to prevent URI/query injection.
+    """
+    if not isinstance(app, str) or not app.strip():
+        raise ValueError("app must be a non-empty string")
+    if not isinstance(route, str) or not route.strip():
+        raise ValueError("route must be a non-empty string")
+    canon_app = _DEEPLINK_APP_ALIASES.get(app.strip().lower(), app.strip().lower())
+    canon_route = route.strip().lower()
+    spec = SAFE_DEEPLINK_ROUTES.get((canon_app, canon_route))
+    if spec is None:
+        supported = ", ".join(f"{a}:{r}" for a, r in sorted(SAFE_DEEPLINK_ROUTES))
+        raise ValueError(f"Unsupported or disallowed deep-link {app!r}:{route!r}. Supported: {supported}")
+
+    raw_params = dict(params or {})
+    encoded: dict[str, str] = {}
+    for key in spec.required_params:
+        val = raw_params.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"Deep-link {spec.app}:{spec.route} requires non-empty string param {key!r}")
+        clean = val.strip()
+        if len(clean) > 256:
+            raise ValueError(f"Deep-link param {key!r} exceeds 256 chars")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+            raise ValueError(f"Deep-link param {key!r} must not contain control characters")
+        if key == "bvid" and not re.match(r"^[A-Za-z0-9_-]{3,32}$", clean):
+            raise ValueError(f"Invalid Bilibili video id: {clean!r}")
+        encoded[key] = quote(clean, safe="")
+    uri = spec.template.format(**encoded)
+    return spec, uri
+
+
+def open_deeplink(
+    transport: AdbTransport,
+    serial: str,
+    app: str,
+    route: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    cancel_token: CancelLike | None = None,
+) -> dict[str, Any]:
+    """Open an allowlisted read-only/search deep-link pinned to `-p <exact_package>`."""
+    spec, uri = build_safe_deeplink(app, route, params)
+    t0 = time.perf_counter()
+    cmd = (
+        f"am start -W -a android.intent.action.VIEW "
+        f"-p {shlex.quote(spec.package)} -d {shlex.quote(uri)}"
+    )
+    res = transport.shell(serial, cmd, timeout_sec=12.0, cancel_token=cancel_token)
+    if _check_am_start_failed(res.ok, res.combined):
+        raise AdbTransportError(
+            f"Failed to open deep-link {spec.app}:{spec.route} ({spec.package}): {res.combined[:260]}",
+            details={"app": spec.app, "route": spec.route, "package": spec.package, "uri": uri},
+        )
+    return {
+        "ok": True,
+        "action": "open_deeplink",
+        "app": spec.app,
+        "route": spec.route,
+        "package": spec.package,
+        "uri": uri,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Zero-Screenshot IME Sensor (`dumpsys input_method`)
+# ---------------------------------------------------------------------------
+
+_IME_ACTION_MAP: dict[int, str] = {
+    0: "unspecified",
+    1: "none",
+    2: "go",
+    3: "search",
+    4: "send",
+    5: "next",
+    6: "done",
+    7: "previous",
+}
+_IME_INT_RE = re.compile(r"\binputType=(0x[0-9a-fA-F]+|\d+)")
+_IME_OPT_RE = re.compile(r"\bimeOptions=(0x[0-9a-fA-F]+|\d+)")
+_IME_FOCUSED_RE = re.compile(r"mCurFocusedWindow=Window\{[0-9a-fA-F]+\s+u\d+\s+([^}\r\n]+)\}")
+_IME_FRAME_RE = re.compile(r"(?:mShownFrame|contentInsets|visibleInsets)=.*?\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+
+def _is_password_input_type(input_type: int) -> bool:
+    cls = input_type & 0x0000000F
+    var = input_type & 0x00000FF0
+    if cls == 0x1 and var in (0x80, 0x90, 0xE0):  # TEXT password / visible password / web password
+        return True
+    if cls == 0x2 and var == 0x10:  # NUMBER password
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class ImeState:
+    """Zero-screenshot IME focus, password-field, Enter-key action, and keyboard geometry snapshot."""
+
+    ime_visible: bool = False
+    field_focused: bool = False
+    focused_window: str = ""
+    input_type: int | None = None
+    is_password_input: bool = False
+    ime_action: str = "unspecified"
+    ime_height_px: int | None = None
+    elapsed_ms: float = 0.0
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "ime_visible": self.ime_visible,
+            "field_focused": self.field_focused,
+            "focused_window": self.focused_window,
+            "is_password_input": self.is_password_input,
+            "ime_action": self.ime_action,
+            "elapsed_ms": self.elapsed_ms,
+        }
+        if self.input_type is not None:
+            out["input_type"] = hex(self.input_type)
+        if self.ime_height_px is not None:
+            out["ime_height_px"] = self.ime_height_px
+        return out
+
+
+def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeState:
+    """Parse `dumpsys input_method` output into structured `ImeState`."""
+    ime_visible = False
+    field_focused = False
+    focused_window = ""
+    input_type: int | None = None
+    ime_options: int | None = None
+    ime_height: int | None = None
+
+    for line in raw_output.splitlines():
+        s = line.strip()
+        if "mInputShown=true" in s or "isInputViewShown=true" in s:
+            ime_visible = True
+        elif "mInputShown=false" in s:
+            ime_visible = False
+        if not focused_window:
+            fm = _IME_FOCUSED_RE.search(s)
+            if fm:
+                focused_window = fm.group(1).strip()
+        if "mServedView=" in s and "null" not in s.split("mServedView=", 1)[1].strip().lower()[:4]:
+            field_focused = True
+        if input_type is None:
+            im = _IME_INT_RE.search(s)
+            if im:
+                try:
+                    input_type = int(im.group(1), 0)
+                    if input_type != 0:
+                        field_focused = True
+                except ValueError:
+                    pass
+        if ime_options is None:
+            om = _IME_OPT_RE.search(s)
+            if om:
+                try:
+                    ime_options = int(om.group(1), 0)
+                except ValueError:
+                    pass
+        if ime_height is None:
+            fr = _IME_FRAME_RE.search(s)
+            if fr:
+                top_y, bot_y = int(fr.group(2)), int(fr.group(4))
+                if bot_y > top_y:
+                    ime_height = bot_y - top_y
+
+    is_pwd = _is_password_input_type(input_type) if input_type is not None else False
+    action_id = (ime_options & 0x000000FF) if ime_options is not None else 0
+    ime_action = _IME_ACTION_MAP.get(action_id, "unspecified")
+
+    return ImeState(
+        ime_visible=ime_visible,
+        field_focused=field_focused,
+        focused_window=focused_window,
+        input_type=input_type,
+        is_password_input=is_pwd,
+        ime_action=ime_action,
+        ime_height_px=ime_height,
+        elapsed_ms=round(elapsed_ms, 2),
+    )
+
+
+def query_ime_state(
+    transport: AdbTransport,
+    serial: str,
+    *,
+    cancel_token: CancelLike | None = None,
+) -> ImeState:
+    """Query live IME visibility, focus, password inputType, and Enter action via `dumpsys input_method`."""
+    t0 = time.perf_counter()
+    cmd = (
+        "dumpsys input_method 2>/dev/null | "
+        "grep -E 'mInputShown=|isInputViewShown=|mCurFocusedWindow=|mServedView=|inputType=|imeOptions=|mShownFrame=' | "
+        "head -n 40"
+    )
+    res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)
+    return parse_ime_state_output(res.stdout, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+
+
+# ---------------------------------------------------------------------------
+# Android 16 AppFunctions Read-Only Discovery (`cmd app_function`)
+# ---------------------------------------------------------------------------
+
+_APP_FUNC_ID_RE = re.compile(r"([A-Za-z0-9_.]+(?:\$[A-Za-z0-9_]+)*#[A-Za-z0-9_]+)")
+
+
+def parse_app_functions_output(
+    raw_output: str,
+    *,
+    ok: bool = True,
+    limit: int = 40,
+    elapsed_ms: float = 0.0,
+) -> dict[str, Any]:
+    """Parse `cmd app_function list-app-functions` output cleanly (Android 16+ / graceful on older SDKs)."""
+    low = raw_output.lower()
+    if (not ok) or any(tok in low for tok in ("can't find service", "unknown service", "not found", "unknown command")):
+        return {
+            "supported": False,
+            "count": 0,
+            "functions": [],
+            "elapsed_ms": round(elapsed_ms, 2),
+        }
+
+    cap = max(1, min(200, int(limit)))
+    funcs: list[dict[str, str]] = []
+    seen: set[str] = set()
+    cur_pkg = ""
+    for line in raw_output.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        pm = re.search(r"(?:package(?:Name)?[=:\s]+)([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)", s)
+        if pm:
+            cur_pkg = pm.group(1)
+        for m in _APP_FUNC_ID_RE.finditer(s):
+            fid = m.group(1)
+            if fid not in seen:
+                seen.add(fid)
+                entry = {"id": fid}
+                if cur_pkg:
+                    entry["package"] = cur_pkg
+                funcs.append(entry)
+
+    return {
+        "supported": True,
+        "count": len(funcs[:cap]),
+        "total_matched": len(funcs),
+        "truncated": len(funcs) > cap,
+        "functions": funcs[:cap],
+        "elapsed_ms": round(elapsed_ms, 2),
+    }
+
+
+def list_app_functions(
+    transport: AdbTransport,
+    serial: str,
+    *,
+    package: str | None = None,
+    limit: int = 40,
+    cancel_token: CancelLike | None = None,
+) -> dict[str, Any]:
+    """Discover registered Android 16 `@AppFunction` entries via `cmd app_function list-app-functions`."""
+    t0 = time.perf_counter()
+    parts = ["cmd", "app_function", "list-app-functions"]
+    if package is not None and package.strip():
+        pkg = validate_package_name(package)
+        parts += ["--package", pkg]
+    cmd = " ".join(shlex.quote(p) for p in parts)
+    res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)
+    return parse_app_functions_output(
+        res.combined,
+        ok=res.ok,
+        limit=limit,
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+    )

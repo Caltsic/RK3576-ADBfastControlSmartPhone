@@ -99,6 +99,12 @@ class ElementNotFoundError(PhoneError):
     code = "element_not_found"
 
 
+class StaleElementError(PhoneError):
+    """Raised when a `#ref` targets an expired, invalidated, or mismatched `ui_epoch` snapshot."""
+
+    code = "stale_element"
+
+
 class LockTimeoutError(PhoneError):
     """Raised when the per-device cross-process lock cannot be acquired in time."""
 

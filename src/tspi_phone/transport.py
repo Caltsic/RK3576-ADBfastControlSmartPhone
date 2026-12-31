@@ -756,12 +756,13 @@ class AdbTransport:
         out_chunks: list[bytes] = []
         err_chunks: list[bytes] = []
         exit_code = 0
+        got_exit = False
         try:
             while True:
                 try:
                     hdr = _recv_exact(sock, 5)
                 except AdbTransportError:
-                    # Clean EOF between frames
+                    # Premature EOF between frames (validated below after cancel check)
                     break
                 pkt_id = hdr[0]
                 pkt_len = struct.unpack("<I", hdr[1:5])[0]
@@ -771,6 +772,7 @@ class AdbTransport:
                 elif pkt_id == _SHELL_V2_STDERR:
                     err_chunks.append(payload)
                 elif pkt_id == _SHELL_V2_EXIT:
+                    got_exit = True
                     if payload:
                         exit_code = payload[0]
                     break
@@ -798,6 +800,14 @@ class AdbTransport:
 
         if cancel_token is not None:
             cancel_token.check()
+        if not got_exit:
+            raise AdbTransportError(
+                f"Unexpected EOF from ADB shell,v2 stream before ID_EXIT: {shell_cmd[:80]}",
+                details={
+                    "stage": "shell_v2_premature_eof",
+                    "stdout_bytes": sum(len(c) for c in out_chunks),
+                },
+            )
         dt_ms = (time.perf_counter() - t0) * 1000.0
         return ShellResult(
             stdout=b"".join(out_chunks).decode("utf-8", errors="replace"),

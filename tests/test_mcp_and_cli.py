@@ -88,7 +88,7 @@ def test_mcp_initialize_observe_and_guard_confirm_roundtrip(tmp_path: Path, monk
 
         tools = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, session)
         assert tools is not None
-        assert len(tools["result"]["tools"]) == len(TOOL_DEFINITIONS) == 11
+        assert len(tools["result"]["tools"]) == len(TOOL_DEFINITIONS) == 15
 
         # Status with include_sysinfo=true returns battery/wifi/bt/volume
         st_sys = handle_jsonrpc_message(

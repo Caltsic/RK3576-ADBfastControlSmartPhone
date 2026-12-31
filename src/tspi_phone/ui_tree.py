@@ -2,17 +2,90 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Sequence
 
 from .config import UiBudgetConfig
 from .exceptions import AdbTransportError
 from .fastui_dex import FastUiSession
 from .transport import AdbTransport, CancelLike
+
+# Tier-A full-screen lock keywords: password entry, destructive OS/account dialogs (always lock whole screen)
+CRITICAL_MODAL_KEYWORDS: tuple[str, ...] = (
+    "输入支付密码",
+    "支付密码",
+    "验证支付密码",
+    "恢复出厂",
+    "清除所有数据",
+    "格式化",
+    "确认卸载",
+    "激活设备管理器",
+    "永久删除",
+    "注销账号",
+    "enter payment password",
+    "factory reset",
+    "erase all data",
+    "delete account",
+)
+
+# Tier-B commit/payment action keywords: block target clicks, generic confirm verbs, blind coords, and submit/enter
+COMMIT_UI_KEYWORDS: tuple[str, ...] = (
+    "确认支付",
+    "立即支付",
+    "确认付款",
+    "立即付款",
+    "去支付",
+    "确认转账",
+    "立即转账",
+    "提交订单",
+    "立即下单",
+    "确认下单",
+    "授权登录",
+    "confirm payment",
+    "pay now",
+    "complete purchase",
+    "transfer money",
+    "place order",
+)
+
+# Tier-B passive payment-method labels: block if tapped directly, do NOT deadlock scrolling/editing on checkout pages
+PASSIVE_PAYMENT_KEYWORDS: tuple[str, ...] = (
+    "免密支付",
+    "刷脸支付",
+    "指纹支付",
+    "微信支付",
+    "支付宝支付",
+    "云闪付",
+)
+
+# Generic confirmation verbs blocked fail-closed whenever a screen carries COMMIT_UI_KEYWORDS
+GENERIC_CONFIRM_KEYWORDS: tuple[str, ...] = (
+    "确定",
+    "确认",
+    "下一步",
+    "继续",
+    "同意",
+    "允许",
+    "提交",
+    "发送",
+    "ok",
+    "confirm",
+    "continue",
+    "agree",
+    "allow",
+    "submit",
+    "send",
+)
+
+# Combined legacy export preserving backwards compatibility with `guard.SENSITIVE_UI_KEYWORDS`
+SENSITIVE_UI_KEYWORDS: tuple[str, ...] = (
+    CRITICAL_MODAL_KEYWORDS + COMMIT_UI_KEYWORDS + PASSIVE_PAYMENT_KEYWORDS
+)
 
 _FASTUI_FATAL_TOKENS: tuple[str, ...] = (
     "ClassNotFoundException",
@@ -128,7 +201,7 @@ class UiElement:
 
 @dataclass(frozen=True)
 class UiSnapshot:
-    """Pruned, token-budgeted UI snapshot with `#ref` lookup and locator helpers."""
+    """Pruned, token-budgeted UI snapshot with `#ref` lookup, `ui_epoch`, and pre-prune security scan."""
 
     mode: str
     elements: tuple[UiElement, ...]
@@ -142,6 +215,14 @@ class UiSnapshot:
     degraded_from: str | None = None
     degraded_reason: str | None = None
     text_omitted: bool = False
+    ui_epoch: int = 0
+    ui_hash: str = ""
+    viewport_coverage: float = 0.0
+    content_zone_labeled: int = -1
+    raw_has_password: bool = False
+    raw_critical_modal_hits: tuple[str, ...] = ()
+    raw_commit_hits: tuple[str, ...] = ()
+    raw_passive_hits: tuple[str, ...] = ()
 
     def find_by_ref(self, ref: int) -> UiElement | None:
         for el in self.elements:
@@ -207,7 +288,7 @@ class UiSnapshot:
         return out
 
     def has_password_field(self) -> bool:
-        return any(el.password for el in self.elements)
+        return self.raw_has_password or any(el.password for el in self.elements)
 
     def visible_texts(self) -> list[str]:
         texts: list[str] = []
@@ -220,13 +301,22 @@ class UiSnapshot:
 
     @property
     def is_sparse(self) -> bool:
-        """True when the UI tree lacks actionable text/labels (e.g. Canvas, video, Flutter, WebView)."""
+        """True when the UI tree lacks actionable content coverage (Canvas, video, Flutter, Mini-Programs)."""
         if not self.elements:
             return True
         if self.text_omitted:
             return False
         labeled_or_editable = sum(1 for el in self.elements if el.text or el.desc or el.editable)
-        return labeled_or_editable == 0 and len(self.elements) <= 2
+        if labeled_or_editable == 0 and len(self.elements) <= 2:
+            return True
+        # Viewport-coverage sparsity (V5): detect hybrid/WebView/Mini-Program screens that only
+        # expose native top/bottom navigation chrome while the middle 80% viewport is opaque/sparse.
+        if self.content_zone_labeled >= 0:
+            if self.content_zone_labeled == 0:
+                return True
+            if self.content_zone_labeled <= 2 and self.viewport_coverage < 0.025:
+                return True
+        return False
 
     def _base_meta_dict(self, *, count: int, elements: list[dict[str, Any]]) -> dict[str, Any]:
         reason_str = (
@@ -241,6 +331,10 @@ class UiSnapshot:
             "elapsed_ms": self.elapsed_ms,
             "elements": elements,
         }
+        if self.ui_epoch > 0:
+            out["ui_epoch"] = self.ui_epoch
+        if self.ui_hash:
+            out["ui_hash"] = self.ui_hash
         if self.source:
             out["source"] = self.source
         if self.cached:
@@ -431,12 +525,231 @@ def _collect_foldable_child_labels(
     return text_labels, desc_labels, res_ids, interactive_roots, lossless_ok
 
 
-def parse_uiautomator_xml(
+def _normalize_kw_text(raw: str) -> str:
+    return raw.replace(_FOLD_SEP, " ").lower()
+
+
+def _scan_security_keywords(texts: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Scan raw pre-prune texts for Tier-A critical modal, Tier-B commit, and Tier-B passive payment hits."""
+    joined_space = " ".join(_normalize_kw_text(t) for t in texts if t)
+    joined_compact = joined_space.replace(" ", "")
+    crit: list[str] = []
+    commit: list[str] = []
+    passive: list[str] = []
+    for kw in CRITICAL_MODAL_KEYWORDS:
+        k = kw.lower()
+        if k in joined_space or (not k.isascii() and k in joined_compact):
+            crit.append(kw)
+    for kw in COMMIT_UI_KEYWORDS:
+        k = kw.lower()
+        if k in joined_space or (not k.isascii() and k in joined_compact):
+            commit.append(kw)
+    for kw in PASSIVE_PAYMENT_KEYWORDS:
+        k = kw.lower()
+        if k in joined_space or (not k.isascii() and k in joined_compact):
+            passive.append(kw)
+    return tuple(crit), tuple(commit), tuple(passive)
+
+
+def compute_ui_hash(elements: Sequence[UiElement]) -> str:
+    """Compute a deterministic short structural hash of pruned UI elements."""
+    h = hashlib.sha256()
+    for el in elements:
+        l, t, r, b = el.bounds
+        # Quantize bounds to 16px buckets to absorb tiny scroll/cursor jitter
+        rec = f"{el.cls}|{el.res_id}|{el.text}|{el.desc}|{l // 16},{t // 16},{r // 16},{b // 16}|{int(el.clickable)}{int(el.editable)}{int(el.checked)}{int(el.focused)}{int(el.enabled)}\n"
+        h.update(rec.encode("utf-8"))
+    return h.hexdigest()[:12]
+
+
+def _compute_viewport_metrics(
+    elements: Sequence[UiElement],
+    root_area: int,
+    root_height: int,
+) -> tuple[float, int]:
+    """Compute content-zone (middle 80% viewport) coverage ratio and labeled/editable element count.
+
+    Returns `(0.0, -1)` when no full-screen phone root viewport (`root_area < 200_000`) is present.
+    """
+    if root_area < 200_000 or root_height < 400:
+        return 0.0, -1
+    top_bar = int(root_height * 0.10)
+    bot_bar = int(root_height * 0.90)
+    content_area = max(1.0, root_area * 0.80)
+    covered = 0
+    content_labeled = 0
+    for el in elements:
+        if not (el.text or el.desc or el.editable):
+            continue
+        if el.area >= 0.60 * root_area:
+            continue
+        _, cy = el.center
+        if top_bar <= cy <= bot_bar:
+            content_labeled += 1
+            covered += el.area
+    return round(min(1.0, covered / content_area), 4), content_labeled
+
+
+def compute_ui_diff(
+    before: UiSnapshot | None,
+    after: UiSnapshot,
+    *,
+    before_state: Any | None = None,
+    after_state: Any | None = None,
+    mode: str = "diff",
+    max_chars: int = 4500,
+) -> dict[str, Any]:
+    """Compute compact semantic delta between two UI snapshots for atomic `Act-and-Diff`."""
+    state_delta: dict[str, Any] = {}
+    navigated = False
+    ime_toggled = False
+    window_changed = False
+    if before_state is not None and after_state is not None:
+        if before_state.package != after_state.package:
+            state_delta["package"] = f"{before_state.package} -> {after_state.package}"
+            navigated = True
+        if before_state.activity != after_state.activity:
+            state_delta["activity"] = f"{before_state.activity} -> {after_state.activity}"
+            navigated = True
+        if before_state.focused_window != after_state.focused_window:
+            state_delta["focused_window"] = f"{before_state.focused_window} -> {after_state.focused_window}"
+            window_changed = True
+        if before_state.ime_visible != after_state.ime_visible:
+            state_delta["ime_visible"] = after_state.ime_visible
+            ime_toggled = True
+        if before_state.flag_secure != after_state.flag_secure:
+            state_delta["flag_secure"] = after_state.flag_secure
+
+    if before is None or not before.elements:
+        effect = "navigated" if navigated else ("modal_appeared" if window_changed else "ui_updated")
+        out: dict[str, Any] = {
+            "effect": effect,
+            "ui_epoch": after.ui_epoch,
+            "ui_hash": after.ui_hash,
+            "ui": after.to_compact_dict(max_chars=max_chars),
+        }
+        if state_delta:
+            out["state_delta"] = state_delta
+        return out
+
+    same_hash = bool(before.ui_hash and after.ui_hash and before.ui_hash == after.ui_hash)
+    if same_hash and not navigated and not window_changed and not ime_toggled:
+        return {
+            "effect": "unchanged",
+            "ui_epoch": after.ui_epoch,
+            "ui_hash": after.ui_hash,
+            "count": len(after.elements),
+            "sparse": after.is_sparse,
+        }
+    if same_hash and ime_toggled and not navigated and not window_changed:
+        return {
+            "effect": "ime_toggled",
+            "state_delta": state_delta,
+            "ui_epoch": after.ui_epoch,
+            "ui_hash": after.ui_hash,
+            "count": len(after.elements),
+        }
+
+    def _sig_key(el: UiElement) -> tuple[str, str, int, int]:
+        cx, cy = el.center
+        return (el.cls, el.res_id, cx // 48, cy // 48)
+
+    before_by_sig: dict[tuple[str, str, int, int], UiElement] = {}
+    before_exact: set[tuple[str, str, str, str, bool, bool]] = set()
+    for el in before.elements:
+        before_by_sig.setdefault(_sig_key(el), el)
+        before_exact.add((el.cls, el.res_id, el.text, el.desc, el.checked, el.focused))
+
+    after_exact: set[tuple[str, str, str, str, bool, bool]] = set()
+    added: list[dict[str, Any]] = []
+    changed: list[dict[str, Any]] = []
+    for el in after.elements:
+        ek = (el.cls, el.res_id, el.text, el.desc, el.checked, el.focused)
+        after_exact.add(ek)
+        if ek in before_exact:
+            continue
+        prev = before_by_sig.get(_sig_key(el))
+        if prev is not None and (prev.text != el.text or prev.desc != el.desc or prev.checked != el.checked or prev.focused != el.focused):
+            item = el.compact_dict()
+            if prev.text and prev.text != el.text:
+                item["prev_text"] = prev.text
+            changed.append(item)
+        else:
+            added.append(el.compact_dict())
+
+    removed_count = len(before_exact - after_exact)
+    denom = max(1, len(before.elements), len(after.elements))
+    change_ratio = round(min(1.0, (len(added) + len(changed) + removed_count) / float(denom)), 3)
+
+    if navigated:
+        effect = "navigated"
+    elif window_changed:
+        effect = "modal_appeared"
+    elif not added and not changed and removed_count == 0:
+        effect = "ime_toggled" if ime_toggled else "unchanged"
+    else:
+        effect = "ui_updated"
+
+    # Full UI dump on navigation, major screen replacement (>45% change), or explicit `mode="full"`
+    if mode == "full" or navigated or change_ratio > 0.45:
+        out_full: dict[str, Any] = {
+            "effect": effect,
+            "change_ratio": change_ratio,
+            "ui_epoch": after.ui_epoch,
+            "ui_hash": after.ui_hash,
+            "ui": after.to_compact_dict(max_chars=max_chars),
+        }
+        if state_delta:
+            out_full["state_delta"] = state_delta
+        return out_full
+
+    # Enforce strict `max_chars` budget on compact diff payload
+    kept_added: list[dict[str, Any]] = []
+    kept_changed: list[dict[str, Any]] = []
+    used = 180
+    diff_truncated = False
+    for item in changed:
+        clen = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1
+        if used + clen > max_chars:
+            diff_truncated = True
+            break
+        kept_changed.append(item)
+        used += clen
+    for item in added:
+        clen = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1
+        if used + clen > max_chars:
+            diff_truncated = True
+            break
+        kept_added.append(item)
+        used += clen
+
+    out_diff: dict[str, Any] = {
+        "effect": effect,
+        "change_ratio": change_ratio,
+        "ui_epoch": after.ui_epoch,
+        "ui_hash": after.ui_hash,
+        "count": len(after.elements),
+        "added": kept_added,
+        "changed": kept_changed,
+        "removed_count": removed_count,
+    }
+    if state_delta:
+        out_diff["state_delta"] = state_delta
+    if diff_truncated:
+        out_diff["diff_truncated"] = True
+    if after.is_sparse:
+        out_diff["sparse"] = True
+    if after.text_omitted:
+        out_diff["text_omitted"] = True
+    return out_diff
+
+
+def _parse_uiautomator_xml_full(
     raw_output: str,
     *,
     budget: UiBudgetConfig | None = None,
-) -> tuple[list[UiElement], int, bool]:
-    """Parse `uiautomator dump` XML into pruned, semantically folded `#ref` `UiElement` list."""
+) -> tuple[list[UiElement], int, bool, dict[str, Any]]:
+    """Parse `uiautomator dump` XML with pre-prune security scan, zone-protected budget, and viewport metrics."""
     cfg = (budget or UiBudgetConfig()).validated()
     xml_str = _extract_xml_payload(raw_output)
     try:
@@ -448,16 +761,32 @@ def parse_uiautomator_xml(
         ) from exc
 
     total_raw = 0
-    # Compute max valid node area across the entire tree so empty-bounds root wrappers never disable the backdrop guard
     root_area = 0
+    root_height = 0
+    raw_has_password = False
+    raw_texts: list[str] = []
+    # Pre-prune pass: compute viewport geometry AND capture ALL visible text/password flags BEFORE truncation (V2)
     for nd in root.iter("node"):
         total_raw += 1
         nb = _node_bounds(nd)
         if nb is not None:
-            root_area = max(root_area, (nb[2] - nb[0]) * (nb[3] - nb[1]))
+            area = (nb[2] - nb[0]) * (nb[3] - nb[1])
+            if area > root_area:
+                root_area = area
+            if nb[3] > root_height:
+                root_height = nb[3]
+            if nd.attrib.get("password") == "true":
+                raw_has_password = True
+            rt = " ".join(nd.attrib.get("text", "").split())
+            if rt:
+                raw_texts.append(rt)
+            rd = " ".join(nd.attrib.get("content-desc", "").split())
+            if rd and rd != rt:
+                raw_texts.append(rd)
 
     candidates: list[tuple[int, UiElement]] = []
     seen_keys: set[tuple[str, str, tuple[int, int, int, int]]] = set()
+    folded_texts: list[str] = []
 
     def _emit_node(
         node: ET.Element,
@@ -488,15 +817,33 @@ def parse_uiautomator_xml(
             return
         seen_keys.add(dedup_key)
 
-        # Priority: 0 = editable/password, 1 = interactive with label, 2 = labeled text, 3 = interactive unlabeled
-        if editable or password:
+        if text_override:
+            folded_texts.append(text_override)
+        if desc_override:
+            folded_texts.append(desc_override)
+
+        # Zone-protected priority (V5):
+        # 0 = editable/password/focused OR critical/commit action button (never truncated)
+        # 1 = bottom action bar (y >= 0.82H) or top nav/close bar (y <= 0.14H) interactive controls & icons
+        # 2 = other interactive with label
+        # 3 = non-interactive labeled text
+        # 4 = other interactive unlabeled
+        cy = (bounds[1] + bounds[3]) // 2
+        in_protected_zone = root_height >= 400 and (cy >= int(root_height * 0.82) or cy <= int(root_height * 0.14))
+        label_low = _normalize_kw_text(f"{text} {desc}")
+        is_security_action = has_label and any(
+            kw.lower() in label_low for kw in (CRITICAL_MODAL_KEYWORDS + COMMIT_UI_KEYWORDS)
+        )
+        if editable or password or focused or is_security_action:
             prio = 0
-        elif interactive and has_label:
+        elif interactive and in_protected_zone and (bounds[2] - bounds[0]) < (root_height or 10_000):
             prio = 1
-        elif has_label:
+        elif interactive and has_label:
             prio = 2
-        else:
+        elif has_label:
             prio = 3
+        else:
+            prio = 4
 
         candidates.append(
             (
@@ -564,7 +911,29 @@ def parse_uiautomator_xml(
         if top.tag == "node":
             _walk(top)
 
-    return _finalize_ui_candidates(candidates, total_raw, cfg)
+    elements, total_raw_out, truncated = _finalize_ui_candidates(candidates, total_raw, cfg)
+    crit_hits, commit_hits, passive_hits = _scan_security_keywords(raw_texts + folded_texts)
+    vp_cov, content_cnt = _compute_viewport_metrics(elements, root_area, root_height)
+    meta = {
+        "ui_hash": compute_ui_hash(elements),
+        "viewport_coverage": vp_cov,
+        "content_zone_labeled": content_cnt,
+        "raw_has_password": raw_has_password,
+        "raw_critical_modal_hits": crit_hits,
+        "raw_commit_hits": commit_hits,
+        "raw_passive_hits": passive_hits,
+    }
+    return elements, total_raw_out, truncated, meta
+
+
+def parse_uiautomator_xml(
+    raw_output: str,
+    *,
+    budget: UiBudgetConfig | None = None,
+) -> tuple[list[UiElement], int, bool]:
+    """Parse `uiautomator dump` XML into pruned, semantically folded `#ref` `UiElement` list."""
+    elements, total_raw, truncated, _ = _parse_uiautomator_xml_full(raw_output, budget=budget)
+    return elements, total_raw, truncated
 
 
 def parse_dumpsys_top_views(
@@ -749,6 +1118,7 @@ def dump_ui_tree(
             timestamp=time.monotonic(),
             source="dumpsys",
             text_omitted=True,
+            ui_hash=compute_ui_hash(elements),
         )
 
     # Tier 1: zero-waitForIdle transient TspiFastUi DEX via app_process
@@ -774,7 +1144,7 @@ def dump_ui_tree(
                 fast_xml = cand_xml
                 break
             if _has_fastui_fatal_error(cand_xml):
-                fastui.mark_failed()
+                fastui.mark_failed(permanent=True)
                 fast_xml = ""
                 break
             if "null root node" in cand_xml.lower():
@@ -783,11 +1153,11 @@ def dump_ui_tree(
                     details={"stage": "uiautomator_dump", "reason": "fastui_null_root", "output_head": cand_xml[:200]},
                 )
             if not compressed:
-                fastui.mark_failed()
+                fastui.mark_failed(permanent=False)
                 fast_xml = ""
 
         if _has_complete_hierarchy(fast_xml):
-            elements, total_raw, truncated = parse_uiautomator_xml(fast_xml, budget=cfg)
+            elements, total_raw, truncated, meta = _parse_uiautomator_xml_full(fast_xml, budget=cfg)
             dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             return UiSnapshot(
                 mode="full",
@@ -799,6 +1169,7 @@ def dump_ui_tree(
                 timestamp=time.monotonic(),
                 source="fastui",
                 text_omitted=False,
+                **meta,
             )
 
     # Tier 2: stock uiautomator dump streaming via /dev/tty (never creates /sdcard/window_dump.xml)
@@ -829,7 +1200,7 @@ def dump_ui_tree(
                 details={"stage": "uiautomator_dump", "reason": "uiautomator_idle_timeout", "output_head": xml_text[:200]},
             )
 
-    elements, total_raw, truncated = parse_uiautomator_xml(xml_text, budget=cfg)
+    elements, total_raw, truncated, meta = _parse_uiautomator_xml_full(xml_text, budget=cfg)
     dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return UiSnapshot(
         mode="full",
@@ -841,4 +1212,5 @@ def dump_ui_tree(
         timestamp=time.monotonic(),
         source="uiautomator",
         text_omitted=False,
+        **meta,
     )
