@@ -10,6 +10,7 @@ import signal
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from .config import (
@@ -278,8 +279,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "exact": {"type": "boolean"},
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction (default down)."},
                 "max_swipes": {"type": "integer", "description": "Max swipe iterations 0..15 (default 6)."},
-                "distance_ratio": {"type": "number", "description": "Swipe span ratio 0.15..0.85 (default 0.55)."},
-                "duration_ms": {"type": "integer", "description": "Swipe duration ms (default 280)."},
+                "distance_ratio": {"type": "number", "description": "Swipe span ratio 0.15..0.85 (default 0.48)."},
+                "duration_ms": {"type": "integer", "description": "Swipe duration ms (default 500)."},
                 "settle_sec": {"type": "number", "description": "Wait after each swipe in seconds (default 0.3)."},
                 "tap_on_found": {"type": "boolean", "description": "Tap matched element immediately upon finding (guard-checked, default false)."},
                 "observe_after": {"type": "string", "enum": ["none", "diff", "full"], "description": "Post-tap observation when tap_on_found=true (default none)."},
@@ -296,8 +297,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "max_pages": {"type": "integer", "description": "Max pages to scan 1..10 (default 4)."},
                 "max_items": {"type": "integer", "description": "Max deduplicated items 1..100 (default 40)."},
                 "max_chars": {"type": "integer", "description": "Max JSON chars budget for collected items (default 4500)."},
-                "distance_ratio": {"type": "number", "description": "Swipe span ratio (default 0.60)."},
-                "duration_ms": {"type": "integer", "description": "Swipe duration ms (default 280)."},
+                "distance_ratio": {"type": "number", "description": "Swipe span ratio (default 0.45)."},
+                "duration_ms": {"type": "integer", "description": "Swipe duration ms (default 500)."},
                 "settle_sec": {"type": "number", "description": "Wait after each swipe in seconds (default 0.35)."},
                 "clickable_only": {"type": "boolean", "description": "Only keep clickable/editable items (default false)."},
             },
@@ -460,6 +461,7 @@ class MCPPhoneSession:
         self._in_flight: int = 0
         self._closed = False
         self._shutdown_tok = CancellationToken(name="mcp_shutdown")
+        self._session_auto_temps: list[Path] = []
 
     def _cancel_timer_locked(self) -> None:
         self._timer_gen += 1
@@ -519,7 +521,24 @@ class MCPPhoneSession:
         self._ctrl = None
         self._router = None
         if ctrl is not None:
+            for p in getattr(ctrl, "_auto_temp_files", ()):
+                if isinstance(p, Path) and p not in self._session_auto_temps:
+                    self._session_auto_temps.append(p)
             ctrl.close(remove_auto_temps=remove_auto_temps)
+        if remove_auto_temps:
+            for p in self._session_auto_temps:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._session_auto_temps.clear()
+        elif len(self._session_auto_temps) > 8:
+            for p in self._session_auto_temps[:-8]:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._session_auto_temps = self._session_auto_temps[-8:]
 
     def _ensure_ctrl_locked(self, *, cancel_token: Any = None) -> tuple[PhoneController, FastPathRouter]:
         if self._closed:
@@ -748,8 +767,8 @@ class MCPPhoneSession:
             }
         if name == "phone_scroll_find":
             max_swipes = _opt_int(args, "max_swipes", 6)
-            dist = _opt_num(args, "distance_ratio", 0.55)
-            dur = _opt_int(args, "duration_ms", 280)
+            dist = _opt_num(args, "distance_ratio", 0.48)
+            dur = _opt_int(args, "duration_ms", 500)
             settle = _opt_num(args, "settle_sec", 0.3)
             assert max_swipes is not None and dist is not None and dur is not None and settle is not None
             return {
@@ -769,8 +788,8 @@ class MCPPhoneSession:
         max_pages = _opt_int(args, "max_pages", 4)
         max_items = _opt_int(args, "max_items", 40)
         max_chars = _opt_int(args, "max_chars", None)
-        dist = _opt_num(args, "distance_ratio", 0.60)
-        dur = _opt_int(args, "duration_ms", 280)
+        dist = _opt_num(args, "distance_ratio", 0.45)
+        dur = _opt_int(args, "duration_ms", 500)
         settle = _opt_num(args, "settle_sec", 0.35)
         assert max_pages is not None and max_items is not None and dist is not None and dur is not None and settle is not None
         return {

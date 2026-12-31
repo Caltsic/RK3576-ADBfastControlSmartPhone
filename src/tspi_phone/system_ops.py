@@ -205,12 +205,19 @@ def open_setting(
     setting: str,
     *,
     package: str | None = None,
+    clear_top: bool | None = None,
     cancel_token: CancelLike | None = None,
 ) -> dict[str, Any]:
     """Open an Android Settings screen directly via standard Settings Intent action."""
     intent_action = resolve_setting_action(setting)
     t0 = time.perf_counter()
-    cmd_parts = ["am", "start", "-W", "-a", intent_action]
+    use_clear_top = (intent_action == "android.settings.SETTINGS") if clear_top is None else bool(clear_top)
+    cmd_parts = ["am", "start", "-W"]
+    if use_clear_top:
+        # FLAG_ACTIVITY_NEW_TASK (0x10000000) | FLAG_ACTIVITY_CLEAR_TASK (0x00008000) reliably resets
+        # even cross-package Settings subpages (e.g. com.oplus.battery / com.oplus.wirelesssettings) on ColorOS 16
+        cmd_parts += ["-f", "0x10008000"]
+    cmd_parts += ["-a", intent_action]
     resolved_pkg: str | None = None
     if intent_action == "android.settings.APPLICATION_DETAILS_SETTINGS":
         resolved_pkg = validate_package_name(package)
@@ -592,6 +599,7 @@ _IME_EDITOR_PKG_RE = re.compile(r"\bpackageName=([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+
 _IME_FRAME_RE = re.compile(
     r"(?:mShownFrame|contentInsets|visibleInsets)=.*?(?:\[(\d+),(\d+)\]\[(\d+),(\d+)\]|Rect\(\s*(\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\s*\))"
 )
+_IME_SKREGION_RE = re.compile(r"touchableRegion=SkRegion\(\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\)")
 
 
 def _is_password_input_type(input_type: int) -> bool:
@@ -642,6 +650,7 @@ def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeSt
     input_type: int | None = None
     ime_options: int | None = None
     ime_height: int | None = None
+    skregion_height: int | None = None
 
     has_client_section = False
     in_client_section = False
@@ -726,6 +735,19 @@ def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeSt
                 bot_y = int(fr.group(4) if fr.group(4) is not None else fr.group(8))
                 if bot_y > top_y:
                     ime_height = bot_y - top_y
+        if "touchableRegion=" in s:
+            sr = _IME_SKREGION_RE.search(s)
+            if sr:
+                top_y, bot_y = int(sr.group(2)), int(sr.group(4))
+                if bot_y > top_y:
+                    skregion_height = bot_y - top_y
+
+    if ime_height is None and ime_visible and skregion_height is not None:
+        ime_height = skregion_height
+    if not ime_visible and in_service_section:
+        ime_height = None
+    if has_client_section and input_type == 0 and not ime_visible:
+        field_focused = False
 
     if not focused_window and editor_pkg:
         focused_window = editor_pkg
@@ -760,7 +782,7 @@ def query_ime_state(
         "dumpsys input_method 2>/dev/null | "
         "grep -E 'mInputShown=|isInputViewShown=|mDecorViewVisible=|mWindowVisible=|mCurFocusedWindow=|"
         "Input method client state|Input method service state|mServedView=|mCurrentEditorInfo|"
-        "inputType=|imeOptions=|packageName=.*(autofillId|fieldId)|mShownFrame=|contentInsets=|visibleInsets=' | "
+        "inputType=|imeOptions=|packageName=.*(autofillId|fieldId)|mShownFrame=|contentInsets=|visibleInsets=|touchableRegion=' | "
         "tail -n 120"
     )
     res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)

@@ -20,6 +20,8 @@ CRITICAL_MODAL_KEYWORDS: tuple[str, ...] = (
     "输入支付密码",
     "支付密码",
     "验证支付密码",
+    "锁屏密码",
+    "隐私密码",
     "恢复出厂",
     "清除所有数据",
     "格式化",
@@ -648,17 +650,34 @@ def compute_ui_diff(
         if before_state.flag_secure != after_state.flag_secure:
             state_delta["flag_secure"] = after_state.flag_secure
 
+    def _window_effect() -> str:
+        if before_state is not None and after_state is not None:
+            bw = (before_state.focused_window or "").strip()
+            aw = (after_state.focused_window or "").strip()
+            bw_low = bw.lower()
+            overlay_tokens = ("notificationshade", "statusbar", "popupwindow", "dialog", "inputmethod", "keyguard")
+            was_overlay = (not bw) or ("/" not in bw) or any(tok in bw_low for tok in overlay_tokens)
+            back_to_activity = bool(aw) and ("/" in aw) and not any(tok in aw.lower() for tok in overlay_tokens)
+            if was_overlay and back_to_activity:
+                return "modal_dismissed"
+        return "modal_appeared"
+
+    def _fit_full_ui_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
+        env_len = len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))) + 16
+        inner_cap = max(256, max_chars - env_len)
+        envelope["ui"] = after.to_compact_dict(max_chars=inner_cap)
+        return envelope
+
     if before is None or not before.elements:
-        effect = "navigated" if navigated else ("modal_appeared" if window_changed else "ui_updated")
+        effect = "navigated" if navigated else (_window_effect() if window_changed else "ui_updated")
         out: dict[str, Any] = {
             "effect": effect,
             "ui_epoch": after.ui_epoch,
             "ui_hash": after.ui_hash,
-            "ui": after.to_compact_dict(max_chars=max_chars),
         }
         if state_delta:
             out["state_delta"] = state_delta
-        return out
+        return _fit_full_ui_envelope(out)
 
     same_hash = bool(before.ui_hash and after.ui_hash and before.ui_hash == after.ui_hash)
     if mode != "full" and same_hash and not state_delta:
@@ -731,7 +750,7 @@ def compute_ui_diff(
     if navigated:
         effect = "navigated"
     elif window_changed:
-        effect = "modal_appeared"
+        effect = _window_effect()
     elif not added and not changed and removed_count == 0 and not refs_shifted:
         if "flag_secure" in state_delta:
             effect = "ui_updated"
@@ -740,20 +759,19 @@ def compute_ui_diff(
     else:
         effect = "ui_updated"
 
-    # Full UI dump on navigation, major screen replacement (>45% change), #ref shift, or explicit `mode="full"` (R2B-M1)
+    # Full UI dump on navigation, major screen replacement (>45% change), #ref shift, or explicit `mode="full"` (R2B-M1/L1)
     if mode == "full" or navigated or refs_shifted or change_ratio > 0.45:
         out_full: dict[str, Any] = {
             "effect": effect,
             "change_ratio": change_ratio,
             "ui_epoch": after.ui_epoch,
             "ui_hash": after.ui_hash,
-            "ui": after.to_compact_dict(max_chars=max_chars),
         }
         if refs_shifted:
             out_full["refs_shifted"] = True
         if state_delta:
             out_full["state_delta"] = state_delta
-        return out_full
+        return _fit_full_ui_envelope(out_full)
 
     # Enforce strict `max_chars` budget using exact serialized envelope length (L1)
     out_diff: dict[str, Any] = {
