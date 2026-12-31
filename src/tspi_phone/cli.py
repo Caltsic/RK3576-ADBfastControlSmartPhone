@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import signal
 import sys
 from typing import Any, Sequence
@@ -157,6 +158,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sf.add_argument("--exact", action="store_true")
     sp_sf.add_argument("--direction", choices=["up", "down", "left", "right"], default="down")
     sp_sf.add_argument("--max-swipes", type=int, default=6)
+    sp_sf.add_argument("--distance-ratio", type=float, default=0.48)
+    sp_sf.add_argument("--duration-ms", type=int, default=500)
+    sp_sf.add_argument("--settle-sec", type=float, default=0.3)
     sp_sf.add_argument("--tap", dest="tap_on_found", action="store_true")
     sp_sf.add_argument("--observe-after", choices=["none", "diff", "full"], default="none")
 
@@ -165,6 +169,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cl.add_argument("--direction", choices=["up", "down", "left", "right"], default="down")
     sp_cl.add_argument("--max-pages", type=int, default=4)
     sp_cl.add_argument("--max-items", type=int, default=40)
+    sp_cl.add_argument("--distance-ratio", type=float, default=0.45)
+    sp_cl.add_argument("--duration-ms", type=int, default=500)
+    sp_cl.add_argument("--settle-sec", type=float, default=0.35)
     sp_cl.add_argument("--clickable-only", action="store_true")
 
     # drag
@@ -175,22 +182,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dr.add_argument("--y2", type=float, required=True)
     sp_dr.add_argument("--normalized", action="store_true")
     sp_dr.add_argument("--duration-ms", type=int, default=600)
+    sp_dr.add_argument("--observe-after", choices=["none", "diff", "full"], default="none")
+    sp_dr.add_argument("--settle-sec", type=float, default=0.25)
     sp_dr.add_argument("--confirm-token", default=None)
 
     # key
     sp_key = sub.add_parser("key", parents=[json_parent], help="Send Android keyevent (escape keys never block)")
     sp_key.add_argument("key", help="Key alias (home, back, sleep, wake, enter, ...) or numeric keycode")
     sp_key.add_argument("--long-press", action="store_true")
+    sp_key.add_argument("--observe-after", choices=["none", "diff", "full"], default="none")
+    sp_key.add_argument("--settle-sec", type=float, default=0.25)
     sp_key.add_argument("--confirm-token", default=None)
 
     # key-combo
     sp_kc = sub.add_parser("key-combo", parents=[json_parent], help="Send simultaneous key combination (e.g. ctrl a) (guard-checked)")
     sp_kc.add_argument("keys", nargs="+", help="Two or more key aliases/keycodes (e.g. ctrl a)")
     sp_kc.add_argument("--hold-ms", type=int, default=0)
+    sp_kc.add_argument("--observe-after", choices=["none", "diff", "full"], default="none")
+    sp_kc.add_argument("--settle-sec", type=float, default=0.25)
     sp_kc.add_argument("--confirm-token", default=None)
 
     # clipboard
-    sp_cb = sub.add_parser("clipboard", help="Read, write, or clear Android primary clipboard (guard-checked)")
+    sp_cb = sub.add_parser("clipboard", parents=[json_parent], help="Read, write, or clear Android primary clipboard (guard-checked)")
     cb_sub = sp_cb.add_subparsers(dest="cb_cmd", required=True)
     sp_cbg = cb_sub.add_parser("get", parents=[json_parent], help="Read primary clipboard text")
     sp_cbg.add_argument("--confirm-token", default=None)
@@ -218,46 +231,60 @@ def build_parser() -> argparse.ArgumentParser:
     sp_in.add_argument("--confirm-token", default=None)
 
     # open (URL / Deep-Link / Settings / Global Search)
-    sp_open = sub.add_parser("open", help="Open URL, allowlisted deep-link, Android Settings screen, or system global search")
+    sp_open = sub.add_parser("open", parents=[json_parent], help="Open URL, allowlisted deep-link, Android Settings screen, or system global search")
     open_sub = sp_open.add_subparsers(dest="open_cmd", required=True)
     sp_ou = open_sub.add_parser("url", parents=[json_parent], help="Open HTTP(S) URL or deep-link URI")
     sp_ou.add_argument("url")
+    sp_ou.add_argument("--observe-after", choices=["none", "diff", "full"], default="none")
+    sp_ou.add_argument("--settle-sec", type=float, default=0.35)
     sp_ou.add_argument("--confirm-token", default=None)
     sp_od = open_sub.add_parser("deeplink", parents=[json_parent], help="Open allowlisted read-only/search deep-link")
     sp_od.add_argument("app", help="App alias (amap, bilibili, taobao, meituan, douyin)")
     sp_od.add_argument("route", help="Route name (search, route, video)")
     sp_od.add_argument("--param", action="append", default=[], help="Template param key=value (repeatable)")
+    sp_od.add_argument("--observe-after", choices=["none", "diff", "full"], default="none")
+    sp_od.add_argument("--settle-sec", type=float, default=0.35)
     sp_od.add_argument("--confirm-token", default=None)
     sp_os = open_sub.add_parser("setting", parents=[json_parent], help="Open Android Settings screen (wifi, bluetooth, display, ...)")
     sp_os.add_argument("setting")
     sp_os.add_argument("--package", default=None, help="Target package for app_details setting")
+    sp_os.add_argument("--observe-after", choices=["none", "diff", "full"], default="none")
+    sp_os.add_argument("--settle-sec", type=float, default=0.35)
     sp_os.add_argument("--confirm-token", default=None)
     sp_og = open_sub.add_parser("search", parents=[json_parent], help="Open Android system global search")
+    sp_og.add_argument("--observe-after", choices=["none", "diff", "full"], default="none")
+    sp_og.add_argument("--settle-sec", type=float, default=0.35)
     sp_og.add_argument("--confirm-token", default=None)
 
     # statusbar, sysinfo & ime
     sp_sb = sub.add_parser("statusbar", parents=[json_parent], help="Expand notifications, quick settings, or collapse status bar")
     sp_sb.add_argument("panel", choices=["notifications", "settings", "collapse"])
+    sp_sb.add_argument("--observe-after", choices=["none", "diff", "full"], default="none")
+    sp_sb.add_argument("--settle-sec", type=float, default=0.25)
     sp_sb.add_argument("--confirm-token", default=None)
 
     sub.add_parser("sysinfo", parents=[json_parent], help="Fast read-only battery, Wi-Fi, Bluetooth, and volume telemetry")
     sub.add_parser("ime", parents=[json_parent], help="Zero-screenshot IME visibility, focus, password inputType, and Enter action")
 
     # app
-    sp_app = sub.add_parser("app", help="Launch, force-stop, list apps, list deeplinks, or inspect Android 16 AppFunctions")
+    sp_app = sub.add_parser("app", parents=[json_parent], help="Launch, force-stop, list apps, list deeplinks, or inspect Android 16 AppFunctions")
     app_sub = sp_app.add_subparsers(dest="app_cmd", required=True)
     sp_al = app_sub.add_parser("launch", parents=[json_parent], help="Launch app by alias, package, or component")
     sp_al.add_argument("app")
+    sp_al.add_argument("--observe-after", choices=["none", "diff", "full"], default="none")
+    sp_al.add_argument("--settle-sec", type=float, default=0.35)
     sp_al.add_argument("--confirm-token", default=None)
     sp_as = app_sub.add_parser("stop", parents=[json_parent], help="Force-stop app package")
     sp_as.add_argument("app")
+    sp_as.add_argument("--observe-after", choices=["none", "diff", "full"], default="none")
+    sp_as.add_argument("--settle-sec", type=float, default=0.25)
     sp_as.add_argument("--confirm-token", default=None)
     sp_als = app_sub.add_parser("list", parents=[json_parent], help="List installed packages")
     sp_als.add_argument("--query", default=None)
     sp_als.add_argument("--all", dest="all_pkgs", action="store_true", help="Include system packages")
     sp_als.add_argument("--limit", type=int, default=60)
     app_sub.add_parser("deeplinks", parents=[json_parent], help="List allowlisted read-only/search deep-link templates")
-    sp_af = app_sub.add_parser("functions", parents=[json_parent], help="Discover Android 16 AppFunctions (cmd app_function)")
+    sp_af = app_sub.add_parser("functions", parents=[json_parent], help="Discover Android 16 AppFunctions (dumpsys app_function)")
     sp_af.add_argument("--package", default=None)
     sp_af.add_argument("--limit", type=int, default=40)
 
@@ -310,11 +337,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     ns = parser.parse_args(argv)
 
     if ns.cmd == "mcp":
-        cfg = _make_config(ns)
-        return run_mcp_stdio(cfg, idle_timeout_sec=ns.idle_timeout)
+        try:
+            cfg = _make_config(ns)
+            return run_mcp_stdio(cfg, idle_timeout_sec=ns.idle_timeout)
+        except ValueError as exc:
+            _emit({"ok": False, "error": "invalid_argument", "message": str(exc)})
+            return 1
 
     if ns.cmd == "devices":
         try:
+            if not math.isfinite(ns.timeout) or ns.timeout <= 0:
+                raise ValueError(f"command_timeout_sec must be > 0, got {ns.timeout}")
             transport = AdbTransport(adb_path=ns.adb_path, default_timeout_sec=ns.timeout)
             devs = list_devices(transport, include_blocked=bool(ns.include_blocked))
             _emit({"count": len(devs), "devices": [d.as_dict() for d in devs]})
@@ -322,8 +355,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         except PhoneError as exc:
             _emit({"ok": False, **exc.to_dict()})
             return 1
+        except ValueError as exc:
+            _emit({"ok": False, "error": "invalid_argument", "message": str(exc)})
+            return 1
 
-    cfg = _make_config(ns)
     tasks = TaskController()
     token = tasks.begin_task(f"cli:{ns.cmd}")
 
@@ -339,6 +374,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pass
 
     try:
+        cfg = _make_config(ns)
         with PhoneController(cfg) as phone:
             if ns.cmd == "doctor":
                 res = phone.doctor(run_screenshot_test=not ns.no_screenshot, cancel_token=token)
@@ -463,6 +499,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     exact=ns.exact,
                     direction=ns.direction,
                     max_swipes=ns.max_swipes,
+                    distance_ratio=ns.distance_ratio,
+                    duration_ms=ns.duration_ms,
+                    settle_sec=ns.settle_sec,
                     tap_on_found=ns.tap_on_found,
                     observe_after=ns.observe_after,
                     cancel_token=token,
@@ -475,6 +514,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     direction=ns.direction,
                     max_pages=ns.max_pages,
                     max_items=ns.max_items,
+                    distance_ratio=ns.distance_ratio,
+                    duration_ms=ns.duration_ms,
+                    settle_sec=ns.settle_sec,
                     clickable_only=ns.clickable_only,
                     cancel_token=token,
                 )
@@ -489,6 +531,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ns.y2,
                     normalized=ns.normalized,
                     duration_ms=ns.duration_ms,
+                    observe_after=ns.observe_after,
+                    settle_sec=ns.settle_sec,
                     confirm_token=ns.confirm_token,
                     cancel_token=token,
                 )
@@ -499,6 +543,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 res = phone.key(
                     ns.key,
                     long_press=ns.long_press,
+                    observe_after=ns.observe_after,
+                    settle_sec=ns.settle_sec,
                     confirm_token=ns.confirm_token,
                     cancel_token=token,
                 )
@@ -509,6 +555,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 res = phone.key_combo(
                     ns.keys,
                     hold_ms=ns.hold_ms,
+                    observe_after=ns.observe_after,
+                    settle_sec=ns.settle_sec,
                     confirm_token=ns.confirm_token,
                     cancel_token=token,
                 )
@@ -548,7 +596,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             if ns.cmd == "open":
                 if ns.open_cmd == "url":
-                    res = phone.open_url(ns.url, confirm_token=ns.confirm_token, cancel_token=token)
+                    res = phone.open_url(
+                        ns.url,
+                        observe_after=ns.observe_after,
+                        settle_sec=ns.settle_sec,
+                        confirm_token=ns.confirm_token,
+                        cancel_token=token,
+                    )
                 elif ns.open_cmd == "deeplink":
                     dl_params: dict[str, str] = {}
                     for kv in ns.param:
@@ -560,6 +614,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         ns.app,
                         ns.route,
                         dl_params,
+                        observe_after=ns.observe_after,
+                        settle_sec=ns.settle_sec,
                         confirm_token=ns.confirm_token,
                         cancel_token=token,
                     )
@@ -567,16 +623,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                     res = phone.open_setting(
                         ns.setting,
                         package=ns.package,
+                        observe_after=ns.observe_after,
+                        settle_sec=ns.settle_sec,
                         confirm_token=ns.confirm_token,
                         cancel_token=token,
                     )
                 else:
-                    res = phone.open_global_search(confirm_token=ns.confirm_token, cancel_token=token)
+                    res = phone.open_global_search(
+                        observe_after=ns.observe_after,
+                        settle_sec=ns.settle_sec,
+                        confirm_token=ns.confirm_token,
+                        cancel_token=token,
+                    )
                 _emit(res)
                 return 0
 
             if ns.cmd == "statusbar":
-                res = phone.statusbar(ns.panel, confirm_token=ns.confirm_token, cancel_token=token)
+                res = phone.statusbar(
+                    ns.panel,
+                    observe_after=ns.observe_after,
+                    settle_sec=ns.settle_sec,
+                    confirm_token=ns.confirm_token,
+                    cancel_token=token,
+                )
                 _emit(res)
                 return 0
 
@@ -590,9 +659,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             if ns.cmd == "app":
                 if ns.app_cmd == "launch":
-                    res = phone.launch_app(ns.app, confirm_token=ns.confirm_token, cancel_token=token)
+                    res = phone.launch_app(
+                        ns.app,
+                        observe_after=ns.observe_after,
+                        settle_sec=ns.settle_sec,
+                        confirm_token=ns.confirm_token,
+                        cancel_token=token,
+                    )
                 elif ns.app_cmd == "stop":
-                    res = phone.stop_app(ns.app, confirm_token=ns.confirm_token, cancel_token=token)
+                    res = phone.stop_app(
+                        ns.app,
+                        observe_after=ns.observe_after,
+                        settle_sec=ns.settle_sec,
+                        confirm_token=ns.confirm_token,
+                        cancel_token=token,
+                    )
                 elif ns.app_cmd == "deeplinks":
                     res = {"routes": phone.list_safe_deeplinks()}
                 elif ns.app_cmd == "functions":

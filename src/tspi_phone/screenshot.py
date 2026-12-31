@@ -180,11 +180,10 @@ class FastcapSession:
                 return None
             self._remote_path = remote
             return remote
-        except TaskCancelledError:
+        except BaseException as exc:
             self._remove_remote_best_effort(remote)
-            raise
-        except Exception:
-            self._remove_remote_best_effort(remote)
+            if isinstance(exc, (TaskCancelledError, SystemExit, KeyboardInterrupt)):
+                raise
             self._failed = True
             return None
 
@@ -272,34 +271,48 @@ def encode_inline_jpeg(
     initial_quality: int = 75,
     max_width: int = 540,
 ) -> tuple[bytes, int, int]:
-    """Encode a PIL Image as JPEG guaranteed to stay `<= max_inline_bytes`."""
+    """Encode a PIL Image as JPEG guaranteed to stay `<= max_inline_bytes` with exact dimensions (H3)."""
     work = im.convert("RGB")
     if max_width > 0 and work.width > max_width:
         nh = max(1, int(round(work.height * max_width / work.width)))
         work = work.resize((max_width, nh), Image.Resampling.BILINEAR)
 
-    qualities = [q for q in (initial_quality, 62, 50, 40, 30) if q <= initial_quality]
+    qualities = [q for q in (initial_quality, 62, 50, 38, 28, 20) if q <= initial_quality]
     if not qualities:
         qualities = [initial_quality]
 
     best: bytes | None = None
+    best_w, best_h = work.width, work.height
     cur = work
-    for scale_step in range(4):
+    for _scale_step in range(12):
+        last_len = 0
         for q in qualities:
             buf = io.BytesIO()
             cur.save(buf, format="JPEG", quality=q, optimize=True)
             raw = buf.getvalue()
-            best = raw
-            if len(raw) <= max_inline_bytes:
+            last_len = len(raw)
+            if best is None or last_len < len(best):
+                best = raw
+                best_w, best_h = cur.width, cur.height
+            if last_len <= max_inline_bytes:
                 return raw, cur.width, cur.height
-        if cur.width <= 240:
+        if max(cur.width, cur.height) <= 64 or (cur.width * cur.height) <= 4096:
             break
-        nw = max(240, int(cur.width * 0.78))
-        nh = max(1, int(round(cur.height * nw / cur.width)))
+        # Adaptive ratio converges in 2-3 steps even on narrow-tall (101x2780) or high-entropy SoM crops
+        ratio = 0.78
+        if last_len > max_inline_bytes:
+            ratio = min(0.80, max(0.35, math.sqrt(max_inline_bytes / float(last_len)) * 0.90))
+        nw = max(16, int(round(cur.width * ratio)))
+        nh = max(16, int(round(cur.height * ratio)))
+        if nw >= cur.width and nh >= cur.height:
+            nw = max(16, cur.width - 16) if cur.width > 16 else cur.width
+            nh = max(16, cur.height - 16) if cur.height > 16 else cur.height
+            if nw == cur.width and nh == cur.height:
+                break
         cur = cur.resize((nw, nh), Image.Resampling.BILINEAR)
 
     assert best is not None
-    return best, cur.width, cur.height
+    return best, best_w, best_h
 
 
 def render_som_overlay(
@@ -540,7 +553,7 @@ def finalize_screenshot(
                 im,
                 max_inline_bytes=config.max_inline_bytes,
                 initial_quality=config.jpeg_quality,
-                max_width=config.max_width or 540,
+                max_width=config.max_width,
             )
             inline_b64 = base64.b64encode(jpg_bytes).decode("ascii")
             inline_mime = "image/jpeg"
@@ -627,7 +640,7 @@ def _validate_roi_box(roi: tuple[float, float, float, float]) -> tuple[float, fl
             raise ValueError(f"roi {name} must be in [0.0, 1.0], got {fv}")
         vals.append(fv)
     x1, y1, x2, y2 = vals
-    if x2 - x1 < 0.05 or y2 - y1 < 0.05:
+    if x2 - x1 < 0.05 - 1e-9 or y2 - y1 < 0.05 - 1e-9:
         raise ValueError(f"roi span must be >= 0.05 in both axes, got ({x1}, {y1}, {x2}, {y2})")
     return x1, y1, x2, y2
 

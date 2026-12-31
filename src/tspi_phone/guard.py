@@ -38,22 +38,61 @@ SENSITIVE_PACKAGES: frozenset[str] = frozenset(
         "com.google.android.apps.walletnfcrel",
         "com.paypal.android.p2pmobile",
         "com.icbc",
+        "com.icbc.mobile.abroad",
         "com.ccb",
         "com.chinamworld.main",
         "com.chinamworld.bocmbci",
         "com.cmbchina",
+        "com.cmbchina.pb",
         "pb.cmbchina",
+        "cmb.pb",
         "com.bankcomm",
+        "com.bankcomm.Bankcomm",
         "com.abchina",
+        "com.android.bankabc",
         "com.boc",
         "com.psbc",
+        "com.yitong.mbank.psbc",
         "com.spdb",
         "com.pingan.paces.ccms",
         "com.cib",
+        "com.cib.cibmb",
         "com.citiccard",
+        "com.ecitic.bank.mobile",
         "com.cebbank",
+        "com.cebbank.mobile.cemb",
         "com.hxb",
         "cn.com.cmbc",
+        "cn.gov.pbc.dcep",
+        "com.binance.dev",
+        "com.bybit.app",
+        "com.lphtsccft",
+        "com.gf.client",
+        "com.ccb.fintech.app.productions.xianga",
+        "cn.cyberIdentity.certification",
+        "com.oplus.pay",
+        "com.coloros.securepay",
+        "com.coloros.codebook",
+        "com.oplus.safecenter",
+        "com.oplus.encryption",
+        "com.coloros.securityguard",
+        "com.coloros.findmyphone",
+        "com.oplus.account",
+        "com.heytap.usercenter",
+        "com.coloros.phonemanager",
+        "com.coloros.systemclone",
+        "com.coloros.lockassistant",
+        "com.coloros.remoteguardservice",
+        "com.coloros.smartlock",
+        "com.oplus.securitykeyboard",
+        "com.fido.fido2client",
+        "com.fido.uafclient",
+        "com.android.credentialmanager",
+        "com.android.keychain",
+        "com.android.managedprovisioning",
+        "com.android.devicelockcontroller",
+        "com.android.certinstaller",
+        "cn.hsa.app",
         "com.android.packageinstaller",
         "com.google.android.packageinstaller",
         "com.android.permissioncontroller",
@@ -65,6 +104,22 @@ SENSITIVE_PACKAGES: frozenset[str] = frozenset(
         "com.huawei.systemmanager",
     }
 )
+# Substrings checked symmetrically on foreground, launch, stop, and deeplink packages (H1)
+SENSITIVE_PACKAGE_SUBSTRINGS: tuple[str, ...] = (
+    "wallet",
+    "alipay",
+    "unionpay",
+    "bank",
+    "securepay",
+    "codebook",
+    "authenticator",
+)
+
+
+def _is_sensitive_package(pkg_low: str, blocked_pkgs: set[str]) -> bool:
+    if not pkg_low:
+        return False
+    return pkg_low in blocked_pkgs or any(tok in pkg_low for tok in SENSITIVE_PACKAGE_SUBSTRINGS)
 
 # Activity / window substrings that ALWAYS trigger confirmation (e.g. WeChat Pay, Alipay Cashier, Biometrics)
 SENSITIVE_ACTIVITY_TOKENS: tuple[str, ...] = (
@@ -150,18 +205,25 @@ SAFE_ESCAPE_KEYS: frozenset[str] = frozenset(
     {
         "back",
         "keycode_back",
+        "4",
         "home",
         "keycode_home",
+        "3",
         "sleep",
         "keycode_sleep",
+        "223",
         "recents",
         "keycode_app_switch",
+        "187",
         "volume_up",
         "keycode_volume_up",
+        "24",
         "volume_down",
         "keycode_volume_down",
+        "25",
         "mute",
         "keycode_volume_mute",
+        "164",
     }
 )
 
@@ -442,8 +504,12 @@ class ActionGuard:
             blocked_pkgs = {p.lower() for p in SENSITIVE_PACKAGES} | {
                 p.lower() for p in self.config.extra_blocked_packages
             }
-            if pkg_low in blocked_pkgs:
+            if _is_sensitive_package(pkg_low, blocked_pkgs):
                 _escalate("critical", f"sensitive package in foreground: {state.package}")
+            fw_raw = (state.focused_window or "").strip()
+            fw_pkg_low = fw_raw.split("/", 1)[0].strip().lower() if "/" in fw_raw else (fw_raw.lower() if "." in fw_raw else "")
+            if fw_pkg_low and fw_pkg_low != pkg_low and _is_sensitive_package(fw_pkg_low, blocked_pkgs):
+                _escalate("critical", f"sensitive overlay/window package focused: {state.focused_window}")
             for tok in SENSITIVE_ACTIVITY_TOKENS:
                 if tok in act_low:
                     _escalate("critical", f"sensitive activity/window detected ({tok}): {state.activity or state.focused_window}")
@@ -454,10 +520,7 @@ class ActionGuard:
             target_low = target_clean.lower()
             if action_kind in ("launch_app", "stop_app"):
                 target_pkg = target_low.split("/", 1)[0]
-                if (
-                    target_pkg in blocked_pkgs
-                    or any(tok in target_pkg for tok in ("wallet", "alipay", "unionpay", "bank"))
-                ):
+                if _is_sensitive_package(target_pkg, blocked_pkgs):
                     _escalate("high", f"{action_kind} targets sensitive app: {target_clean}")
                 else:
                     for tok in SENSITIVE_ACTIVITY_TOKENS:
@@ -468,11 +531,7 @@ class ActionGuard:
                 dl_pkg, _, dl_uri = target_clean.partition("|")
                 dl_pkg_low = dl_pkg.strip().lower()
                 dl_uri_low = dl_uri.strip().lower()
-                if (
-                    not dl_pkg_low
-                    or dl_pkg_low in blocked_pkgs
-                    or any(tok in dl_pkg_low for tok in ("wallet", "alipay", "unionpay", "bank"))
-                ):
+                if not dl_pkg_low or _is_sensitive_package(dl_pkg_low, blocked_pkgs):
                     _escalate("critical", f"open_deeplink targets sensitive package: {dl_pkg}")
                 for tok in SENSITIVE_ACTIVITY_TOKENS:
                     if tok in dl_uri_low:

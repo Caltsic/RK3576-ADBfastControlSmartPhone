@@ -8,6 +8,7 @@ import json
 import math
 import os
 import shlex
+import signal
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -115,6 +116,62 @@ _PLAN_IRREVERSIBLE_NONFINAL_KEYWORDS: tuple[str, ...] = (
     + ("发送", "提交", "删除", "send", "submit", "delete")
 )
 _VALID_OBSERVE_AFTER: frozenset[str] = frozenset({"none", "diff", "full"})
+_SIGTERM_HOOK_LOCK = threading.Lock()
+_SIGTERM_HOOK_INSTALLED = False
+
+
+def _on_default_sigterm(signum: int, _frame: Any) -> None:
+    """Lock-free SIGTERM handler raising SystemExit so context managers & atexit unwind cleanly without deadlocking (L2)."""
+    raise SystemExit(128 + signum)
+
+
+def _install_default_sigterm_hook() -> None:
+    global _SIGTERM_HOOK_INSTALLED
+    if _SIGTERM_HOOK_INSTALLED:
+        return
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is None or threading.current_thread() is not threading.main_thread():
+        return
+    with _SIGTERM_HOOK_LOCK:
+        if _SIGTERM_HOOK_INSTALLED:
+            return
+        try:
+            if signal.getsignal(sigterm) == signal.SIG_DFL:
+                signal.signal(sigterm, _on_default_sigterm)
+                _SIGTERM_HOOK_INSTALLED = True
+        except (OSError, ValueError):
+            pass
+
+
+def _prune_runtime_auto_temps(
+    runtime_dir: str | None,
+    *,
+    max_keep: int = 12,
+    max_age_sec: float = 3600.0,
+) -> None:
+    """Bound auto-generated `screen_*.jpg|png` files in RAM-backed runtime_dir across runs (M5)."""
+    try:
+        rdir = get_runtime_dir(runtime_dir)
+        entries: list[tuple[float, Path]] = []
+        now = time.time()
+        for pat in ("screen_*.jpg", "screen_*.png"):
+            for p in rdir.glob(pat):
+                try:
+                    st = p.stat()
+                    entries.append((st.st_mtime, p))
+                except OSError:
+                    pass
+        if not entries:
+            return
+        entries.sort(key=lambda pair: pair[0], reverse=True)
+        for idx, (mtime, p) in enumerate(entries):
+            if idx >= max_keep or (now - mtime) > max_age_sec:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except Exception:
+        pass
 
 
 @dataclass(frozen=True)
@@ -263,6 +320,7 @@ class PhoneController:
             self._ui_cache_request_mode = None
             self._is_open = True
             self._closed_by_close = False
+            _install_default_sigterm_hook()
             if not self._atexit_registered:
                 atexit.register(self._atexit_cleanup)
                 self._atexit_registered = True
@@ -304,6 +362,7 @@ class PhoneController:
                 p.unlink(missing_ok=True)
             except OSError:
                 pass
+        _prune_runtime_auto_temps(self.config.runtime_dir)
 
     def __enter__(self) -> "PhoneController":
         return self.open()
@@ -333,6 +392,7 @@ class PhoneController:
                 old.unlink(missing_ok=True)
             except OSError:
                 pass
+        _prune_runtime_auto_temps(self.config.runtime_dir, max_keep=max(max_keep, 12))
 
     def capabilities(self, *, force_refresh: bool = False, cancel_token: CancelLike | None = None) -> PhoneCapabilities:
         if cancel_token is not None:
@@ -1735,6 +1795,7 @@ class PhoneController:
         setting: str,
         *,
         package: str | None = None,
+        clear_top: bool | None = None,
         observe_after: str = "none",
         settle_sec: float = 0.35,
         confirm_token: str | None = None,
@@ -1761,7 +1822,14 @@ class PhoneController:
                 confirm_token=confirm_token,
             )
             before_ui = guard_ui or self._ui_cache
-            res = _open_setting(self.transport, serial, setting, package=validated_pkg, cancel_token=cancel_token)
+            res = _open_setting(
+                self.transport,
+                serial,
+                setting,
+                package=validated_pkg,
+                clear_top=clear_top,
+                cancel_token=cancel_token,
+            )
             self.invalidate_ui_cache()
             return self._attach_post_observe_locked(
                 res,
@@ -1905,11 +1973,13 @@ class PhoneController:
         include_base64: bool = False,
         max_inline_bytes: int | None = None,
         annotate_som: bool = False,
+        max_elements_chars: int = 2000,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Capture a native-resolution normalized ROI crop (2-4x sharper than 540px preview) within byte cap."""
         if isinstance(roi, (str, bytes)) or len(roi) != 4:
             raise ValueError("roi must be a 4-element sequence [x1, y1, x2, y2] in [0.0, 1.0]")
+        el_cap = _require_int(max_elements_chars, "max_elements_chars", min_val=128)
         roi_tuple = (roi[0], roi[1], roi[2], roi[3])
         with self._mu:
             serial = self.serial
@@ -1927,7 +1997,7 @@ class PhoneController:
                 prefer_raw_fallback=base.prefer_raw_fallback,
             ).validated()
             som_els: Any = None
-            used_epoch = self._ui_epoch
+            used_epoch = self._ui_cache.ui_epoch if self._ui_cache is not None else 0
             if annotate_som:
                 snap = self._cached_ui_if_valid("auto", force_refresh=False)
                 if snap is None:
@@ -1946,6 +2016,7 @@ class PhoneController:
                 runtime_dir=self.config.runtime_dir,
                 screen_size=screen_sz,
                 som_elements=som_els,
+                max_elements_chars=el_cap,
                 cancel_token=cancel_token,
             )
             if not output_path:
@@ -1959,6 +2030,39 @@ class PhoneController:
             }
             return out_roi
 
+    @staticmethod
+    def _ui_layout_signature(snap: UiSnapshot) -> tuple[tuple[str, str, str, int, int, int, int], ...]:
+        """Quantized (8px) 2D layout signature for detecting active vertical or horizontal fling inertia (H2)."""
+        return tuple(
+            (el.text, el.desc, el.res_id, el.bounds[0] // 8, el.bounds[1] // 8, el.bounds[2] // 8, el.bounds[3] // 8)
+            for el in snap.elements
+        )
+
+    def _wait_ui_settled(
+        self,
+        *,
+        settle_sec: float,
+        max_checks: int = 6,
+        poll_sec: float = 0.18,
+        cancel_token: CancelLike | None = None,
+    ) -> UiSnapshot:
+        """Wait until consecutive UI dumps have identical 8px-quantized layout (eliminates 120Hz fling drift, H2)."""
+        prev = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
+        if settle_sec <= 0.0 or prev.text_omitted:
+            return prev
+        prev_sig = self._ui_layout_signature(prev)
+        for _ in range(max_checks):
+            cancellable_sleep(cancel_token, poll_sec)
+            cur = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
+            if cur.text_omitted:
+                return cur
+            cur_sig = self._ui_layout_signature(cur)
+            if cur_sig == prev_sig:
+                return cur
+            prev = cur
+            prev_sig = cur_sig
+        return prev
+
     def scroll_find(
         self,
         *,
@@ -1968,8 +2072,8 @@ class PhoneController:
         exact: bool = False,
         direction: str = "down",
         max_swipes: int = 6,
-        distance_ratio: float = 0.55,
-        duration_ms: int = 280,
+        distance_ratio: float = 0.48,
+        duration_ms: int = 500,
         settle_sec: float = 0.3,
         tap_on_found: bool = False,
         observe_after: str = "none",
@@ -2004,7 +2108,10 @@ class PhoneController:
         for attempt in range(m_swipes + 1):
             if cancel_token is not None:
                 cancel_token.check()
-            snap = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
+            if attempt > 0 and eff_settle > 0.0:
+                snap = self._wait_ui_settled(settle_sec=eff_settle, cancel_token=cancel_token)
+            else:
+                snap = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
             last_snap = snap
             if snap.text_omitted and (c_text is not None or c_desc is not None):
                 return {
@@ -2079,8 +2186,8 @@ class PhoneController:
         max_pages: int = 4,
         max_items: int = 40,
         max_chars: int | None = None,
-        distance_ratio: float = 0.60,
-        duration_ms: int = 280,
+        distance_ratio: float = 0.45,
+        duration_ms: int = 500,
         settle_sec: float = 0.35,
         clickable_only: bool = False,
         cancel_token: CancelLike | None = None,
@@ -2114,7 +2221,10 @@ class PhoneController:
         for page in range(m_pages):
             if cancel_token is not None:
                 cancel_token.check()
-            snap = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
+            if page > 0 and eff_settle > 0.0:
+                snap = self._wait_ui_settled(settle_sec=eff_settle, cancel_token=cancel_token)
+            else:
+                snap = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
             last_snap = snap
             pages_scanned += 1
 

@@ -10,13 +10,16 @@ This repository provides a fast, stable, low-context **ADB smartphone control en
    - **NEVER commit directly to `main`.**
    - Create a dedicated feature/fix branch from `main` (e.g. `feat/<topic>`, `fix/<topic>`, `refactor/<topic>`).
    - Push the branch and open a GitHub Pull Request against `main` via `gh pr create`.
-   - **Mandatory Fresh-Thread Strict Review**:
-     - After opening the PR, actively spawn a **brand-new, independent review thread/agent using Gemini 4 Neon** in this project.
-     - Keep the reviewer brief **concise and objective**: provide only the essential hardware target (TaishanPi 3M RK3576, Debian 12 arm64 non-root `lckfb`, USB-connected `realme RMX5090` Android 16 / SDK 36), PR number/URL, scope summary, and verification evidence — **never dump massive conversation history or persuasive rationale that could bias or cloud its independent judgment**.
-     - Require a **strict, adversarial review**: audit the diff and affected files directly, scrutinize edge cases, anti-emulator isolation, payment/sensitive-screen guardrails, token-budget enforcement, cancellation safety, zero-residue cleanup, decoupling boundaries, and unnecessary complexity, and reject any defect before approval.
-     - Address every review comment on the same PR branch until the reviewer explicitly approves.
-     - **The reviewer Squash-merges and closes the PR** once completely satisfied.
-   - **One Fresh Thread Per PR**: Every subsequent PR MUST spawn a brand-new reviewer thread rather than reusing a previous PR's review thread.
+   - **Mandatory Dual-Thread Adversarial Review (`Reviewer 1` → `Reviewer 2` → Squash Merge)**:
+     - **Stage 1 (`Reviewer 1`)**: Spawn a **brand-new, independent Gemini 4 Neon thread** with a concise, factual, low-bias brief (hardware target, PR number/URL, scope summary, verification evidence). Fix every finding on the PR branch until `Reviewer 1` confirms zero remaining defects (hold PR open).
+     - **Stage 2 (`Reviewer 2`)**: Spawn a **second brand-new, independent Gemini 4 Neon thread** from scratch with the same objective brief. Fix any findings and re-verify until **both `Reviewer 1` and `Reviewer 2`** explicitly confirm zero remaining objections.
+     - **Stage 3 (Squash Merge)**: Only after `Reviewer 2` explicitly signs off with zero objections, instruct **`Reviewer 1`** to Squash-merge and close the PR (`gh pr merge <PR> --squash --delete-branch`).
+     - **Autonomous Real-Device Adversarial Probing Authority (`Reviewer 1` & `Reviewer 2`)**:
+       - Both `Reviewer 1` and `Reviewer 2` are **explicitly authorized and encouraged to design and run their own independent, non-destructive real-device tests** on the TaishanPi 3M (RK3576, non-root `lckfb`) + attached physical `realme RMX5090` (via `ssh taishanpi` on LAN or direct USB ADB when host PC Wi-Fi/TUN differs) to uncover edge cases, ROM quirks, races, or security gaps missed by the author's tests.
+       - **Windows PowerShell → Board USB ADB Command Rule**: NEVER nest double quotes inside single quotes (`adb shell 'su - lckfb -c "..."'`), which Windows argument parsing mangles and hangs stdin; ALWAYS pipe a single-quoted PowerShell here-string (`@' ... '@ | adb -s <board_serial> shell "su - lckfb"`) and set `NotificationTimeoutSeconds`.
+       - **Reviewer Context-Hygiene Budget**: Use **diff-first anchored reads** (`git diff --stat` + targeted `±60`-line slices around modified functions; NEVER read the full PR diff and then re-read multi-thousand-line files end-to-end). On subsequent review rounds, read only incremental `git diff <prev_sha>..<new_sha>`. Summarize on-board probe outputs in Python to `<= 30` lines (never dump raw `base64_data`, full `dumpsys`, or full `pm list` into context).
+       - **Sequential & Safe**: Only one reviewer exercises the physical phone at a time (Stage 1 finishes before Stage 2 begins). Reviewers MUST NOT edit repository files during review; probes must be non-destructive (never confirm/execute real payments, transfers, deletions, account changes, or outbound messages) and leave clean state (Home screen, cleared clipboard, zero temp files, `tspi-phone doctor --json` reporting `hygiene.clean == true`).
+     - **Fresh Threads Per PR**: Every subsequent PR MUST spawn brand-new `Reviewer 1` and `Reviewer 2` threads.
 
 ## Smartphone-Control Engineering Bottom Lines
 
