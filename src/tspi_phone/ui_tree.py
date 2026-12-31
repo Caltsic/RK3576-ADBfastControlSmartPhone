@@ -664,7 +664,7 @@ def compute_ui_diff(
 
     def _fit_full_ui_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
         env_len = len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))) + 16
-        inner_cap = max(256, max_chars - env_len)
+        inner_cap = max(0, max_chars - env_len)
         envelope["ui"] = after.to_compact_dict(max_chars=inner_cap)
         return envelope
 

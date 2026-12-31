@@ -106,8 +106,13 @@ class UiBudgetConfig:
             raise ValueError(f"max_nodes must be in 1..500, got {self.max_nodes}")
         if not (256 <= self.max_chars <= 65536):
             raise ValueError(f"max_chars must be in 256..65536, got {self.max_chars}")
-        if self.cache_ttl_sec < 0.0:
-            raise ValueError(f"cache_ttl_sec must be >= 0, got {self.cache_ttl_sec}")
+        if (
+            isinstance(self.cache_ttl_sec, bool)
+            or not isinstance(self.cache_ttl_sec, (int, float))
+            or not math.isfinite(self.cache_ttl_sec)
+            or self.cache_ttl_sec < 0.0
+        ):
+            raise ValueError(f"cache_ttl_sec must be a finite number >= 0, got {self.cache_ttl_sec!r}")
         if self.default_mode not in ("auto", "full", "fast", "none"):
             raise ValueError(f"invalid default_mode: {self.default_mode!r}")
         if not isinstance(self.use_fastui, bool):
@@ -141,8 +146,14 @@ class GuardConfig:
     extra_sensitive_keywords: tuple[str, ...] = ()
 
     def validated(self) -> "GuardConfig":
-        if self.confirm_ttl_sec <= 0.0 or self.confirm_ttl_sec > 600.0:
-            raise ValueError(f"confirm_ttl_sec must be in (0, 600], got {self.confirm_ttl_sec}")
+        if (
+            isinstance(self.confirm_ttl_sec, bool)
+            or not isinstance(self.confirm_ttl_sec, (int, float))
+            or not math.isfinite(self.confirm_ttl_sec)
+            or self.confirm_ttl_sec <= 0.0
+            or self.confirm_ttl_sec > 600.0
+        ):
+            raise ValueError(f"confirm_ttl_sec must be a finite number in (0, 600], got {self.confirm_ttl_sec!r}")
         if not isinstance(self.refresh_ui_for_guard, bool):
             raise ValueError(f"refresh_ui_for_guard must be a bool, got {self.refresh_ui_for_guard!r}")
         if (
@@ -179,10 +190,20 @@ class PhoneConfig:
         return s or None
 
     def validated(self) -> "PhoneConfig":
-        if self.command_timeout_sec <= 0.0:
-            raise ValueError(f"command_timeout_sec must be > 0, got {self.command_timeout_sec}")
-        if self.lock_timeout_sec < 0.0:
-            raise ValueError(f"lock_timeout_sec must be >= 0, got {self.lock_timeout_sec}")
+        if (
+            isinstance(self.command_timeout_sec, bool)
+            or not isinstance(self.command_timeout_sec, (int, float))
+            or not math.isfinite(self.command_timeout_sec)
+            or self.command_timeout_sec <= 0.0
+        ):
+            raise ValueError(f"command_timeout_sec must be a finite number > 0, got {self.command_timeout_sec!r}")
+        if (
+            isinstance(self.lock_timeout_sec, bool)
+            or not isinstance(self.lock_timeout_sec, (int, float))
+            or not math.isfinite(self.lock_timeout_sec)
+            or self.lock_timeout_sec < 0.0
+        ):
+            raise ValueError(f"lock_timeout_sec must be a finite number >= 0, got {self.lock_timeout_sec!r}")
         if not (1 <= self.adb_port <= 65535):
             raise ValueError(f"adb_port must be in 1..65535, got {self.adb_port}")
         self.screenshot.validated()

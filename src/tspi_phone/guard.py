@@ -45,6 +45,7 @@ SENSITIVE_PACKAGES: frozenset[str] = frozenset(
         "com.cmbchina",
         "com.cmbchina.pb",
         "pb.cmbchina",
+        "cmb.pb",
         "com.bankcomm",
         "com.bankcomm.Bankcomm",
         "com.abchina",
@@ -62,6 +63,13 @@ SENSITIVE_PACKAGES: frozenset[str] = frozenset(
         "com.cebbank.mobile.cemb",
         "com.hxb",
         "cn.com.cmbc",
+        "cn.gov.pbc.dcep",
+        "com.binance.dev",
+        "com.bybit.app",
+        "com.lphtsccft",
+        "com.gf.client",
+        "com.ccb.fintech.app.productions.xianga",
+        "cn.cyberIdentity.certification",
         "com.oplus.pay",
         "com.coloros.securepay",
         "com.coloros.codebook",
@@ -70,6 +78,10 @@ SENSITIVE_PACKAGES: frozenset[str] = frozenset(
         "com.coloros.securityguard",
         "com.coloros.findmyphone",
         "com.oplus.account",
+        "com.heytap.usercenter",
+        "com.coloros.phonemanager",
+        "com.coloros.systemclone",
+        "com.android.certinstaller",
         "com.android.packageinstaller",
         "com.google.android.packageinstaller",
         "com.android.permissioncontroller",
@@ -89,6 +101,7 @@ SENSITIVE_PACKAGE_SUBSTRINGS: tuple[str, ...] = (
     "bank",
     "securepay",
     "codebook",
+    "authenticator",
 )
 
 
@@ -482,6 +495,10 @@ class ActionGuard:
             }
             if _is_sensitive_package(pkg_low, blocked_pkgs):
                 _escalate("critical", f"sensitive package in foreground: {state.package}")
+            fw_raw = (state.focused_window or "").strip()
+            fw_pkg_low = fw_raw.split("/", 1)[0].strip().lower() if "/" in fw_raw else (fw_raw.lower() if "." in fw_raw else "")
+            if fw_pkg_low and fw_pkg_low != pkg_low and _is_sensitive_package(fw_pkg_low, blocked_pkgs):
+                _escalate("critical", f"sensitive overlay/window package focused: {state.focused_window}")
             for tok in SENSITIVE_ACTIVITY_TOKENS:
                 if tok in act_low:
                     _escalate("critical", f"sensitive activity/window detected ({tok}): {state.activity or state.focused_window}")

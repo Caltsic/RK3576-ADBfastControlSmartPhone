@@ -599,7 +599,8 @@ _IME_EDITOR_PKG_RE = re.compile(r"\bpackageName=([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+
 _IME_FRAME_RE = re.compile(
     r"(?:mShownFrame|contentInsets|visibleInsets)=.*?(?:\[(\d+),(\d+)\]\[(\d+),(\d+)\]|Rect\(\s*(\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\s*\))"
 )
-_IME_SKREGION_RE = re.compile(r"touchableRegion=SkRegion\(\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\)")
+_IME_SKREGION_BODY_RE = re.compile(r"touchableRegion=SkRegion\(([^()]*(?:\([^()]*\)[^()]*)*)\)")
+_IME_SKREGION_RECT_RE = re.compile(r"\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)")
 
 
 def _is_password_input_type(input_type: int) -> bool:
@@ -654,6 +655,7 @@ def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeSt
 
     has_client_section = False
     in_client_section = False
+    has_service_section = False
     in_service_section = False
     in_editor_info = False
 
@@ -674,8 +676,10 @@ def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeSt
             continue
         if s.startswith("Input method service state"):
             in_client_section = False
+            has_service_section = True
             in_service_section = True
             in_editor_info = False
+            skregion_height = None
             continue
 
         if in_service_section:
@@ -736,15 +740,18 @@ def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeSt
                 if bot_y > top_y:
                     ime_height = bot_y - top_y
         if "touchableRegion=" in s:
-            sr = _IME_SKREGION_RE.search(s)
-            if sr:
-                top_y, bot_y = int(sr.group(2)), int(sr.group(4))
-                if bot_y > top_y:
-                    skregion_height = bot_y - top_y
+            sb = _IME_SKREGION_BODY_RE.search(s)
+            if sb:
+                rects = _IME_SKREGION_RECT_RE.findall(sb.group(1))
+                if rects:
+                    min_t = min(int(r[1]) for r in rects)
+                    max_b = max(int(r[3]) for r in rects)
+                    if max_b > min_t:
+                        skregion_height = max_b - min_t
 
     if ime_height is None and ime_visible and skregion_height is not None:
         ime_height = skregion_height
-    if not ime_visible and in_service_section:
+    if not ime_visible and has_service_section:
         ime_height = None
     if has_client_section and input_type == 0 and not ime_visible:
         field_focused = False

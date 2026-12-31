@@ -11,7 +11,6 @@ import shlex
 import signal
 import threading
 import time
-import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
@@ -117,23 +116,13 @@ _PLAN_IRREVERSIBLE_NONFINAL_KEYWORDS: tuple[str, ...] = (
     + ("发送", "提交", "删除", "send", "submit", "delete")
 )
 _VALID_OBSERVE_AFTER: frozenset[str] = frozenset({"none", "diff", "full"})
-_LIVE_CONTROLLERS: weakref.WeakSet["PhoneController"] = weakref.WeakSet()
 _SIGTERM_HOOK_LOCK = threading.Lock()
 _SIGTERM_HOOK_INSTALLED = False
 
 
 def _on_default_sigterm(signum: int, _frame: Any) -> None:
-    """Clean up on-phone transient binaries/DEX on bare SDK SIGTERM when caller has no custom handler (L2)."""
-    for ctrl in list(_LIVE_CONTROLLERS):
-        try:
-            ctrl.close()
-        except Exception:
-            pass
-    try:
-        signal.signal(signum, signal.SIG_DFL)
-        os.kill(os.getpid(), signum)
-    except Exception:
-        raise SystemExit(128 + signum)
+    """Lock-free SIGTERM handler raising SystemExit so context managers & atexit unwind cleanly without deadlocking (L2)."""
+    raise SystemExit(128 + signum)
 
 
 def _install_default_sigterm_hook() -> None:
@@ -331,7 +320,6 @@ class PhoneController:
             self._ui_cache_request_mode = None
             self._is_open = True
             self._closed_by_close = False
-            _LIVE_CONTROLLERS.add(self)
             _install_default_sigterm_hook()
             if not self._atexit_registered:
                 atexit.register(self._atexit_cleanup)
@@ -369,7 +357,6 @@ class PhoneController:
             fastui.cleanup()
         if lock is not None:
             lock.release()
-        _LIVE_CONTROLLERS.discard(self)
         for p in temps:
             try:
                 p.unlink(missing_ok=True)
@@ -2044,10 +2031,10 @@ class PhoneController:
             return out_roi
 
     @staticmethod
-    def _ui_layout_signature(snap: UiSnapshot) -> tuple[tuple[str, str, str, int, int], ...]:
-        """Quantized (8px) vertical layout signature for detecting active scroll/fling inertia (H2)."""
+    def _ui_layout_signature(snap: UiSnapshot) -> tuple[tuple[str, str, str, int, int, int, int], ...]:
+        """Quantized (8px) 2D layout signature for detecting active vertical or horizontal fling inertia (H2)."""
         return tuple(
-            (el.text, el.desc, el.res_id, el.bounds[1] // 8, el.bounds[3] // 8)
+            (el.text, el.desc, el.res_id, el.bounds[0] // 8, el.bounds[1] // 8, el.bounds[2] // 8, el.bounds[3] // 8)
             for el in snap.elements[:32]
         )
 

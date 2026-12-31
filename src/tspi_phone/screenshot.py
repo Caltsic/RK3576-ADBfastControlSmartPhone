@@ -180,11 +180,10 @@ class FastcapSession:
                 return None
             self._remote_path = remote
             return remote
-        except TaskCancelledError:
+        except BaseException as exc:
             self._remove_remote_best_effort(remote)
-            raise
-        except Exception:
-            self._remove_remote_best_effort(remote)
+            if isinstance(exc, (TaskCancelledError, SystemExit, KeyboardInterrupt)):
+                raise
             self._failed = True
             return None
 

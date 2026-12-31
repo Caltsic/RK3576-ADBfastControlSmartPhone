@@ -345,3 +345,135 @@ def test_l1_l2_l3_diff_modal_dismissed_envelope_cap_and_cli_flags(tmp_path: Path
         assert roi_no_som["ui_epoch"] == 0
         roi_capped = phone.observe_roi([0.0, 0.0, 1.0, 1.0], annotate_som=True, max_elements_chars=160)
         assert roi_capped["roi"].get("elements_truncated") is True
+
+
+def test_pr7_r1_fixes_sigterm_nondeadlock_overlays_nan_inf_horiz_fling_budget_and_multirect(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tspi_phone.controller import _on_default_sigterm
+    from tspi_phone.fastui_dex import FastUiSession
+
+    # 1) R1-HIGH#1: Lock-free _on_default_sigterm unwinds without deadlocking even while FastUiSession._op_lock is held
+    tr_sig = _MockTr()
+    removed: list[str] = []
+    orig_shell = tr_sig.shell
+
+    def _track_rm(serial: str, cmd: str, **kw):
+        if cmd.startswith("rm -f "):
+            removed.append(cmd)
+        return orig_shell(serial, cmd, **kw)
+
+    tr_sig.shell = _track_rm  # type: ignore[method-assign]
+    with pytest.raises(SystemExit) as se:
+        with _ctrl(tr_sig, tmp_path) as phone_sig:
+            fu = FastUiSession(tr_sig, "3B157Q00CAX00000")
+            fu._remote_path = "/data/local/tmp/tspi_fastui_fake.dex"
+            phone_sig._fastui = fu
+            with fu._op_lock:
+                _on_default_sigterm(15, None)
+    assert se.value.code == 143
+    assert any("tspi_fastui_fake.dex" in c for c in removed)
+
+    # 2) R1-HIGH#2: Real RMX5090 financial/2FA/security packages + focused overlay window blocked
+    guard = ActionGuard()
+    for pkg in (
+        "cmb.pb",
+        "cn.gov.pbc.dcep",
+        "com.binance.dev",
+        "com.bybit.app",
+        "com.lphtsccft",
+        "com.gf.client",
+        "com.ccb.fintech.app.productions.xianga",
+        "com.google.android.apps.authenticator2",
+        "com.azure.authenticator",
+        "cn.cyberIdentity.certification",
+        "com.heytap.usercenter",
+        "com.coloros.phonemanager",
+        "com.coloros.systemclone",
+        "com.android.certinstaller",
+    ):
+        st = ScreenState(screen_on=True, wakefulness="Awake", package=pkg, activity=".Main", focused_window=f"{pkg}/.Main")
+        assert guard.assess_risk(action_kind="tap", action_target="10,10", state=st)[0] == "critical", pkg
+    # Focused overlay window from sensitive package over benign foreground package MUST block
+    st_overlay = ScreenState(
+        screen_on=True,
+        wakefulness="Awake",
+        package="com.example.shop",
+        activity=".Main",
+        focused_window="com.coloros.codebook/com.coloros.codebook.FillDialog",
+    )
+    assert guard.assess_risk(action_kind="tap", action_target="500,500", state=st_overlay)[0] == "critical"
+
+    # 3) R1-MEDIUM#3: Non-finite float configs (inf/nan) rejected cleanly in config + CLI JSON
+    for bad in (float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            PhoneConfig(command_timeout_sec=bad).validated()
+        with pytest.raises(ValueError):
+            PhoneConfig(lock_timeout_sec=bad).validated()
+        with pytest.raises(ValueError):
+            GuardConfig(confirm_ttl_sec=bad).validated()
+        with pytest.raises(ValueError):
+            UiBudgetConfig(cache_ttl_sec=bad).validated()
+    for bad_arg in ("inf", "nan"):
+        rc = cli_main(["--timeout", bad_arg, "state", "--json"])
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 1 and out["ok"] is False and out["error"] == "invalid_argument"
+
+    # 4) R1-MEDIUM#4: Horizontal X fling settlement in _ui_layout_signature
+    px0 = "<hierarchy rotation='0'><node text='卡片1' bounds='[100,400][500,800]' class='android.widget.TextView' clickable='true' /></hierarchy>"
+    px1_drift = "<hierarchy rotation='0'><node text='目标卡' bounds='[600,400][1000,800]' class='android.widget.TextView' clickable='true' /></hierarchy>"
+    px2_settled = "<hierarchy rotation='0'><node text='目标卡' bounds='[200,400][600,800]' class='android.widget.TextView' clickable='true' /></hierarchy>"
+    tr_hx = _MockTr([px0, px1_drift, px2_settled, px2_settled])
+    sw_h = {"done": False}
+    orig_sh = tr_hx.shell
+
+    def _sh_h(serial: str, cmd: str, **kw):
+        if cmd.startswith("input swipe"):
+            sw_h["done"] = True
+            tr_hx.page_idx = 1
+        return orig_sh(serial, cmd, **kw)
+
+    tr_hx.shell = _sh_h  # type: ignore[method-assign]
+    tr_hx.on_dump_hook = lambda t: setattr(t, "page_idx", min(t.page_idx + 1, len(t.xml_pages) - 1)) if sw_h["done"] else None
+    with _ctrl(tr_hx, tmp_path) as phone_hx:
+        sf_h = phone_hx.scroll_find(text="目标卡", direction="right", max_swipes=2, settle_sec=0.01, tap_on_found=True)
+        assert sf_h["found"] is True and sf_h["tap_result"]["x"] == 400  # settled X center (200+600)//2, NOT drifting 800!
+
+    # 5) R1-LOW#5: Tight max_chars=500 full-UI envelope never forces 256-char floor overflow
+    xml_many = "<hierarchy rotation='0'>" + "".join(
+        f"<node text='长设置条目_{i}_说明信息内容文本' bounds='[40,{100 + i * 60}][1000,{150 + i * 60}]' class='android.widget.TextView' clickable='true' />"
+        for i in range(25)
+    ) + "</hierarchy>"
+    s1 = dump_ui_tree(_MockTr(["<hierarchy rotation='0'><node text='A' bounds='[0,0][100,100]' class='android.widget.TextView' /></hierarchy>"]), "3B157Q00CAX00000", mode="full", budget=UiBudgetConfig(use_fastui=False))
+    s2 = dump_ui_tree(_MockTr([xml_many]), "3B157Q00CAX00000", mode="full", budget=UiBudgetConfig(use_fastui=False))
+    d_tight = compute_ui_diff(
+        s1,
+        s2,
+        before_state=ScreenState(screen_on=True, wakefulness="Awake", package="com.a", activity=".A", focused_window="com.a/.A"),
+        after_state=ScreenState(screen_on=True, wakefulness="Awake", package="com.b", activity=".B", focused_window="com.b/.B"),
+        mode="diff",
+        max_chars=500,
+    )
+    assert len(json.dumps(d_tight, ensure_ascii=False, separators=(",", ":"))) <= 500
+
+    # 6) R1-LOW#6: Multi-rect SkRegion((l1,t1,r1,b1)(l2,t2,r2,b2)) & has_service_section ordering
+    multi_rect = (
+        "Input method service state for ime:\n"
+        "  mDecorViewVisible=true mWindowVisible=true\n"
+        "  touchableRegion=SkRegion((0,1400,1264,1580)(0,1580,1264,2486))\n"
+    )
+    st_mr = parse_ime_state_output(multi_rect)
+    assert st_mr.ime_visible is True and st_mr.ime_height_px == 1086
+
+    svc_then_client_closed = (
+        "Input method service state for ime:\n"
+        "  mDecorViewVisible=false mWindowVisible=false\n"
+        "  touchableRegion=SkRegion((0,1580,1264,2486))\n"
+        "Input method client state for mgr:\n"
+        "  mServedView=com.android.internal.policy.DecorView{1}\n"
+        "  mCurrentEditorInfo:\n"
+        "    inputType=0x0\n"
+    )
+    st_sc = parse_ime_state_output(svc_then_client_closed)
+    assert st_sc.ime_visible is False and st_sc.ime_height_px is None
+
