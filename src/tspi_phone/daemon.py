@@ -402,11 +402,13 @@ class PhoneDaemon:
 
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old_umask: int | None = None
+        bound = False
         try:
             if os.name == "posix":
                 old_umask = os.umask(0o177)
             try:
                 srv.bind(self.socket_path)
+                bound = True
             finally:
                 if old_umask is not None:
                     os.umask(old_umask)
@@ -422,7 +424,7 @@ class PhoneDaemon:
             self._sock = srv
         except BaseException:
             srv.close()
-            if sock_path.exists():
+            if bound and sock_path.exists():
                 try:
                     sock_path.unlink()
                 except OSError:
@@ -515,6 +517,8 @@ class PhoneDaemonClient:
     ) -> Any:
         if not hasattr(socket, "AF_UNIX"):
             raise AdbTransportError("Unix domain sockets are not supported on this platform")
+        if isinstance(timeout_sec, bool):
+            raise ValueError(f"timeout_sec must be a finite positive number, got {timeout_sec!r}")
         eff_timeout = self.timeout_sec if timeout_sec is None else float(timeout_sec)
         if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
             raise ValueError(f"timeout_sec must be a finite positive number, got {timeout_sec!r}")

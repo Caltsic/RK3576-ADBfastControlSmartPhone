@@ -717,6 +717,29 @@ def test_h6_m3_m4_daemon_auto_temp_cleanup_slowloris_deadline_and_error_mapping(
     if hasattr(socket, "AF_UNIX"):
         with pytest.raises(ValueError, match="timeout_sec"):
             client_bad.call("ping", timeout_sec=0.0)
+        with pytest.raises(ValueError, match="timeout_sec"):
+            client_bad.call("ping", timeout_sec=True)  # type: ignore[arg-type]
+
+    # [M6] Failed srv.bind() (e.g. concurrent EADDRINUSE race) MUST NOT unlink peer daemon's socket
+    if hasattr(socket, "AF_UNIX"):
+        peer_sock = tmp_path / "peer_live.sock"
+        peer_sock.write_bytes(b"live-peer-placeholder")
+        d_race = PhoneDaemon(
+            PhoneConfig(serial="3B157Q00CAX00000", runtime_dir=str(tmp_path / "m6_rt"), cache_dir=str(tmp_path / "m6_c")),
+            socket_path=peer_sock,
+            idle_timeout_sec=5.0,
+        )
+        import tspi_phone.daemon as daemon_mod
+
+        orig_probe = daemon_mod._probe_existing_socket
+        try:
+            # Simulate peer binding between _probe_existing_socket() and srv.bind()
+            daemon_mod._probe_existing_socket = lambda _p: None  # type: ignore[assignment]
+            with pytest.raises(OSError):
+                d_race.serve_forever()
+            assert peer_sock.exists(), "M6 regression: failed bind unlinked concurrent peer socket!"
+        finally:
+            daemon_mod._probe_existing_socket = orig_probe  # type: ignore[assignment]
 
     # [M3] _recv_line_bounded enforces total monotonic deadline against Slowloris drip
     s_srv, s_cli = socket.socketpair()
