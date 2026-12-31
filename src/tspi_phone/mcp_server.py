@@ -449,6 +449,9 @@ class MCPPhoneSession:
         self._factory = controller_factory or (lambda cfg, guard: PhoneController(cfg, guard=guard))
         self._mu = threading.RLock()
         self._in_flight_cv = threading.Condition(self._mu)
+        self._interrupt_lock = threading.Lock()
+        self._interrupt_gen: int = 0
+        self._pending_worker_tasks: int = 0
         self._ctrl: PhoneController | None = None
         self._router: FastPathRouter | None = None
         self._timer: threading.Timer | None = None
@@ -513,16 +516,39 @@ class MCPPhoneSession:
         if ctrl is not None:
             ctrl.close(remove_auto_temps=remove_auto_temps)
 
-    def _ensure_ctrl_locked(self) -> tuple[PhoneController, FastPathRouter]:
+    def _ensure_ctrl_locked(self, *, cancel_token: Any = None) -> tuple[PhoneController, FastPathRouter]:
         if self._closed:
             raise RuntimeError("MCPPhoneSession is closed")
         if self._ctrl is None or not self._ctrl.is_open:
             ctrl = self._factory(self.config, self.guard)
-            ctrl.open()
+            ctrl.open(cancel_token=cancel_token)
             self._ctrl = ctrl
             self._router = FastPathRouter(ctrl, task_controller=self.tasks)
         assert self._router is not None
         return self._ctrl, self._router
+
+    @property
+    def interrupt_gen(self) -> int:
+        with self._interrupt_lock:
+            return self._interrupt_gen
+
+    def enqueue_worker_task(self) -> int:
+        """Stamp and register a queued/opening worker task for race-free preemption (R2-M2)."""
+        with self._interrupt_lock:
+            self._pending_worker_tasks += 1
+            return self._interrupt_gen
+
+    def finish_worker_task(self) -> None:
+        with self._interrupt_lock:
+            self._pending_worker_tasks = max(0, self._pending_worker_tasks - 1)
+
+    def trigger_interrupt(self, reason: str = "l0_fastpath_stop") -> bool:
+        """Atomically advance interrupt generation and preempt both active and queued/opening tasks."""
+        with self._interrupt_lock:
+            self._interrupt_gen += 1
+            had_pending = self._pending_worker_tasks > 0
+        interrupted_active = self.tasks.interrupt(reason)
+        return bool(interrupted_active or had_pending)
 
     def close(self) -> None:
         self.tasks.interrupt("mcp_shutdown")
@@ -554,12 +580,18 @@ class MCPPhoneSession:
             return {"content": [{"type": "text", "text": _compact_json(exc.to_dict())}], "isError": True}
         return cls._mcp_error("internal_error", str(exc))
 
-    def handle_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def handle_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        expected_interrupt_gen: int | None = None,
+    ) -> dict[str, Any]:
         # Fast lock-free path for L0 emergency stop so voice/agent barge-in never blocks on I/O!
         if name == "phone_fastpath":
             raw_cmd = args.get("command")
             if isinstance(raw_cmd, str) and is_interrupt_command(raw_cmd):
-                interrupted = self.tasks.interrupt("l0_fastpath_stop")
+                interrupted = self.trigger_interrupt("l0_fastpath_stop")
                 return {
                     "content": [
                         {
@@ -621,26 +653,26 @@ class MCPPhoneSession:
                         self._in_flight_cv.notify_all()
                     self._arm_timer_locked()
 
-        # Multi-step / waiting tools run WITHOUT holding MCPPhoneSession._mu so concurrent
-        # phone_status probes and lock-free barge-in interrupts work cleanly.
+        # Multi-step / waiting tools publish `tasks.run_task()` BEFORE `_ensure_ctrl_locked()` so
+        # barge-in interrupts arriving during dequeue or cold `ctrl.open()` never slip through (R2-M2).
         if name in ("phone_wait", "phone_plan", "phone_scroll_find", "phone_collect_list"):
             try:
                 parsed = self._parse_long_tool_args(name, args)
             except ValueError as exc:
                 return self._mcp_exception(exc)
 
-            with self._mu:
-                self._cancel_timer_locked()
-                try:
-                    ctrl, _ = self._ensure_ctrl_locked()
-                except Exception as exc:
-                    self._arm_timer_locked()
-                    return self._mcp_exception(exc)
-                self._set_task_ttl_safe(ctrl, True)
-                self._in_flight += 1
-
+            in_flight_counted = False
             try:
                 with self.tasks.run_task(f"mcp:{name}", preempt_current=False) as tok:
+                    if expected_interrupt_gen is not None and self.interrupt_gen > expected_interrupt_gen:
+                        tok.cancel("l0_fastpath_stop")
+                        tok.check()
+                    with self._mu:
+                        self._cancel_timer_locked()
+                        ctrl, _ = self._ensure_ctrl_locked(cancel_token=tok)
+                        self._set_task_ttl_safe(ctrl, True)
+                        self._in_flight += 1
+                        in_flight_counted = True
                     if name == "phone_wait":
                         res = ctrl.wait_for(**parsed, cancel_token=tok)
                     elif name == "phone_plan":
@@ -654,7 +686,8 @@ class MCPPhoneSession:
                 return self._mcp_exception(exc)
             finally:
                 with self._mu:
-                    self._in_flight = max(0, self._in_flight - 1)
+                    if in_flight_counted:
+                        self._in_flight = max(0, self._in_flight - 1)
                     if self._in_flight == 0:
                         self._set_task_ttl_safe(self._ctrl, False)
                         self._in_flight_cv.notify_all()
@@ -664,9 +697,12 @@ class MCPPhoneSession:
             self._cancel_timer_locked()
             self._in_flight += 1
             try:
-                ctrl, router = self._ensure_ctrl_locked()
-                self._set_task_ttl_safe(ctrl, True)
                 with self.tasks.run_task(f"mcp:{name}", preempt_current=False) as tok:
+                    if expected_interrupt_gen is not None and self.interrupt_gen > expected_interrupt_gen:
+                        tok.cancel("l0_fastpath_stop")
+                        tok.check()
+                    ctrl, router = self._ensure_ctrl_locked(cancel_token=tok)
+                    self._set_task_ttl_safe(ctrl, True)
                     return self._dispatch_locked(name, args, ctrl, router, cancel_token=tok)
             except Exception as exc:
                 return self._mcp_exception(exc)
@@ -1116,6 +1152,8 @@ class MCPPhoneSession:
 def handle_jsonrpc_message(
     msg: dict[str, Any],
     session: MCPPhoneSession,
+    *,
+    expected_interrupt_gen: int | None = None,
 ) -> dict[str, Any] | None:
     """Process a single JSON-RPC 2.0 MCP request; return None for notifications."""
     req_id = msg.get("id")
@@ -1160,7 +1198,7 @@ def handle_jsonrpc_message(
         tool_args = {} if raw_args is None else raw_args
         if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
             return _err(-32602, "tools/call requires string 'name' and object 'arguments'")
-        result = session.handle_tool(tool_name, tool_args)
+        result = session.handle_tool(tool_name, tool_args, expected_interrupt_gen=expected_interrupt_gen)
         return _ok(result)
     if method in ("resources/list", "prompts/list"):
         key = "resources" if method.startswith("resources") else "prompts"
@@ -1216,9 +1254,6 @@ def run_mcp_stdio(
     out_stream = sys.stdout if stdout is None else stdout
     sess = session or MCPPhoneSession(config, idle_timeout_sec=idle_timeout_sec)
     write_lock = threading.Lock()
-    state_lock = threading.Lock()
-    interrupt_gen = 0
-    queued_tools = 0
     pipe_closed = False
     tool_q: queue.Queue[tuple[int, dict[str, Any]] | None] = queue.Queue()
     status_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
@@ -1237,43 +1272,39 @@ def run_mcp_stdio(
                 return True
             except (BrokenPipeError, OSError):
                 pipe_closed = True
-                sess.tasks.interrupt("stdout_closed")
+                sess.trigger_interrupt("stdout_closed")
                 return False
 
     def _tool_worker_loop() -> None:
-        nonlocal queued_tools
         while True:
             item = tool_q.get()
             if item is None:
                 return
             item_gen, msg = item
-            with state_lock:
-                queued_tools = max(0, queued_tools - 1)
-                cancelled_before_start = item_gen < interrupt_gen
-            if cancelled_before_start:
-                _emit_reply(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg.get("id"),
-                        "result": {
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": _compact_json(
-                                        {
-                                            "error": "task_cancelled",
-                                            "message": "Queued task cancelled by l0_fastpath_stop before start",
-                                        }
-                                    ),
-                                }
-                            ],
-                            "isError": True,
-                        },
-                    }
-                )
-                continue
             try:
-                _emit_reply(handle_jsonrpc_message(msg, sess))
+                if item_gen < sess.interrupt_gen:
+                    _emit_reply(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg.get("id"),
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": _compact_json(
+                                            {
+                                                "error": "task_cancelled",
+                                                "message": "Queued task cancelled by l0_fastpath_stop before start",
+                                            }
+                                        ),
+                                    }
+                                ],
+                                "isError": True,
+                            },
+                        }
+                    )
+                    continue
+                _emit_reply(handle_jsonrpc_message(msg, sess, expected_interrupt_gen=item_gen))
             except Exception as exc:
                 _emit_reply(
                     {
@@ -1282,6 +1313,8 @@ def run_mcp_stdio(
                         "error": {"code": -32603, "message": f"Internal error: {exc}"},
                     }
                 )
+            finally:
+                sess.finish_worker_task()
 
     def _status_worker_loop() -> None:
         while True:
@@ -1334,50 +1367,20 @@ def run_mcp_stdio(
                 continue
             lane = _classify_stdio_dispatch(msg)
             if lane == "inline":
-                if _is_stdio_interrupt_msg(msg):
-                    with state_lock:
-                        interrupt_gen += 1
-                        had_queued = queued_tools > 0
-                    interrupted_active = sess.tasks.interrupt("l0_fastpath_stop")
-                    raw_cmd = str((msg.get("params") or {}).get("arguments", {}).get("command", "")).strip()
+                try:
+                    _emit_reply(handle_jsonrpc_message(msg, sess))
+                except Exception as exc:
                     _emit_reply(
                         {
                             "jsonrpc": "2.0",
                             "id": msg.get("id"),
-                            "result": {
-                                "content": [
-                                    {
-                                        "type": "text",
-                                        "text": _compact_json(
-                                            {
-                                                "matched": True,
-                                                "executed": True,
-                                                "intent": {"action": "interrupt", "raw": raw_cmd},
-                                                "result": {"interrupted": bool(interrupted_active or had_queued)},
-                                            }
-                                        ),
-                                    }
-                                ]
-                            },
+                            "error": {"code": -32603, "message": f"Internal error: {exc}"},
                         }
                     )
-                else:
-                    try:
-                        _emit_reply(handle_jsonrpc_message(msg, sess))
-                    except Exception as exc:
-                        _emit_reply(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": msg.get("id"),
-                                "error": {"code": -32603, "message": f"Internal error: {exc}"},
-                            }
-                        )
             elif lane == "status":
                 status_q.put(msg)
             else:
-                with state_lock:
-                    gen_stamp = interrupt_gen
-                    queued_tools += 1
+                gen_stamp = sess.enqueue_worker_task()
                 tool_q.put((gen_stamp, msg))
 
         # Bounded drain on normal stdin EOF (interrupting lingering long waits if client disconnected)
@@ -1387,15 +1390,13 @@ def run_mcp_stdio(
         tool_worker.join(timeout=drain_sec)
         status_worker.join(timeout=min(drain_sec, 3.0))
         if tool_worker.is_alive():
-            sess.tasks.interrupt("stdin_eof")
+            sess.trigger_interrupt("stdin_eof")
             tool_worker.join(timeout=3.0)
         return 0
     finally:
-        with state_lock:
-            interrupt_gen += 1
+        sess.trigger_interrupt("mcp_shutdown")
         tool_q.put(None)
         status_q.put(None)
-        sess.tasks.interrupt("mcp_shutdown")
         tool_worker.join(timeout=2.0)
         status_worker.join(timeout=2.0)
         sess.close()

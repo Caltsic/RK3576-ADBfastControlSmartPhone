@@ -258,8 +258,7 @@ def query_screen_state(
         "dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity=|mResumedActivity:|ResumedActivity:' | head -n 4;"
         "echo ===WIN===;"
         "dumpsys window displays 2>/dev/null | grep -E 'mCurrentFocus=|mFocusedApp=' | head -n 4;"
-        "dumpsys window windows 2>/dev/null | grep -E 'Window #[0-9]+ Window\\{|mCurrentFocus=|mFocusedApp=|^[[:space:]]*fl=|isOnScreen=|mViewVisibility=|mDreamingLockscreen|mShowingLockscreen';"
-        "rc=$?; [ $rc -le 1 ] && echo ===END==="
+        "dumpsys window windows 2>/dev/null | grep -E 'Window #[0-9]+ Window\\{|mCurrentFocus=|mFocusedApp=|^[[:space:]]*fl=|isOnScreen=|mViewVisibility=|mDreamingLockscreen|mShowingLockscreen' && echo ===END==="
     )
     res = transport.shell(serial, cmd, timeout_sec=10.0, cancel_token=cancel_token)
     dt_ms = (time.perf_counter() - t0) * 1000.0

@@ -758,22 +758,15 @@ class PhoneController:
             return fresh
         if not (self.guard.config.enabled and self.guard.config.block_sensitive_keywords and self.guard.config.refresh_ui_for_guard):
             return self._ui_cache
-        try:
-            if preserve_cache:
-                return self._dump_ui_unlocked(
-                    self.serial,
-                    mode="auto",
-                    budget=self.config.ui,
-                    fastui=self._fastui,
-                    cancel_token=cancel_token,
-                )
-            return self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
-        except TaskCancelledError:
-            raise
-        except AdbTransportError:
-            if self._ui_cache is not None and not self._ui_cache.text_omitted:
-                return self._ui_cache
-            raise
+        if preserve_cache:
+            return self._dump_ui_unlocked(
+                self.serial,
+                mode="auto",
+                budget=self.config.ui,
+                fastui=self._fastui,
+                cancel_token=cancel_token,
+            )
+        return self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
 
     def _verify_live_ref_target(
         self,
@@ -2434,15 +2427,35 @@ class PhoneController:
                     raise ValueError(f"Plan step #{idx} swipe requires direction or (x1, y1, x2, y2)")
             elif op == "input":
                 _p_req_str(step, "text", idx, allow_empty=True)
-                _p_opt_str(step, "locator_text", idx)
-                _p_opt_str(step, "desc", idx)
-                _p_opt_str(step, "res_id", idx)
+                in_loc_text = _p_opt_str(step, "locator_text", idx)
+                in_desc = _p_opt_str(step, "desc", idx)
+                in_rid = _p_opt_str(step, "res_id", idx)
+                in_strat = _p_opt_str(step, "strategy", idx) or "auto"
+                if in_strat not in ("auto", "clipboard", "adb_keyboard", "ascii"):
+                    raise ValueError(f"Plan step #{idx} input strategy invalid: {in_strat!r}")
                 _p_bool(step, "clear_first", False, idx)
                 is_sub = _p_bool(step, "submit", False, idx)
                 _p_bool(step, "clear_clipboard_after", False, idx)
                 _p_bool(step, "restore_clipboard", False, idx)
-                if not is_final and is_sub:
-                    raise ValueError(f"Non-final plan step #{idx} cannot set submit=true (irreversibility fence)")
+                if not is_final:
+                    if is_sub:
+                        raise ValueError(f"Non-final plan step #{idx} cannot set submit=true (irreversibility fence)")
+                    if any(v is not None for v in (step_ref, in_loc_text, in_desc, in_rid)):
+                        probe_t = in_loc_text or ""
+                        probe_d = in_desc or ""
+                        probe_r = in_rid or ""
+                        if idx == 0 and step_ref is not None:
+                            with self._mu:
+                                el0 = self._ui_cache.find_by_ref(step_ref) if self._ui_cache is not None else None
+                            if el0 is not None:
+                                probe_t = f"{probe_t} {el0.text}".strip()
+                                probe_d = f"{probe_d} {el0.desc}".strip()
+                                probe_r = probe_r or el0.res_id
+                        hit_kw = self._matches_nonfinal_irreversible_text(probe_t, probe_d, probe_r)
+                        if hit_kw is not None:
+                            raise ValueError(
+                                f"Non-final plan step #{idx} input target matches irreversible/confirm keyword {hit_kw!r} (irreversibility fence)"
+                            )
             elif op == "key":
                 raw_k = step.get("key")
                 if raw_k is None or isinstance(raw_k, bool):
@@ -2499,16 +2512,27 @@ class PhoneController:
             is_final = idx == len(step_list) - 1
 
             try:
-                # Runtime Law 4 irreversibility fence on resolved non-final tap/double_tap targets (C3)
-                if not is_final and op in ("tap", "double_tap"):
+                # Runtime Law 4 irreversibility fence on resolved non-final tap/double_tap/input-with-locator targets (C3/R2-H2)
+                needs_rt_fence = not is_final and (
+                    op in ("tap", "double_tap")
+                    or (
+                        op == "input"
+                        and any(
+                            step.get(k) is not None
+                            for k in ("ref", "locator_text", "desc", "res_id")
+                        )
+                    )
+                )
+                if needs_rt_fence:
+                    loc_text = _p_opt_str(step, "locator_text", idx) if op == "input" else _p_opt_str(step, "text", idx)
                     with self._mu:
                         resolved_el = self._resolve_target_element(
                             ref=_p_int(step, "ref", None, idx),
                             expected_epoch=_p_int(step, "expected_epoch", None, idx),
-                            text=_p_opt_str(step, "text", idx),
+                            text=loc_text,
                             desc=_p_opt_str(step, "desc", idx),
                             res_id=_p_opt_str(step, "res_id", idx),
-                            exact=_p_bool(step, "exact", False, idx),
+                            exact=(False if op == "input" else _p_bool(step, "exact", False, idx)),
                             cancel_token=cancel_token,
                         )
                     rt_hit = self._matches_nonfinal_irreversible_text(

@@ -121,7 +121,7 @@ RES_ID_HARD_SENSITIVE_TOKENS: frozenset[str] = frozenset(
 RES_ID_COMMIT_SENSITIVE_TOKENS: frozenset[str] = RES_ID_HARD_SENSITIVE_TOKENS | frozenset(
     {"confirm", "submit", "buy", "purchase", "delete", "grant", "allow", "send"}
 )
-_RES_ID_TOKEN_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|[0-9]+")
+_RES_ID_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|[0-9]+")
 
 
 def matches_sensitive_res_id(res_id: str, *, include_commit_tokens: bool = True) -> str | None:

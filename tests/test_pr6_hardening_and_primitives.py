@@ -1272,3 +1272,152 @@ def test_h4_m1_m2_m3_m4_m5_l1_regressions(tmp_path: Path) -> None:
         assert json.loads(r_empty["result"]["content"][0]["text"])["error"] == "invalid_argument"
     finally:
         sess_l1.close()
+
+
+def test_r2_fixes_state_input_law4_caps_res_id_cold_open_barge_in_and_expired_cache_fail_closed(tmp_path: Path) -> None:
+    from tspi_phone.guard import matches_sensitive_res_id
+
+    # R2-H1: query_screen_state uses strict `&& echo ===END===` (never `[ $rc -le 1 ]`)
+    captured_cmds: list[str] = []
+
+    class _CmdCaptureTr(AdbTransport):
+        def __init__(self) -> None:
+            super().__init__(auto_start_server=False)
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            captured_cmds.append(shell_cmd)
+            return ShellResult(_make_state_output(), "", 0, 2.0)
+
+    query_screen_state(_CmdCaptureTr(), "3B157Q00CAX00000")
+    assert "&& echo ===END===" in captured_cmds[0]
+    assert "$rc -le 1" not in captured_cmds[0]
+
+    # R2-M1: ALL-CAPS resource-id tokens before '_' or digits match accurately without false positives
+    for rid, want in (
+        ("app:id/PAY_btn", "pay"),
+        ("app:id/CONFIRM_BTN", "confirm"),
+        ("app:id/PWD_INPUT", "pwd"),
+        ("app:id/PAY1", "pay"),
+        ("app:id/btnPAYNow", "pay"),
+        ("app:id/btnPay", "pay"),
+        ("app:id/display_title", None),
+    ):
+        assert matches_sensitive_res_id(rid) == want, f"res_id={rid!r}"
+
+    # R2-H2: Non-final op='input' with irreversible locator/res_id & invalid strategy blocked upfront/runtime
+    xml = (
+        "<hierarchy rotation='0'>"
+        "<node text='发送' resource-id='app:id/btn_x' bounds='[100,200][400,300]' class='android.widget.Button' clickable='true' />"
+        "<node text='输入框' resource-id='app:id/edt_q' bounds='[100,400][400,500]' class='android.widget.EditText' clickable='true' />"
+        "</hierarchy>"
+    )
+    tr = _ScriptedTransport([xml])
+    with _make_ctrl(tr, tmp_path) as phone:
+        with pytest.raises(ValueError, match="irreversibility"):
+            phone.run_plan(
+                [{"op": "input", "text": "", "locator_text": "发送", "submit": False}, {"op": "sleep", "seconds": 0.0}],
+                settle_sec=0.0,
+            )
+        with pytest.raises(ValueError, match="strategy"):
+            phone.run_plan([{"op": "input", "text": "hi", "strategy": "bogus"}], settle_sec=0.0)
+        taps_before = sum(1 for c in tr.shell_cmds if c.startswith("input tap"))
+        rt_in = phone.run_plan(
+            [{"op": "input", "text": "", "res_id": "btn_x", "submit": False}, {"op": "sleep", "seconds": 0.0}],
+            settle_sec=0.0,
+        )
+        assert rt_in["ok"] is False and rt_in["error"] == "irreversibility_fence" and rt_in["completed_steps"] == 0
+        assert sum(1 for c in tr.shell_cmds if c.startswith("input tap")) == taps_before
+
+    # R2-M3: Expired _ui_cache MUST fail closed on AdbTransportError during guard refresh
+    class _FailOnSecondDumpTr(_ScriptedTransport):
+        def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+            if "uiautomator" in shell_cmd and self.uiauto_calls >= 1:
+                raise AdbTransportError("USB disconnected during guard refresh")
+            return super().exec_bytes(serial, shell_cmd, **kwargs)
+
+    tr_fc = _FailOnSecondDumpTr([xml])
+    with _make_ctrl(tr_fc, tmp_path, guard_max_age=0.05) as phone_fc:
+        phone_fc.observe(include_screenshot=False)
+        time.sleep(0.08)
+        with pytest.raises(AdbTransportError, match="USB disconnected"):
+            phone_fc.tap(ref=2)
+
+    # R2-M2: Barge-in 'stop' arriving during slow cold ctrl.open() preempts cleanly before wait runs!
+    open_started = threading.Event()
+
+    class _SlowOpenCtrl(PhoneController):
+        def open(self, *, cancel_token=None):  # type: ignore[override]
+            open_started.set()
+            if cancel_token is not None:
+                cancel_token.sleep(5.0)
+            return super().open(cancel_token=cancel_token)
+
+    tr_slow = _ScriptedTransport([xml])
+    cfg_slow = PhoneConfig(serial="3B157Q00CAX00000", runtime_dir=str(tmp_path), ui=UiBudgetConfig(use_fastui=False))
+    sess_slow = MCPPhoneSession(
+        cfg_slow,
+        controller_factory=lambda c, g: _SlowOpenCtrl(c, transport=tr_slow, guard=g),
+    )
+    in_q: queue.Queue[str | None] = queue.Queue()
+
+    class _QR:
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            x = in_q.get()
+            if x is None:
+                raise StopIteration
+            return x
+
+    out_msgs: list[dict[str, Any]] = []
+    done_ev = threading.Event()
+
+    class _CW:
+        def write(self, s: str) -> int:
+            for ln in s.splitlines():
+                if ln.strip():
+                    out_msgs.append(json.loads(ln))
+            if len(out_msgs) >= 2:
+                done_ev.set()
+            return len(s)
+
+        def flush(self) -> None:
+            pass
+
+    th = threading.Thread(
+        target=run_mcp_stdio,
+        kwargs={"stdin": _QR(), "stdout": _CW(), "session": sess_slow},
+        daemon=True,
+    )
+    th.start()
+    in_q.put(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "tools/call",
+                "params": {"name": "phone_wait", "arguments": {"package": "com.never", "timeout_sec": 15.0}},
+            }
+        )
+        + "\n"
+    )
+    assert open_started.wait(timeout=2.0)
+    in_q.put(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 302,
+                "method": "tools/call",
+                "params": {"name": "phone_fastpath", "arguments": {"command": "stop"}},
+            }
+        )
+        + "\n"
+    )
+    assert done_ev.wait(timeout=2.0), f"Cold-open barge-in failed: {out_msgs}"
+    in_q.put(None)
+    th.join(timeout=2.0)
+    by_id = {m["id"]: m for m in out_msgs}
+    assert json.loads(by_id[302]["result"]["content"][0]["text"])["result"]["interrupted"] is True
+    assert by_id[301]["result"]["isError"] is True
+    assert json.loads(by_id[301]["result"]["content"][0]["text"])["error"] == "task_cancelled"
