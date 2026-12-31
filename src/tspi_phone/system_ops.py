@@ -245,13 +245,24 @@ def open_global_search(
     transport: AdbTransport,
     serial: str,
     *,
+    clear_task: bool = True,
     cancel_token: CancelLike | None = None,
 ) -> dict[str, Any]:
-    """Launch Android system global search (`android.search.action.GLOBAL_SEARCH`)."""
+    """Launch Android system global search (`android.search.action.GLOBAL_SEARCH`).
+
+    When `clear_task=True` (default), passes `-f 0x10008000`
+    (`FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TASK`) so warm-reopened
+    OEM search activities (e.g. ColorOS `SearchHomeActivity`) reliably regain input focus.
+    """
     t0 = time.perf_counter()
+    cmd = (
+        "am start -W -f 0x10008000 -a android.search.action.GLOBAL_SEARCH"
+        if clear_task
+        else "am start -W -a android.search.action.GLOBAL_SEARCH"
+    )
     res = transport.shell(
         serial,
-        "am start -W -a android.search.action.GLOBAL_SEARCH",
+        cmd,
         timeout_sec=12.0,
         cancel_token=cancel_token,
     )

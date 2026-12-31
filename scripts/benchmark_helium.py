@@ -1161,13 +1161,18 @@ def render_markdown_report(
 ) -> str:
     """Render a concise Markdown benchmark report with summary & per-task breakdown."""
     summary_rows = aggregate_effort_summary(results)
+    ext_sr_note = (
+        f", `external_screenrecord={hygiene.get('external_screenrecord_processes')}`"
+        if "external_screenrecord_processes" in hygiene
+        else ""
+    )
     lines = [
         "# Gemini 4 Helium On-Board Agent Benchmark (`tspi_phone` MCP)",
         "",
         f"- **Model**: `{model}`",
         f"- **Board**: `{device_meta.get('host', 'TaishanPi RK3576')}` (non-root `{device_meta.get('user', 'lckfb')}`)",
         f"- **Phone**: `{device_meta.get('model', 'unknown')}` (`{device_meta.get('market_name', '')}`, SDK `{device_meta.get('sdk', '')}`, serial `{device_meta.get('serial', '')}`)",
-        f"- **Post-run Hygiene**: `clean={hygiene.get('clean')}` (`fastcap_bins={hygiene.get('fastcap_bins')}`, `fastui_dex={hygiene.get('fastui_dex')}`, `window_dump_xml={hygiene.get('window_dump_xml')}`, `stray_procs={hygiene.get('stray_procs')}`)",
+        f"- **Post-run Hygiene**: `clean={hygiene.get('clean')}` (`fastcap_bins={hygiene.get('fastcap_bins')}`, `fastui_dex={hygiene.get('fastui_dex')}`, `window_dump_xml={hygiene.get('window_dump_xml')}`, `stray_procs={hygiene.get('stray_procs')}`{ext_sr_note})",
         "",
         "## Effort-Level Summary",
         "",
@@ -1316,11 +1321,12 @@ def _capture_ground_truth(task_id: str) -> dict[str, Any]:
 
 
 def parse_hygiene_output(stdout: str, *, ok: bool = True) -> dict[str, Any]:
-    """Fail-closed parser for on-phone hygiene probe output (`bins=`, `dex=`, `xml=`, `procs=`)."""
+    """Fail-closed parser for on-phone hygiene probe output (`bins=`, `dex=`, `xml=`, `procs=`, optional `ext_sr=`)."""
     bins = -1
     dex = -1
     xml = -1
     procs = -1
+    ext_sr: int | None = None
     for line in stdout.splitlines():
         s = line.strip()
         if s.startswith("bins="):
@@ -1343,17 +1349,25 @@ def parse_hygiene_output(stdout: str, *, ok: bool = True) -> dict[str, Any]:
                 procs = int(s.split("=", 1)[1].strip())
             except ValueError:
                 procs = -1
-    return {
+        elif s.startswith("ext_sr="):
+            try:
+                ext_sr = int(s.split("=", 1)[1].strip())
+            except ValueError:
+                ext_sr = -1
+    out: dict[str, Any] = {
         "fastcap_bins": bins,
         "fastui_dex": dex,
         "window_dump_xml": xml,
         "stray_procs": procs,
         "clean": bool(ok) and bins == 0 and dex == 0 and xml == 0 and procs == 0,
     }
+    if ext_sr is not None:
+        out["external_screenrecord_processes"] = ext_sr
+    return out
 
 
 def _check_device_hygiene() -> dict[str, Any]:
-    """Verify zero leftover fastcap binaries, fastui DEX files, window_dump.xml, or stray processes."""
+    """Verify zero leftover fastcap binaries, fastui DEX files, window_dump.xml, or engine processes."""
     from tspi_phone import PhoneConfig, PhoneController
 
     with PhoneController(PhoneConfig()) as phone:
@@ -1361,12 +1375,14 @@ def _check_device_hygiene() -> dict[str, Any]:
         serial = phone.serial
     # Check after PhoneController.close() so fastcap/fastui cleanup is also audited.
     # Bracket globs and `$( ( ... ) )` spacing avoid POSIX `$((` arithmetic and sh -c self-matches.
+    # External `screenrecord` processes (never spawned by tspi_phone) are surfaced separately like `doctor()`.
     res = tr.shell(
         serial,
         "echo bins=$(ls /data/local/tmp/[t]spi_fastcap_* 2>/dev/null | wc -l);"
         "echo dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex /data/local/tmp/oat/*/[t]spi_fastui_* 2>/dev/null | wc -l);"
         "echo xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0);"
-        "echo procs=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[t]spi_fastcap|[u]iautomator|Tspi[F]astUi|[s]creenrecord' | wc -l )",
+        "echo procs=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[t]spi_fastcap|[u]iautomator|Tspi[F]astUi' | wc -l );"
+        "echo ext_sr=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '(^|/|[[:space:]])[s]creenrecord($|[[:space:]])' | wc -l )",
     )
     return parse_hygiene_output(res.stdout, ok=res.ok)
 

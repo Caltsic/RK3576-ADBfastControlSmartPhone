@@ -307,6 +307,21 @@ class UiSnapshot:
     def has_password_field(self) -> bool:
         return self.raw_has_password or any(el.password for el in self.elements)
 
+    def has_focused_input(self, *, screen_width: int = 0, screen_height: int = 0) -> bool:
+        """True when the snapshot contains a focused input control (excluding layout/scroll/WebView containers)."""
+        root_area = screen_width * screen_height if (screen_width > 0 and screen_height > 0) else 0
+        return any(
+            is_focused_input_candidate(
+                el.cls,
+                editable=el.editable,
+                focused=el.focused,
+                bounds=el.bounds,
+                root_area=root_area,
+                root_height=screen_height,
+            )
+            for el in self.elements
+        )
+
     def visible_texts(self) -> list[str]:
         texts: list[str] = []
         for el in self.elements:
@@ -442,11 +457,50 @@ def _extract_xml_payload(raw_output: str) -> str:
     return raw_output[start : end + len("</hierarchy>")]
 
 
-_GENERIC_CONTAINERS: frozenset[str] = frozenset(
-    ("View", "ViewGroup", "FrameLayout", "LinearLayout", "RelativeLayout", "ConstraintLayout")
+_LAYOUT_CONTAINERS: frozenset[str] = frozenset(
+    ("ViewGroup", "FrameLayout", "LinearLayout", "RelativeLayout", "ConstraintLayout")
 )
+_NON_INPUT_CONTAINERS: frozenset[str] = _LAYOUT_CONTAINERS | frozenset(
+    (
+        "RecyclerView",
+        "ListView",
+        "ScrollView",
+        "NestedScrollView",
+        "HorizontalScrollView",
+        "ViewPager",
+        "ViewPager2",
+        "WebView",
+    )
+)
+_GENERIC_CONTAINERS: frozenset[str] = _LAYOUT_CONTAINERS | frozenset(("View",))
 _MAX_FOLD_LABELS = 4
 _MAX_LABEL_LEN = 96
+
+
+def is_focused_input_candidate(
+    cls: str,
+    *,
+    editable: bool,
+    focused: bool,
+    bounds: tuple[int, int, int, int] | None = None,
+    root_area: int = 0,
+    root_height: int = 0,
+) -> bool:
+    """Return True when a focused node plausibly represents an input control (not a layout/scroll/WebView backdrop)."""
+    if not focused:
+        return False
+    if editable:
+        return True
+    if cls in _NON_INPUT_CONTAINERS:
+        return False
+    if bounds is not None:
+        el_h = bounds[3] - bounds[1]
+        el_area = (bounds[2] - bounds[0]) * el_h
+        if root_height > 0 and el_h >= int(root_height * 0.45):
+            return False
+        if root_area > 0 and el_area >= int(root_area * 0.45):
+            return False
+    return True
 
 
 def _finalize_ui_candidates(
@@ -492,13 +546,16 @@ def _node_flags(node: ET.Element) -> tuple[bool, bool, bool, bool, bool, bool, b
 
 def _collect_foldable_child_labels(
     container: ET.Element,
+    *,
+    root_area: int = 0,
+    root_height: int = 0,
 ) -> tuple[list[str], list[str], list[str], list[ET.Element], bool]:
     """Collect lossless non-interactive descendant labels, resource IDs, and interactive subtrees.
 
     Returns `(text_labels, desc_labels, res_ids, interactive_subtrees, lossless_ok)`. Preserves
     `text` vs `content-desc` separately so `find_matches(desc=...)` remains intact, inherits a
-    unique child `resource-id` when the container lacks one, and stops at any interactive or
-    password child so buttons/switches/passwords stay independent `#ref`s.
+    unique child `resource-id` when the container lacks one, and stops at any interactive,
+    focused input, or password child so buttons/switches/inputs/passwords stay independent `#ref`s.
     """
     text_labels: list[str] = []
     desc_labels: list[str] = []
@@ -515,8 +572,17 @@ def _collect_foldable_child_labels(
             if child.tag != "node":
                 continue
             bounds = _node_bounds(child)
-            clickable, long_clickable, scrollable, checkable, _, _, _, password, editable = _node_flags(child)
-            is_interactive = clickable or long_clickable or editable or checkable or scrollable or password
+            clickable, long_clickable, scrollable, checkable, _, _, focused, password, editable = _node_flags(child)
+            child_cls = _short_class(child.attrib.get("class", ""))
+            focused_input = is_focused_input_candidate(
+                child_cls,
+                editable=editable,
+                focused=focused,
+                bounds=bounds,
+                root_area=root_area,
+                root_height=root_height,
+            )
+            is_interactive = clickable or long_clickable or editable or checkable or scrollable or password or focused_input
             if is_interactive:
                 interactive_roots.append(child)
                 continue
@@ -951,13 +1017,21 @@ def _parse_uiautomator_xml_full(
         cls_full = node.attrib.get("class", "")
         cls = _short_class(cls_full)
         clickable, long_clickable, scrollable, checkable, checked, enabled, focused, password, editable = _node_flags(node)
+        focused_input = is_focused_input_candidate(
+            cls,
+            editable=editable,
+            focused=focused,
+            bounds=bounds,
+            root_area=root_area,
+            root_height=root_height,
+        )
 
-        interactive = clickable or long_clickable or editable or checkable or scrollable
+        interactive = clickable or long_clickable or editable or checkable or scrollable or focused_input
         has_label = bool(text or desc)
 
         if not interactive and not (cfg.include_non_interactive_text and has_label):
             return
-        if not has_label and not editable and not checkable and not res_id and cls in _GENERIC_CONTAINERS:
+        if not has_label and not editable and not checkable and not focused_input and not res_id and cls in _GENERIC_CONTAINERS:
             if not scrollable:
                 return
 
@@ -991,7 +1065,7 @@ def _parse_uiautomator_xml_full(
         is_security_action = has_label and any(
             kw.lower() in label_low for kw in (CRITICAL_MODAL_KEYWORDS + COMMIT_UI_KEYWORDS)
         )
-        if editable or password or focused or is_security_action:
+        if editable or password or focused_input or is_security_action:
             prio = 0
         elif interactive and in_protected_zone and not_backdrop:
             prio = 1
@@ -1043,7 +1117,11 @@ def _parse_uiautomator_xml_full(
                 and (root_area <= 0 or area < 0.6 * root_area)
             )
             if can_fold:
-                t_labels, d_labels, child_rids, interactive_subtrees, lossless_ok = _collect_foldable_child_labels(node)
+                t_labels, d_labels, child_rids, interactive_subtrees, lossless_ok = _collect_foldable_child_labels(
+                    node,
+                    root_area=root_area,
+                    root_height=root_height,
+                )
                 if (t_labels or d_labels) and lossless_ok:
                     parent_rid = _short_res_id(node.attrib.get("resource-id", ""))
                     rid_override = child_rids[0] if (not parent_rid and len(child_rids) == 1) else None

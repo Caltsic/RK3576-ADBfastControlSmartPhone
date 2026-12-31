@@ -231,7 +231,7 @@ def test_v2_pre_prune_scan_and_two_tier_action_scoped_guard(tmp_path: Path) -> N
     xml = (
         "<hierarchy rotation='0'>"
         "<node text='收货地址' class='android.widget.Button' bounds='[40,80][400,160]' clickable='true' />"
-        "<node text='订单备注' class='android.widget.EditText' bounds='[420,80][900,160]' clickable='true' focusable='true' />"
+        "<node text='订单备注' class='android.widget.EditText' bounds='[420,80][900,160]' clickable='true' focusable='true' focused='true' />"
         "<node text='确定' class='android.widget.Button' bounds='[920,80][1200,160]' clickable='true' />"
         f"{benign_nodes}"
         "<node text='立即支付' class='android.widget.Button' bounds='[100,2500][1100,2660]' clickable='true' />"

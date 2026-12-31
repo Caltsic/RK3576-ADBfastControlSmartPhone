@@ -132,10 +132,15 @@ class FastUiSession:
         self._idle_timer: threading.Timer | None = None
         self._idle_gen: int = 0
         self._last_dump_mode: str = ""
+        self._last_set_text_no_focus: bool = False
 
     @property
     def remote_path(self) -> str | None:
         return self._remote_path
+
+    @property
+    def last_set_text_no_focus(self) -> bool:
+        return self._last_set_text_no_focus
 
     @property
     def failed(self) -> bool:
@@ -200,7 +205,7 @@ class FastUiSession:
         with self._op_lock:
             if expected_gen != self._idle_gen or self._daemon is None:
                 return
-            self._stop_daemon_locked(graceful=True)
+            self._cleanup_locked()
 
     def _stop_daemon_locked(self, *, graceful: bool) -> None:
         self._cancel_idle_timer_locked()
@@ -723,6 +728,7 @@ class FastUiSession:
         b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
         req = f"SET_TEXT {b64}\n".encode("ascii")
         with self._op_lock:
+            self._last_set_text_no_focus = False
             self._cancel_idle_timer_locked()
             res = self._v2_request_locked(
                 req,
@@ -736,6 +742,7 @@ class FastUiSession:
                 return None
             prefix, _body, mk_line, _stderr = res
             if prefix != "TSPI_TEXT_":
+                self._last_set_text_no_focus = prefix == "TSPI_NULL_"
                 return None
             parts = mk_line.split(" ", 2)
             ok = len(parts) >= 2 and parts[1] == "1"

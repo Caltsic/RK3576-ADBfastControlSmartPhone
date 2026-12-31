@@ -20,6 +20,7 @@ from tspi_phone.config import PACKAGE_VERSION, PhoneConfig, ScreenshotConfig, Ui
 from tspi_phone.controller import PhoneController
 from tspi_phone.exceptions import (
     AdbTransportError,
+    ElementNotFoundError,
     GuardBlockedError,
     StaleElementError,
 )
@@ -60,6 +61,10 @@ class _FakeTspiCtrlV2Server:
         self.commands: list[str] = []
         self.toasts: list[tuple[int, str, str]] = [(120, "com.example.shop", "已加入购物车")]
         self.set_text_readback_override: str | None = None
+        self.set_text_null: bool = False
+        self.set_text_reject: bool = False
+        self.dump_delay_sec: float = 0.0
+        self.wait_quiet_delay_sec: float = 0.0
         self.shot_null: bool = False
         self.drop_after_cmd: str | None = None
         self.err_after_cmd: str | None = None
@@ -175,8 +180,12 @@ class _FakeTspiCtrlV2Server:
                         conn.sendall(_v2_pkt(1, b"TSPI_OK_" + nonce + b" 0\n"))
                         continue
                     if cmd in ("DUMP_W_C", "DUMP_W_U", "DUMP_C", "DUMP_U"):
+                        if self.dump_delay_sec > 0.0:
+                            time.sleep(self.dump_delay_sec)
                         conn.sendall(_v2_pkt(1, self.mw_xml.encode("utf-8") + b"\nTSPI_END_" + nonce + b"\n"))
                     elif cmd in ("TAP", "SWIPE", "KEY", "WAIT_QUIET"):
+                        if cmd == "WAIT_QUIET" and self.wait_quiet_delay_sec > 0.0:
+                            time.sleep(self.wait_quiet_delay_sec)
                         conn.sendall(_v2_pkt(1, b"TSPI_OK_" + nonce + b" 1\n"))
                     elif cmd == "SHOT":
                         if self.shot_null or Image is None:
@@ -190,10 +199,15 @@ class _FakeTspiCtrlV2Server:
                             )
                             conn.sendall(_v2_pkt(1, frame))
                     elif cmd == "SET_TEXT":
-                        raw_txt = base64.b64decode(parts[1]).decode("utf-8")
-                        rb = raw_txt if self.set_text_readback_override is None else self.set_text_readback_override
-                        rb_b64 = base64.b64encode(rb.encode("utf-8"))
-                        conn.sendall(_v2_pkt(1, b"TSPI_TEXT_" + nonce + b" 1 " + rb_b64 + b"\n"))
+                        if self.set_text_null:
+                            conn.sendall(_v2_pkt(1, b"TSPI_NULL_" + nonce + b"\n"))
+                        elif self.set_text_reject:
+                            conn.sendall(_v2_pkt(1, b"TSPI_TEXT_" + nonce + b" 0 \n"))
+                        else:
+                            raw_txt = base64.b64decode(parts[1]).decode("utf-8")
+                            rb = raw_txt if self.set_text_readback_override is None else self.set_text_readback_override
+                            rb_b64 = base64.b64encode(rb.encode("utf-8"))
+                            conn.sendall(_v2_pkt(1, b"TSPI_TEXT_" + nonce + b" 1 " + rb_b64 + b"\n"))
                     elif cmd == "EVENTS":
                         lines = [b"TSPI_EVTS_" + nonce + b" 95 7"]
                         for age, pkg, msg in self.toasts:
@@ -542,7 +556,8 @@ def test_h4_toctou_suppresses_confirm_callback_and_covers_swipe_key_input(
         cb_calls: list[str] = []
         guard = ActionGuard(confirm_callback=lambda d: (cb_calls.append(d.action_summary), True)[1])
 
-        # 1) Swipe slow-path (>80ms elapsed) with sudden Alipay jump MUST raise GuardBlockedError without calling callback
+        # 1) Swipe slow-path (>80ms elapsed AFTER state() during UI refresh) with sudden Alipay jump MUST raise GuardBlockedError
+        fake.dump_delay_sec = 0.095
         tr = _V2MockTransport(
             fake.port,
             state_sequence=[
@@ -550,14 +565,6 @@ def test_h4_toctou_suppresses_confirm_callback_and_covers_swipe_key_input(
                 ("com.eg.android.AlipayGphone", "com.eg.android.AlipayGphone/.Cashier", True),
             ],
         )
-        orig_shell = tr.shell
-
-        def _slow_first_state(serial: str, cmd: str, **kw: Any) -> ShellResult:
-            if "===WM===" in cmd and tr.state_idx == 0:
-                time.sleep(0.095)
-            return orig_shell(serial, cmd, **kw)
-
-        tr.shell = _slow_first_state  # type: ignore[method-assign]
         cfg = PhoneConfig(
             serial="3B157Q00CAX00000",
             runtime_dir=str(tmp_path / "rt1"),
@@ -570,7 +577,7 @@ def test_h4_toctou_suppresses_confirm_callback_and_covers_swipe_key_input(
             assert cb_calls == []
             assert not any(c.startswith("SWIPE ") for c in fake.commands)
 
-        # 2) Non-escape key("enter") triggers TOCTOU on >80ms shift, whereas escape key("back") is never blocked by TOCTOU
+        # 2) Non-escape key("enter") triggers TOCTOU on >80ms post-state gap, whereas escape key("back") is never blocked by TOCTOU
         tr2 = _V2MockTransport(
             fake.port,
             state_sequence=[
@@ -580,14 +587,6 @@ def test_h4_toctou_suppresses_confirm_callback_and_covers_swipe_key_input(
                 ("com.eg.android.AlipayGphone", "com.eg.android.AlipayGphone/.Cashier", True),
             ],
         )
-        orig_shell2 = tr2.shell
-
-        def _slow_state2(serial: str, cmd: str, **kw: Any) -> ShellResult:
-            if "===WM===" in cmd and tr2.state_idx in (0, 2):
-                time.sleep(0.095)
-            return orig_shell2(serial, cmd, **kw)
-
-        tr2.shell = _slow_state2  # type: ignore[method-assign]
         cfg2 = PhoneConfig(
             serial="3B157Q00CAX00000",
             runtime_dir=str(tmp_path / "rt2"),
@@ -597,9 +596,33 @@ def test_h4_toctou_suppresses_confirm_callback_and_covers_swipe_key_input(
         with PhoneController(cfg2, transport=tr2, guard=guard) as phone2:
             with pytest.raises(StaleElementError, match="Active window changed"):
                 phone2.key("enter")
-            # Safe escape key("back") MUST succeed even after a slow state() query
+            # Safe escape key("back") MUST succeed without TOCTOU block
             res_back = phone2.key("back")
             assert res_back["ok"] is True
+
+        # 3) Regression (PR #11): slow state() itself (>80ms) with warm UI cache MUST NOT trigger redundant 2nd state()
+        fake.dump_delay_sec = 0.0
+        tr3 = _V2MockTransport(fake.port)
+        orig_shell3 = tr3.shell
+
+        def _slow_state_only(serial: str, cmd: str, **kw: Any) -> ShellResult:
+            if "===WM===" in cmd:
+                time.sleep(0.095)
+            return orig_shell3(serial, cmd, **kw)
+
+        tr3.shell = _slow_state_only  # type: ignore[method-assign]
+        cfg3 = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt3"),
+            cache_dir=str(tmp_path / "cache3"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg3, transport=tr3, guard=guard) as phone3:
+            phone3.observe(include_screenshot=False)
+            pre_wm = sum(1 for c in tr3.shell_cmds if "===WM===" in c)
+            phone3.swipe(direction="down", duration_ms=150)
+            post_wm = sum(1 for c in tr3.shell_cmds if "===WM===" in c)
+            assert post_wm - pre_wm == 1
     finally:
         fake.close()
 
@@ -835,5 +858,354 @@ def test_stage2_h2_m1_l2_l3_non_idempotent_mutation_cold_escape_and_toast_order(
             res_l2 = phone.input_text("异步回退", desc="输入框", clear_first=False)
             assert res_l2["strategy"] == "clipboard_paste"
             assert seen_clear == [True]
+    finally:
+        fake.close()
+
+
+def test_pr11_unfocused_input_fail_closed_global_search_flags_and_scroll_quiet_dedup(tmp_path: Path) -> None:
+    """[PR #11] Unfocused input_text fails closed, open_global_search resets task, scroll_find skips redundant double-dump."""
+    fake = _FakeTspiCtrlV2Server()
+    try:
+        unfocused_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Search' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' content-desc='搜索框' bounds='[100,150][900,260]' class='android.widget.EditText' clickable='true' focused='false' />"
+            "<node text='关于本机' bounds='[100,400][900,520]' class='android.widget.TextView' clickable='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        fake.mw_xml = unfocused_xml
+        fake.set_text_null = True
+        tr = _V2MockTransport(fake.port)
+        cfg = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt"),
+            cache_dir=str(tmp_path / "cache"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg, transport=tr) as phone:
+            phone.observe(include_screenshot=False)
+
+            # 1a) TspiCtrl TSPI_NULL_ + ime_visible=False MUST raise ElementNotFoundError (zero clipboard paste!)
+            with pytest.raises(ElementNotFoundError) as exc_null:
+                phone.input_text("泰山派", clear_first=True)
+            assert exc_null.value.details.get("stage") == "no_focused_input"
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+
+            # 1b) Unfocused clear_first=False and strategy='clipboard' MUST also fail closed
+            with pytest.raises(ElementNotFoundError) as exc_append:
+                phone.input_text("泰山派", clear_first=False)
+            assert exc_append.value.details.get("stage") == "no_focused_input"
+            with pytest.raises(ElementNotFoundError):
+                phone.input_text("泰山派", strategy="clipboard")
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+
+            # 1c) Passing explicit desc/ref taps target first and succeeds cleanly via fallback
+            res_targeted = phone.input_text("泰山派", desc="搜索框", clear_first=True)
+            assert res_targeted["ok"] is True and res_targeted["strategy"] == "clipboard_paste"
+
+            # 2) open_global_search passes -f 0x10008000 by default and honors clear_task=False
+            phone.open_global_search()
+            assert any("am start -W -f 0x10008000 -a android.search.action.GLOBAL_SEARCH" in c for c in tr.shell_cmds)
+            tr.shell_cmds.clear()
+            phone.open_global_search(clear_task=False)
+            assert any(c == "am start -W -a android.search.action.GLOBAL_SEARCH" for c in tr.shell_cmds)
+
+            # 3a) PhoneController._wait_ui_settled default poll_sec is aligned to 0.12 (not stale 0.18)
+            import inspect
+
+            assert inspect.signature(PhoneController._wait_ui_settled).parameters["poll_sec"].default == 0.12
+
+            # 3b) scroll_find with genuine WAIT_QUIET (>=60% quiet_ms) performs only 1 post-swipe UI dump
+            fake.commands.clear()
+            fake.wait_quiet_delay_sec = 0.10
+            orig_serve_xml = fake.mw_xml
+            p0_xml = (
+                "<?xml version='1.0' encoding='UTF-8'?>"
+                "<displays><display id='0'>"
+                "<window index='0' title='Settings' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+                "<hierarchy rotation='0'>"
+                "<node text='WLAN' bounds='[100,200][900,320]' class='android.widget.TextView' clickable='true' />"
+                "</hierarchy></window></display></displays>"
+            )
+            fake.mw_xml = p0_xml
+            orig_swipe = phone.swipe
+
+            def _swipe_flip(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                fake.mw_xml = orig_serve_xml
+                return orig_swipe(*args, **kwargs)
+
+            phone.swipe = _swipe_flip  # type: ignore[method-assign]
+            sf = phone.scroll_find(text="关于本机", max_swipes=3, settle_sec=0.3, tap_on_found=False)
+            assert sf["found"] is True and sf["swipes"] == 1
+            dump_cmds = [c for c in fake.commands if c.startswith("DUMP_")]
+            quiet_cmds = [c for c in fake.commands if c.startswith("WAIT_QUIET ")]
+            assert len(quiet_cmds) == 1
+            # 1 initial dump + 1 post-swipe dump (NOT 1 initial + 2 post-swipe!)
+            assert len(dump_cmds) == 2
+
+            # 3c) Instant WAIT_QUIET (<min_quiet_sec, e.g. stale stamp) MUST NOT skip 8px layout-match verification
+            fake.commands.clear()
+            fake.wait_quiet_delay_sec = 0.0
+            fake.mw_xml = p0_xml
+            sf_inst = phone.scroll_find(text="关于本机", max_swipes=3, settle_sec=0.3, tap_on_found=False)
+            assert sf_inst["found"] is True and sf_inst["swipes"] == 1
+            assert len([c for c in fake.commands if c.startswith("DUMP_")]) >= 3
+
+            # 4) doctor() ext_sr uses word/path boundary so com.oplus.screenrecorder is excluded
+            phone.doctor()
+            assert any("(^|/|[[:space:]])[s]creenrecord($|[[:space:]])" in c for c in tr.shell_cmds)
+    finally:
+        fake.close()
+
+
+def test_pr11_r1_stale_guard_ordering_cached_focus_bypass_and_custom_focused_view(tmp_path: Path) -> None:
+    """[PR #11 R1] Pre-guard refresh blocks late password modal, prevents stale-focus bypass, and preserves custom focused Views."""
+    fake = _FakeTspiCtrlV2Server()
+    try:
+        benign_unfocused_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Home' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='设置' bounds='[80,400][520,620]' class='android.widget.TextView' clickable='true' />"
+            "<node text='相机' bounds='[560,400][1000,620]' class='android.widget.TextView' clickable='true' />"
+            "<node text='相册' bounds='[80,700][520,920]' class='android.widget.TextView' clickable='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        sparse_canvas_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='MiniApp' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='返回' bounds='[40,80][180,150]' class='android.widget.TextView' clickable='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        pwd_modal_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Pay' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' content-desc='支付密码' bounds='[100,400][900,520]' class='android.widget.EditText' clickable='true' focused='true' password='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        focused_edit_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Search' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' content-desc='搜索框' bounds='[100,150][900,260]' class='android.widget.EditText' clickable='true' focused='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        custom_focused_view_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Web' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' bounds='[100,200][900,320]' class='android.view.View' clickable='false' focused='true' />"
+            "<node text='网页标题' bounds='[100,80][600,140]' class='android.widget.TextView' />"
+            "</hierarchy></window></display></displays>"
+        )
+        tr = _V2MockTransport(fake.port)
+        cfg = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt"),
+            cache_dir=str(tmp_path / "cache"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg, transport=tr) as phone:
+            # R1-1: Cached benign unfocused UI (>50ms old), then password modal pops -> MUST refresh BEFORE ActionGuard & block!
+            fake.mw_xml = benign_unfocused_xml
+            phone.observe(include_screenshot=False)
+            time.sleep(0.06)
+            fake.mw_xml = pwd_modal_xml
+            with pytest.raises(GuardBlockedError):
+                phone.input_text("123456", clear_first=False)
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+
+            # R1-2a: Cached focused EditText (both >50ms AND <50ms), then live foreground loses focus + TSPI_NULL_ -> MUST fail closed!
+            fake.mw_xml = focused_edit_xml
+            fake.set_text_null = True
+            phone.observe(include_screenshot=False, force_refresh=True)
+            fake.mw_xml = benign_unfocused_xml  # immediately lost focus (<50ms cache age!)
+            with pytest.raises(ElementNotFoundError) as exc_stale:
+                phone.input_text("漏网之鱼", clear_first=True)
+            assert exc_stale.value.details.get("stage") == "no_focused_input"
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+
+            # R1-2b: Unlabeled custom android.view.View with focused='true' MUST survive ui_tree pruning AND not be falsely rejected!
+            fake.mw_xml = custom_focused_view_xml
+            fake.set_text_null = True
+            obs_custom = phone.observe(include_screenshot=False, force_refresh=True)
+            assert obs_custom.ui is not None and any(el.focused and not el.editable for el in obs_custom.ui.elements)
+            res_custom = phone.input_text("自定义输入", clear_first=True)
+            assert res_custom["ok"] is True and res_custom["strategy"] == "clipboard_paste"
+
+            # R1-2b (sparse): Canvas/MiniApp sparse tree MUST NOT be falsely rejected on TSPI_NULL_
+            fake.mw_xml = sparse_canvas_xml
+            obs_sparse = phone.observe(include_screenshot=False, force_refresh=True)
+            assert obs_sparse.ui is not None and obs_sparse.ui.is_sparse is True
+            res_sparse = phone.input_text("小程序输入", clear_first=True)
+            assert res_sparse["ok"] is True and res_sparse["strategy"] == "clipboard_paste"
+
+            # R1-1 (post-guard refresh): <50ms cached focus + TSPI_NULL_ refreshes into pwd_modal -> MUST re-run Guard & block!
+            fake.mw_xml = focused_edit_xml
+            phone.observe(include_screenshot=False, force_refresh=True)
+            fake.mw_xml = pwd_modal_xml
+            tr.shell_cmds.clear()
+            with pytest.raises(GuardBlockedError):
+                phone.input_text("654321", clear_first=True)
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+    finally:
+        fake.close()
+
+
+def test_pr11_r2_focused_containers_pruned_and_rejected_h4_callback_and_folding(tmp_path: Path) -> None:
+    """[PR #11 R2] Focused FrameLayout/WebView containers cannot bypass no_focused_input; H4 callback suppressed; folding preserves focused Views."""
+    fake = _FakeTspiCtrlV2Server()
+    try:
+        # 1) ColorOS Settings FrameLayout(list_container, focused=True) + SET_TEXT returning (False, '') MUST fail closed
+        settings_container_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Settings' bounds='[0,0][1264,2780]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' resource-id='android:id/list_container' bounds='[0,695][1264,2780]' class='android.widget.FrameLayout' clickable='false' focused='true'>"
+            "<node text='WLAN' bounds='[80,750][1180,920]' class='android.widget.TextView' clickable='true' />"
+            "<node text='蓝牙' bounds='[80,950][1180,1120]' class='android.widget.TextView' clickable='true' />"
+            "<node text='移动网络' bounds='[80,1150][1180,1320]' class='android.widget.TextView' clickable='true' />"
+            "</node></hierarchy></window></display></displays>"
+        )
+        webview_container_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Search' bounds='[0,0][1264,2780]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='搜索' bounds='[80,160][1180,280]' class='android.widget.EditText' clickable='true' focused='false' />"
+            "<node text='重开测试 - 百度' bounds='[35,1897][1235,2780]' class='android.webkit.WebView' clickable='false' focused='true' />"
+            "<node text='热搜推荐' bounds='[80,400][1180,540]' class='android.widget.TextView' clickable='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        nested_focused_view_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='SearchBar' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' bounds='[60,120][1020,260]' class='android.widget.LinearLayout' clickable='true' focused='false'>"
+            "<node text='搜索商品' bounds='[80,140][400,240]' class='android.widget.TextView' clickable='false' />"
+            "<node text='' bounds='[420,140][980,240]' class='android.view.View' clickable='false' focused='true' />"
+            "</node>"
+            "<node text='首页推荐' bounds='[80,400][980,620]' class='android.widget.TextView' clickable='true' />"
+            "<node text='猜你喜欢' bounds='[80,700][980,920]' class='android.widget.TextView' clickable='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        focused_edit_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Search' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' content-desc='搜索框' bounds='[100,150][900,260]' class='android.widget.EditText' clickable='true' focused='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        pwd_modal_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Pay' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' content-desc='支付密码' bounds='[100,400][900,520]' class='android.widget.EditText' clickable='true' focused='true' password='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+
+        tr = _V2MockTransport(fake.port)
+        cfg = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt1"),
+            cache_dir=str(tmp_path / "cache1"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg, transport=tr) as phone:
+            fake.mw_xml = settings_container_xml
+            fake.set_text_reject = True
+            obs = phone.observe(include_screenshot=False)
+            assert obs.ui is not None
+            # FrameLayout(list_container) MUST be pruned (not leaked into UiSnapshot with prio=0)
+            assert not any(el.cls == "FrameLayout" and el.res_id == "list_container" for el in obs.ui.elements)
+            assert obs.ui.has_focused_input(screen_width=1264, screen_height=2780) is False
+            with pytest.raises(ElementNotFoundError) as exc1:
+                phone.input_text("不应写入1", clear_first=True)
+            assert exc1.value.details.get("stage") == "no_focused_input"
+            with pytest.raises(ElementNotFoundError) as exc2:
+                phone.input_text("不应写入2", clear_first=False)
+            assert exc2.value.details.get("stage") == "no_focused_input"
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+
+            # WebView focused container on unfocused global search MUST also fail closed
+            fake.mw_xml = webview_container_xml
+            phone.observe(include_screenshot=False, force_refresh=True)
+            with pytest.raises(ElementNotFoundError) as exc_wv:
+                phone.input_text("暖重开测试", clear_first=True)
+            assert exc_wv.value.details.get("stage") == "no_focused_input"
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+
+            # R2-3: Nested custom focused <View> inside foldable clickable LinearLayout MUST NOT be swallowed!
+            fake.mw_xml = nested_focused_view_xml
+            obs_fold = phone.observe(include_screenshot=False, force_refresh=True)
+            assert obs_fold.ui is not None
+            assert any(el.cls == "View" and el.focused for el in obs_fold.ui.elements)
+            assert obs_fold.ui.has_focused_input(screen_width=1080, screen_height=2400) is True
+            res_nested = phone.input_text("嵌套自定义输入", clear_first=True)
+            assert res_nested["ok"] is True and res_nested["strategy"] == "clipboard_paste"
+
+        # R2-2: refreshed_after_guard runs TOCTOU FIRST and suppresses confirm_callback (H4) on both window jump and same-window modal
+        cb_calls: list[str] = []
+        guard_cb = ActionGuard(confirm_callback=lambda d: (cb_calls.append(d.action_summary), True)[1])
+        # Case A: mid-flight jump to Alipay Cashier after <50ms cached focused EditText + TSPI_NULL_
+        tr_jump = _V2MockTransport(
+            fake.port,
+            state_sequence=[
+                ("com.example.shop", "com.example.shop/.Search", False),
+                ("com.example.shop", "com.example.shop/.Search", False),
+                ("com.eg.android.AlipayGphone", "com.eg.android.AlipayGphone/.Cashier", True),
+            ],
+        )
+        cfg2 = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt2"),
+            cache_dir=str(tmp_path / "cache2"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg2, transport=tr_jump, guard=guard_cb) as phone_j:
+            fake.set_text_reject = False
+            fake.set_text_null = True
+            fake.mw_xml = focused_edit_xml
+            phone_j.observe(include_screenshot=False)
+            fake.mw_xml = pwd_modal_xml
+            with pytest.raises(GuardBlockedError) as exc_jump:
+                phone_j.input_text("123456", clear_first=True)
+            assert cb_calls == []
+            assert exc_jump.value.confirmation["screen_context"]["package"] == "com.eg.android.AlipayGphone"
+            assert not any("service call clipboard" in c for c in tr_jump.shell_cmds)
+
+        # Case B: same window but password modal popped mid-flight -> Guard MUST block with allow_callback=False!
+        tr_same = _V2MockTransport(
+            fake.port,
+            state_sequence=[("com.example.shop", "com.example.shop/.Search", False)],
+        )
+        cfg3 = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt3"),
+            cache_dir=str(tmp_path / "cache3"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg3, transport=tr_same, guard=guard_cb) as phone_s:
+            fake.set_text_null = True
+            fake.mw_xml = focused_edit_xml
+            phone_s.observe(include_screenshot=False)
+            fake.mw_xml = pwd_modal_xml
+            with pytest.raises(GuardBlockedError):
+                phone_s.input_text("123456", clear_first=True)
+            assert cb_calls == []
+            assert not any("service call clipboard" in c for c in tr_same.shell_cmds)
     finally:
         fake.close()
