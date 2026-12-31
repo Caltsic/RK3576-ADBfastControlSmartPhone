@@ -154,7 +154,7 @@ with PhoneController(PhoneConfig()) as phone:
 
 ## 仓库边界与严苛审阅规范
 
-- **仓库边界（Stage-1 引擎冻结）**：本仓库（`src/tspi_phone/`）严格定位为 **Stage-1 底层手机操控引擎**（ADB 传输、感知/执行原语、安全护栏、CLI 与 MCP），当前暂停横向功能扩张，优先由上游 Stage-2 全双工语音仓（`liveFullDuplexRK3576drivePhone`）以进程内 `PhoneController` 实机消化现有能力；上层 Agent 运行时与可选 RK3576 NPU/视觉 Sidecar 均独立分仓，**绝不合入 `src/tspi_phone/`**。（注：PR #8 引入的实验性跨进程 `PhoneDaemon` / `tspi-phone daemon` 因 Stage-2 采用进程内复用且存在单线程阻塞急停倒退，已计划于收敛 PR #10 精简剥离，不建议外部依赖。）
+- **仓库边界（Stage-1 引擎冻结）**：本仓库（`src/tspi_phone/`）严格定位为 **Stage-1 底层手机操控引擎**（ADB 传输、感知/执行原语、安全护栏、CLI 与 MCP），当前暂停横向功能扩张，优先由上游 Stage-2 全双工语音仓（`liveFullDuplexRK3576drivePhone`）以进程内 `PhoneController` 实机消化现有能力；上层 Agent 运行时与可选 RK3576 NPU/视觉 Sidecar 均独立分仓，**绝不合入 `src/tspi_phone/`**。（注：PR #8 曾引入的实验性跨进程 `PhoneDaemon` / `tspi-phone daemon` 已在收敛 PR #10 精简剥离。）
 - **开发与双线程对抗审阅规范**：严格遵循 [AGENTS.md](AGENTS.md) 中的开发与审阅流程：
   - 初版基线位于 `main`；后续非平凡改动一律新建分支并提 PR，禁止直接推送 `main`；
   - 每个 PR 必须依次经过两个**全新独立 Gemini 4 Neon 线程（`Reviewer 1` → 独立复核 `Reviewer 2`）**的对抗式审阅（支持授权执行独立、非破坏性真机实测），待双方明确零异议后，由 **`Reviewer 1`** 执行 **Squash 合并并删除分支**。

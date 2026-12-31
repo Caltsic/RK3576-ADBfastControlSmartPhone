@@ -8,7 +8,6 @@ from .config import (
     UiBudgetConfig,
 )
 from .controller import ObservationResult, PhoneController
-from .daemon import PhoneDaemon, PhoneDaemonClient, resolve_socket_path
 from .discovery import DeviceInfo, DeviceLock, PhoneCapabilities, list_devices, select_device
 from .exceptions import (
     AdbTransportError,
@@ -63,9 +62,6 @@ __all__ = [
     "GuardConfig",
     "PhoneController",
     "ObservationResult",
-    "PhoneDaemon",
-    "PhoneDaemonClient",
-    "resolve_socket_path",
     "AdbTransport",
     "ShellResult",
     "ShellV2Stream",
