@@ -1874,8 +1874,13 @@ class PhoneController:
                 except Exception:
                     st_out = None
                 if st_out is not None:
-                    set_text_found_focus = True
                     st_ok, readback = st_out
+                    if st_ok:
+                        set_text_found_focus = True
+                    else:
+                        # ACTION_SET_TEXT returned false (e.g. a non-editable FrameLayout/WebView container
+                        # holds FOCUS_INPUT while no text box is actually focused).
+                        set_text_no_focus = True
                     # Self-verify: require exact unmasked readback match
                     if st_ok and readback == text:
                         if submit:
@@ -1896,7 +1901,7 @@ class PhoneController:
 
             if res is None:
                 # Fail closed instead of silently pasting into thin air when no target element was passed
-                # and no input field holds focus (e.g. ColorOS warm-reopened global search box).
+                # and no input field holds focus (e.g. ColorOS warm-reopened global search box or Settings container).
                 if (
                     target_el is None
                     and bool(text)
@@ -1905,33 +1910,45 @@ class PhoneController:
                     and not st.ime_visible
                     and not set_text_found_focus
                 ):
+                    scr_w = st.width or caps.width
+                    scr_h = st.height or caps.height
                     check_ui = guard_ui
                     refreshed_after_guard = False
-                    # If live TspiCtrl findFocus returned TSPI_NULL_ contradicting guard_ui, re-dump live UI.
-                    if set_text_no_focus and (check_ui is None or any(el.focused for el in check_ui.elements)):
+                    # If live TspiCtrl findFocus/SET_TEXT failed contradicting guard_ui, re-dump live UI.
+                    if set_text_no_focus and (
+                        check_ui is None or check_ui.has_focused_input(screen_width=scr_w, screen_height=scr_h)
+                    ):
                         check_ui = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
                         refreshed_after_guard = True
-                    # Unified focus verification: respect text_omitted, is_sparse, and any focused node
-                    # (including custom Views / WebView inputs where editable may be False).
+                    # Unified focus verification: respect text_omitted, is_sparse, and genuine focused input controls
+                    # (excluding layout/scroll/WebView containers while keeping custom non-EditText input Views).
                     if (
                         check_ui is not None
                         and not check_ui.text_omitted
                         and not check_ui.is_sparse
                         and bool(check_ui.elements)
-                        and not any(el.focused for el in check_ui.elements)
+                        and not check_ui.has_focused_input(screen_width=scr_w, screen_height=scr_h)
                     ):
                         reason = (
-                            "TspiCtrl findFocus returned null, ime_visible=False"
+                            "TspiCtrl findFocus/SET_TEXT found no editable focus, ime_visible=False"
                             if set_text_no_focus
-                            else "ime_visible=False and no focused UI element"
+                            else "ime_visible=False and no focused input element"
                         )
                         raise ElementNotFoundError(
                             f"No focused input field detected ({reason}); "
                             "pass ref/locator_text/desc/res_id or tap an input box before calling input_text.",
                             details={"stage": "no_focused_input", "ime_visible": False},
                         )
-                    # If live UI was refreshed after ActionGuard and input will proceed, re-verify Guard & TOCTOU.
+                    # If live UI was refreshed after ActionGuard and input will proceed, re-verify TOCTOU FIRST
+                    # (live state + allow_callback=False per H4), then re-check ActionGuard fail-closed on check_ui.
                     if refreshed_after_guard and check_ui is not None:
+                        self._verify_toctou_window_locked(
+                            st,
+                            action_kind="input_text",
+                            action_target=f"{target_summary}:len={len(text)}{submit_tag}",
+                            check_needed=True,
+                            cancel_token=cancel_token,
+                        )
                         self.guard.check_or_raise(
                             action_kind="input_text",
                             action_target=f"{target_summary}:len={len(text)}{submit_tag}",
@@ -1942,13 +1959,7 @@ class PhoneController:
                             submit=submit,
                             binding_extra=f"sha256={text_hash}|clear={int(clear_first)}|submit={int(submit)}",
                             confirm_token=confirm_token,
-                        )
-                        self._verify_toctou_window_locked(
-                            st,
-                            action_kind="input_text",
-                            action_target=f"{target_summary}:len={len(text)}{submit_tag}",
-                            check_needed=True,
-                            cancel_token=cancel_token,
+                            allow_callback=False,
                         )
                 res = _input_text(
                     self.transport,
