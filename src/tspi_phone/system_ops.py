@@ -588,6 +588,7 @@ _IME_ACTION_MAP: dict[int, str] = {
 _IME_INT_RE = re.compile(r"\binputType=(0x[0-9a-fA-F]+|\d+)")
 _IME_OPT_RE = re.compile(r"\bimeOptions=(0x[0-9a-fA-F]+|\d+)")
 _IME_FOCUSED_RE = re.compile(r"mCurFocusedWindow=Window\{[0-9a-fA-F]+\s+u\d+\s+([^}\r\n]+)\}")
+_IME_EDITOR_PKG_RE = re.compile(r"\bpackageName=([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)\b")
 _IME_FRAME_RE = re.compile(
     r"(?:mShownFrame|contentInsets|visibleInsets)=.*?(?:\[(\d+),(\d+)\]\[(\d+),(\d+)\]|Rect\(\s*(\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\s*\))"
 )
@@ -633,40 +634,83 @@ class ImeState:
 
 
 def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeState:
-    """Parse `dumpsys input_method` output into structured `ImeState`."""
+    """Parse `dumpsys input_method` output into structured `ImeState` (Android 12-16 / ColorOS 16)."""
     ime_visible = False
     field_focused = False
     focused_window = ""
+    editor_pkg = ""
     input_type: int | None = None
     ime_options: int | None = None
     ime_height: int | None = None
 
+    has_client_section = False
+    in_client_section = False
+    in_editor_info = False
+
     for line in raw_output.splitlines():
         s = line.strip()
-        if "mInputShown=true" in s or "isInputViewShown=true" in s:
+        if not s:
+            continue
+        if s.startswith("Input method client state"):
+            # Discard stale history lines emitted earlier in `dumpsys input_method`
+            has_client_section = True
+            in_client_section = True
+            in_editor_info = False
+            field_focused = False
+            input_type = None
+            ime_options = None
+            editor_pkg = ""
+            continue
+        if s.startswith("Input method service state"):
+            in_client_section = False
+            in_editor_info = False
+            continue
+
+        if (
+            "mInputShown=true" in s
+            or "isInputViewShown=true" in s
+            or ("mDecorViewVisible=true" in s and "mWindowVisible=true" in s)
+        ):
             ime_visible = True
         if not focused_window:
             fm = _IME_FOCUSED_RE.search(s)
             if fm:
                 focused_window = fm.group(1).strip()
-        if "mServedView=" in s and "null" not in s.split("mServedView=", 1)[1].strip().lower()[:4]:
-            field_focused = True
-        if input_type is None:
-            im = _IME_INT_RE.search(s)
-            if im:
-                try:
-                    input_type = int(im.group(1), 0)
-                    if input_type != 0:
-                        field_focused = True
-                except ValueError:
-                    pass
-        if ime_options is None:
-            om = _IME_OPT_RE.search(s)
-            if om:
-                try:
-                    ime_options = int(om.group(1), 0)
-                except ValueError:
-                    pass
+
+        if in_client_section and s.startswith("mCurrentEditorInfo"):
+            in_editor_info = not s.endswith("null")
+            continue
+
+        # Parse served view & EditorInfo (prefer live client section; fallback to flat snippet if no header)
+        if in_client_section or not has_client_section:
+            if s.startswith("mServedView="):
+                sv = s.split("mServedView=", 1)[1].strip()
+                sv_low = sv.lower()
+                # Ignore fallback connections, null views, and unfocused root DecorView on Android 16 Launcher
+                if sv and not sv_low.startswith("null") and "decorview" not in sv_low:
+                    field_focused = True
+            if in_editor_info or not has_client_section:
+                if input_type is None:
+                    im = _IME_INT_RE.search(s)
+                    if im:
+                        try:
+                            input_type = int(im.group(1), 0)
+                            if input_type != 0:
+                                field_focused = True
+                        except ValueError:
+                            pass
+                if ime_options is None:
+                    om = _IME_OPT_RE.search(s)
+                    if om:
+                        try:
+                            ime_options = int(om.group(1), 0)
+                        except ValueError:
+                            pass
+                if not editor_pkg and ("autofillId=" in s or "fieldId=" in s or in_editor_info):
+                    pm = _IME_EDITOR_PKG_RE.search(s)
+                    if pm:
+                        editor_pkg = pm.group(1)
+
         if ime_height is None:
             fr = _IME_FRAME_RE.search(s)
             if fr:
@@ -674,6 +718,9 @@ def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeSt
                 bot_y = int(fr.group(4) if fr.group(4) is not None else fr.group(8))
                 if bot_y > top_y:
                     ime_height = bot_y - top_y
+
+    if not focused_window and editor_pkg:
+        focused_window = editor_pkg
 
     is_pwd = _is_password_input_type(input_type) if input_type is not None else False
     action_id = (ime_options & 0x000000FF) if ime_options is not None else 0
@@ -699,30 +746,39 @@ def query_ime_state(
 ) -> ImeState:
     """Query live IME visibility, focus, password inputType, and Enter action via `dumpsys input_method`."""
     t0 = time.perf_counter()
+    # Android 16 emits historical events first and live visibility/client/service state at the tail;
+    # keep the tail matching lines so live `mInputShown` & `Input method client state` are never truncated.
     cmd = (
         "dumpsys input_method 2>/dev/null | "
-        "grep -E 'mInputShown=|isInputViewShown=|mCurFocusedWindow=|mServedView=|inputType=|imeOptions=|mShownFrame=|contentInsets=|visibleInsets=' | "
-        "head -n 40"
+        "grep -E 'mInputShown=|isInputViewShown=|mDecorViewVisible=|mWindowVisible=|mCurFocusedWindow=|"
+        "Input method client state|Input method service state|mServedView=|mCurrentEditorInfo|"
+        "inputType=|imeOptions=|packageName=.*(autofillId|fieldId)|mShownFrame=|contentInsets=|visibleInsets=' | "
+        "tail -n 120"
     )
     res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)
     return parse_ime_state_output(res.stdout, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
 
 # ---------------------------------------------------------------------------
-# Android 16 AppFunctions Read-Only Discovery (`cmd app_function`)
+# Android 16 AppFunctions Read-Only Discovery (`dumpsys app_function` / `cmd app_function`)
 # ---------------------------------------------------------------------------
 
 _APP_FUNC_ID_RE = re.compile(r"([A-Za-z0-9_.]+(?:\$[A-Za-z0-9_]+)*#[A-Za-z0-9_]+)")
+_AF_DOC_PKG_RE = re.compile(r"AppFunctionDocument\(s\)\s+for\s+package:\s*([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)")
+_AF_META_FOR_RE = re.compile(r"AppFunctionMetadata\s+for:\s*(\S+)")
+_AF_STATIC_STR_RE = re.compile(r'"(schemaCategory|schemaName)"\s*:\s*\[\s*"([^"]+)"\s*\]')
+_AF_STATIC_BOOL_RE = re.compile(r'"enabledByDefault"\s*:\s*\[\s*(true|false)\s*\]')
 
 
 def parse_app_functions_output(
     raw_output: str,
     *,
+    package: str | None = None,
     ok: bool = True,
     limit: int = 40,
     elapsed_ms: float = 0.0,
 ) -> dict[str, Any]:
-    """Parse `cmd app_function list-app-functions` output cleanly (Android 16+ / graceful on older SDKs)."""
+    """Parse Android 16 `dumpsys app_function` (or `cmd app_function`) output cleanly."""
     low = raw_output.lower()
     if (not ok) or any(
         tok in low
@@ -736,24 +792,74 @@ def parse_app_functions_output(
         }
 
     cap = max(1, min(200, int(limit)))
-    funcs: list[dict[str, str]] = []
-    seen: set[str] = set()
-    cur_pkg = ""
-    for line in raw_output.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        pm = re.search(r"(?:package(?:Name)?[=:\s]+)([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)", s)
-        if pm:
-            cur_pkg = pm.group(1)
-        for m in _APP_FUNC_ID_RE.finditer(s):
-            fid = m.group(1)
-            if fid not in seen:
-                seen.add(fid)
-                entry = {"id": fid}
-                if cur_pkg:
-                    entry["package"] = cur_pkg
-                funcs.append(entry)
+    funcs: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    has_dumpsys_blocks = "AppFunctionMetadata for:" in raw_output or "AppFunctionDocument(s) for package:" in raw_output
+
+    if has_dumpsys_blocks:
+        cur_pkg = ""
+        cur_entry: dict[str, Any] | None = None
+        in_runtime = False
+        for line in raw_output.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            dm = _AF_DOC_PKG_RE.search(s)
+            if dm:
+                cur_pkg = dm.group(1)
+                cur_entry = None
+                in_runtime = False
+                continue
+            mm = _AF_META_FOR_RE.search(s)
+            if mm:
+                fid = mm.group(1).strip()
+                in_runtime = False
+                key = (cur_pkg, fid)
+                if key not in seen:
+                    seen.add(key)
+                    cur_entry = {"id": fid}
+                    if cur_pkg:
+                        cur_entry["package"] = cur_pkg
+                    funcs.append(cur_entry)
+                else:
+                    cur_entry = None
+                continue
+            if s.startswith("Runtime Metadata"):
+                in_runtime = True
+                continue
+            if s.startswith("Static Metadata"):
+                in_runtime = False
+                continue
+            if cur_entry is not None and not in_runtime:
+                sm = _AF_STATIC_STR_RE.search(s)
+                if sm:
+                    k_map = {"schemaCategory": "schema_category", "schemaName": "schema_name"}
+                    cur_entry[k_map[sm.group(1)]] = sm.group(2)
+                bm = _AF_STATIC_BOOL_RE.search(s)
+                if bm:
+                    cur_entry["enabled_by_default"] = bm.group(1) == "true"
+    else:
+        cur_pkg = ""
+        for line in raw_output.splitlines():
+            s = line.strip()
+            if not s or "android$apps-db/" in s:
+                continue
+            pm = re.search(r"(?:package(?:Name)?[=:\s]+)([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)", s)
+            if pm:
+                cur_pkg = pm.group(1)
+            for m in _APP_FUNC_ID_RE.finditer(s):
+                fid = m.group(1)
+                key = (cur_pkg, fid)
+                if key not in seen:
+                    seen.add(key)
+                    entry: dict[str, Any] = {"id": fid}
+                    if cur_pkg:
+                        entry["package"] = cur_pkg
+                    funcs.append(entry)
+
+    if package is not None:
+        pkg_clean = package.strip()
+        funcs = [f for f in funcs if f.get("package") == pkg_clean]
 
     return {
         "supported": True,
@@ -773,16 +879,30 @@ def list_app_functions(
     limit: int = 40,
     cancel_token: CancelLike | None = None,
 ) -> dict[str, Any]:
-    """Discover registered Android 16 `@AppFunction` entries via `cmd app_function list-app-functions`."""
+    """Discover registered Android 16 `@AppFunction` entries via `dumpsys app_function` (with `cmd` fallback)."""
     t0 = time.perf_counter()
+    pkg = validate_package_name(package) if package is not None else None
+
+    # Android 16 (SDK 36) AOSP/ColorOS exposes registered AppFunctions via `dumpsys app_function`
+    res_dump = transport.shell(serial, "dumpsys app_function", timeout_sec=8.0, cancel_token=cancel_token)
+    dump_low = res_dump.combined.lower()
+    if res_dump.ok and "appfunction" in dump_low and "can't find service" not in dump_low:
+        return parse_app_functions_output(
+            res_dump.combined,
+            package=pkg,
+            ok=True,
+            limit=limit,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
     parts = ["cmd", "app_function", "list-app-functions"]
-    if package is not None:
-        pkg = validate_package_name(package)
+    if pkg is not None:
         parts += ["--package", pkg]
     cmd = " ".join(shlex.quote(p) for p in parts)
     res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)
     return parse_app_functions_output(
         res.combined,
+        package=pkg,
         ok=res.ok,
         limit=limit,
         elapsed_ms=(time.perf_counter() - t0) * 1000.0,

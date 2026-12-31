@@ -1834,3 +1834,80 @@ def test_r2b_m1_m2_m3_m4_m5_l1_regressions(tmp_path: Path) -> None:
     with _make_ctrl(_ScriptedTransport([xml_a]), tmp_path) as phone_l1c:
         with pytest.raises(ValueError):
             phone_l1c.list_app_functions(package="")
+
+
+def test_real_android16_ime_app_functions_and_roi_sharpness(tmp_path: Path) -> None:
+    from tspi_phone.system_ops import parse_app_functions_output, parse_ime_state_output
+
+    # 1) Real Android 16 / ColorOS 16 dumpsys input_method with historical log + unfocused DecorView vs focused EditText
+    a16_closed = (
+        "      fallbackInputConnection=RemoteInputConnectionImpl{mServedView=null}\n"
+        "          inputType=0x24001 imeOptions=0x40000006 fieldId=0x7f090f5a\n"
+        "      mInputShown=false\n"
+        "Input method client state for android.view.inputmethod.InputMethodManager@1d02ae2:\n"
+        "  mFallbackInputConnection=RemoteInputConnectionImpl{mServedView=null}\n"
+        "  mServedView=com.android.internal.policy.DecorView{b2b70be}[Launcher]\n"
+        "  mCurrentEditorInfo:\n"
+        "    inputType=0x0 imeOptions=0x0\n"
+        "Input method service state for com.sohu.inputmethod.sogouoem.SogouIME@4ebdb47:\n"
+        "  mDecorViewVisible=false mDecorViewWasVisible=false mWindowVisible=false\n"
+    )
+    st_closed = parse_ime_state_output(a16_closed)
+    assert st_closed.ime_visible is False
+    assert st_closed.field_focused is False
+    assert st_closed.input_type == 0
+
+    a16_open = (
+        "          inputType=0x0 imeOptions=0x0\n"
+        "      mInputShown=true\n"
+        "Input method client state for android.view.inputmethod.InputMethodManager@1c2643:\n"
+        "  mFallbackInputConnection=RemoteInputConnectionImpl{mServedView=null}\n"
+        "  mServedView=com.heytap.quicksearchbox.core.exposure.view.ExposureEditText{6210364}\n"
+        "  mCurrentEditorInfo:\n"
+        "    inputType=0x1 imeOptions=0x3 privateImeOptions=null\n"
+        "    packageName=com.heytap.quicksearchbox autofillId=1073741825 fieldId=2131429613\n"
+        "Input method service state for com.sohu.inputmethod.sogouoem.SogouIME@4ebdb47:\n"
+        "  mDecorViewVisible=true mDecorViewWasVisible=true mWindowVisible=true\n"
+    )
+    st_open = parse_ime_state_output(a16_open)
+    assert st_open.ime_visible is True
+    assert st_open.field_focused is True
+    assert st_open.focused_window == "com.heytap.quicksearchbox"
+    assert st_open.ime_action == "search"
+    assert st_open.input_type == 1
+
+    # 2) Real Android 16 dumpsys app_function format (skips android$apps-db qualified IDs, parses static metadata, filters package)
+    a16_af_dump = (
+        "AppFunction state for user 0:\n"
+        "  AppFunctionDocument(s) for package: com.oplus.notificationmanager\n"
+        "    AppFunctionMetadata for: com.oplus.notificationmanager.appfunction.DeviceStateAppFunction#toggleDeviceStateItem\n"
+        "      Static Metadata:\n"
+        '        {\n'
+        '          "schemaCategory": ["device_state"]\n'
+        '          "schemaName": ["toggleDeviceStateItem"]\n'
+        '          "enabledByDefault": [true]\n'
+        '          "mobileApplicationQualifiedId": ["android$apps-db/apps#com.oplus.notificationmanager"]\n'
+        '        }\n'
+        "      Runtime Metadata:\n"
+        '        {\n'
+        '          "appFunctionStaticMetadataQualifiedId": ["android$apps-db/app_functions#com.oplus.notificationmanager/foo#bar"]\n'
+        '        }\n'
+        "  AppFunctionDocument(s) for package: com.coloros.alarmclock\n"
+        "    AppFunctionMetadata for: com.coloros.alarmclock.AlarmFunction#createAlarm\n"
+    )
+    parsed_all = parse_app_functions_output(a16_af_dump)
+    assert parsed_all["supported"] is True and parsed_all["count"] == 2
+    assert parsed_all["functions"][0]["package"] == "com.oplus.notificationmanager"
+    assert parsed_all["functions"][0]["schema_category"] == "device_state"
+    assert parsed_all["functions"][0]["enabled_by_default"] is True
+    assert all("android$apps-db" not in f["id"] for f in parsed_all["functions"])
+    parsed_pkg = parse_app_functions_output(a16_af_dump, package="com.coloros.alarmclock")
+    assert parsed_pkg["count"] == 1 and parsed_pkg["functions"][0]["id"] == "com.coloros.alarmclock.AlarmFunction#createAlarm"
+
+    # 3) observe_roi preserves native sharpness up to 1080px instead of shrinking back to 540px
+    tr_sharp = _ScriptedTransport(["<hierarchy rotation='0'><node text='清晰' bounds='[100,100][400,200]' class='android.widget.Button' clickable='true' /></hierarchy>"])
+    tr_sharp.png_bytes = _make_png(1264, 2780)
+    with _make_ctrl(tr_sharp, tmp_path) as phone_s:
+        roi_out = phone_s.observe_roi([0.0, 0.0, 1.0, 0.5], include_base64=True)
+        assert roi_out["screenshot"]["width"] == 1080
+        assert roi_out["screenshot"]["inline_bytes"] <= 65_536

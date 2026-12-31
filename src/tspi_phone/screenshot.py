@@ -690,9 +690,9 @@ def capture_roi_screenshot(
     py2 = max(py1 + 2, min(h, int(round(y2 * h))))
     cropped = im.crop((px1, py1, px2, py2))
 
-    # Scale cropped ROI into target max_width (default 540px) while preserving crisp zoom
-    target_w = base_cfg.max_width or 540
-    if cropped.width > target_w:
+    # Scale cropped ROI into target max_width only when >0 (preserve native pixels on smaller zoomed crops)
+    target_w = base_cfg.max_width
+    if target_w > 0 and cropped.width > target_w:
         nh = max(1, int(round(cropped.height * target_w / cropped.width)))
         cropped = cropped.resize((target_w, nh), Image.Resampling.BILINEAR)
 

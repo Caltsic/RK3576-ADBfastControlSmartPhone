@@ -1916,8 +1916,10 @@ class PhoneController:
             caps = self.capabilities(cancel_token=cancel_token)
             st = self.state(cancel_token=cancel_token)
             base = self.config.screenshot
+            # Preserve native ROI sharpness (up to 1080px by default, 2x sharper than 540px preview; inline JPEG cap still applies)
+            default_roi_w = max(base.max_width, 1080) if base.max_width > 0 else 0
             cfg = ScreenshotConfig(
-                max_width=base.max_width if max_width is None else int(max_width),
+                max_width=default_roi_w if max_width is None else int(max_width),
                 image_format=base.image_format,
                 jpeg_quality=base.jpeg_quality,
                 max_inline_bytes=base.max_inline_bytes if max_inline_bytes is None else int(max_inline_bytes),
