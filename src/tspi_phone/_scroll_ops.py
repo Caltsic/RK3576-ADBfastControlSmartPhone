@@ -28,19 +28,23 @@ def wait_ui_settled(
     *,
     settle_sec: float,
     max_checks: int = 6,
-    poll_sec: float = 0.18,
+    poll_sec: float = 0.12,
     cancel_token: CancelLike | None = None,
 ) -> UiSnapshot:
-    """Wait until UI stops mutating (via event quiescence + 8px-quantized layout match, eliminating 120Hz fling drift)."""
-    # Fast event-driven quiescence pre-gate when TspiCtrl burst daemon is warm
+    """Wait until UI stops mutating (event quiescence or 8px-quantized layout match, eliminating 120Hz fling drift)."""
+    quiet_ok = False
     if settle_sec > 0.0:
-        ctrl._wait_event_quiet_best_effort(
-            quiet_ms=max(80, min(220, int(settle_sec * 500))),
-            timeout_ms=max(200, min(900, int(settle_sec * 2500))),
+        t_q = time.monotonic()
+        quiet_ok = ctrl._wait_event_quiet_best_effort(
+            quiet_ms=max(120, min(220, int(settle_sec * 500))),
+            timeout_ms=max(250, min(650, int(settle_sec * 2000))),
             cancel_token=cancel_token,
         )
+        # If TspiCtrl daemon was unavailable (returned immediately), allow brief fling startup before first dump
+        if not quiet_ok and (time.monotonic() - t_q) < 0.05:
+            cancellable_sleep(cancel_token, min(settle_sec, 0.15))
     prev = ctrl.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
-    if settle_sec <= 0.0 or prev.text_omitted:
+    if settle_sec <= 0.0 or prev.text_omitted or quiet_ok:
         return prev
     prev_sig = ui_layout_signature(prev)
     for _ in range(max_checks):
@@ -157,8 +161,6 @@ def scroll_find_impl(
             cancel_token=cancel_token,
         )
         swipes_done += 1
-        if eff_settle > 0.0:
-            cancellable_sleep(cancel_token, eff_settle)
 
     out_miss: dict[str, Any] = {
         "found": False,
@@ -279,8 +281,6 @@ def collect_list_impl(
             cancel_token=cancel_token,
         )
         swipes_done += 1
-        if eff_settle > 0.0:
-            cancellable_sleep(cancel_token, eff_settle)
 
     # Attach live `#ref` ONLY to items still visible on the final snapshot (prevents stale off-screen taps)
     if last_snap is not None:

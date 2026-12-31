@@ -1213,8 +1213,8 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
-            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
+            st_ts = time.monotonic()
             px, py, target_str, target_el, guard_ui, covering_els = self._resolve_tap_target(
                 action_name="tap",
                 x=x,
@@ -1295,8 +1295,8 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
-            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
+            st_ts = time.monotonic()
             px, py, target_str, target_el, guard_ui, covering_els = self._resolve_tap_target(
                 action_name="double_tap",
                 x=x,
@@ -1430,8 +1430,8 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
-            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
+            st_ts = time.monotonic()
             if direction is not None:
                 w = st.width or self.capabilities(cancel_token=cancel_token).width or 1080
                 h = st.height or self.capabilities(cancel_token=cancel_token).height or 2400
@@ -1515,8 +1515,8 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
-            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
+            st_ts = time.monotonic()
             sx1, sy1 = self._resolve_pixel_point(x1, y1, normalized=normalized, state=st, cancel_token=cancel_token)
             sx2, sy2 = self._resolve_pixel_point(x2, y2, normalized=normalized, state=st, cancel_token=cancel_token)
             guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
@@ -1585,8 +1585,8 @@ class PhoneController:
         is_escape = kc.strip().lower() in SAFE_ESCAPE_KEYS
         with self._mu:
             serial = self.serial
-            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
+            st_ts = time.monotonic()
             guard_ui = self._ui_cache if is_escape else self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="key",
@@ -1639,8 +1639,8 @@ class PhoneController:
         resolved = [resolve_keycode(k) for k in keys]
         with self._mu:
             serial = self.serial
-            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
+            st_ts = time.monotonic()
             guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
                 action_kind="key_combo",
@@ -1769,8 +1769,8 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
-            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
+            st_ts = time.monotonic()
             caps = self.capabilities(cancel_token=cancel_token)
 
             target_el: UiElement | None = None
@@ -1830,6 +1830,8 @@ class PhoneController:
             )
             res: InputResult | None = None
             fallback_clear_first = clear_first
+            set_text_no_focus = False
+            set_text_found_focus = False
             can_try_set_text = (
                 strategy == "auto"
                 and bool(text)
@@ -1856,6 +1858,7 @@ class PhoneController:
                 except Exception:
                     st_out = None
                 if st_out is not None:
+                    set_text_found_focus = True
                     st_ok, readback = st_out
                     # Self-verify: require exact unmasked readback match
                     if st_ok and readback == text:
@@ -1872,8 +1875,51 @@ class PhoneController:
                         # ACTION_SET_TEXT returned true (possibly mutating synchronously or asynchronously);
                         # force clear before fallback so clipboard/ADB input never duplicates text.
                         fallback_clear_first = True
+                elif self._fastui.last_set_text_no_focus:
+                    set_text_no_focus = True
 
             if res is None:
+                # Fail closed instead of silently pasting into thin air when no target element was passed
+                # and no input field holds focus (e.g. ColorOS warm-reopened global search box).
+                if (
+                    target_el is None
+                    and bool(text)
+                    and not is_pwd_or_secure
+                    and confirm_token is None
+                    and not st.ime_visible
+                    and not set_text_found_focus
+                ):
+                    has_editable_focus = guard_ui is not None and any(
+                        el.focused and el.editable for el in guard_ui.elements
+                    )
+                    if set_text_no_focus and not has_editable_focus:
+                        raise ElementNotFoundError(
+                            "No focused input field detected (TspiCtrl findFocus returned null, ime_visible=False); "
+                            "pass ref/locator_text/desc/res_id or tap an input box before calling input_text.",
+                            details={"stage": "no_focused_input", "ime_visible": False},
+                        )
+                    has_any_focus = guard_ui is not None and any(el.focused for el in guard_ui.elements)
+                    if (
+                        not has_any_focus
+                        and guard_ui is not None
+                        and not guard_ui.text_omitted
+                        and not guard_ui.is_sparse
+                        and bool(guard_ui.elements)
+                    ):
+                        check_ui = guard_ui
+                        if (time.monotonic() - guard_ui.timestamp) > 0.5:
+                            check_ui = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
+                        if (
+                            not check_ui.text_omitted
+                            and not check_ui.is_sparse
+                            and bool(check_ui.elements)
+                            and not any(el.focused for el in check_ui.elements)
+                        ):
+                            raise ElementNotFoundError(
+                                "No focused input field detected (ime_visible=False and no focused UI element); "
+                                "pass ref/locator_text/desc/res_id or tap an input box before calling input_text.",
+                                details={"stage": "no_focused_input", "ime_visible": False},
+                            )
                 res = _input_text(
                     self.transport,
                     serial,
@@ -2705,7 +2751,7 @@ class PhoneController:
                 "echo tmp_dex=$(ls /data/local/tmp/[t]spi_fastui_*.dex /data/local/tmp/oat/*/[t]spi_fastui_* 2>/dev/null | wc -l);"
                 "echo win_xml=$(test -f /sdcard/window_dump.xml && echo 1 || echo 0);"
                 "echo stray_procs=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[t]spi_fastcap|[u]iautomator|Tspi[F]astUi' | wc -l );"
-                "echo ext_sr=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '[s]creenrecord' | wc -l )",
+                "echo ext_sr=$( (ps -A -o ARGS 2>/dev/null || ps -A 2>/dev/null) | grep -E '(^|/|[[:space:]])[s]creenrecord($|[[:space:]])' | wc -l )",
                 timeout_sec=6.0,
                 cancel_token=cancel_token,
             )

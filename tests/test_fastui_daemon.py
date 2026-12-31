@@ -476,11 +476,13 @@ def test_fastui_session_daemon_burst_reuse_null_idle_ttl_recovery_and_fallback(t
             assert "Daemon_comp_4" in xml4
             assert fake.starts == 1
 
-            # 3) Idle TTL auto-disconnect sends QUIT cleanly with ZERO kill -TERM fallback
+            # 3) Idle TTL auto-disconnect sends QUIT cleanly with ZERO kill -TERM fallback AND deletes remote DEX
             time.sleep(0.38)
             assert sess.daemon_active is False
+            assert sess.remote_path is None
             assert fake.quits == 1
             assert not any("kill -TERM" in c for c in tr.shell_cmds)
+            assert any(c.startswith("rm -f /data/local/tmp/tspi_fastui_") for c in tr.shell_cmds)
 
             # 4) Seamless re-wake + transparent recovery when daemon drops connection mid-idle
             fake.drop_after_first_dump = True

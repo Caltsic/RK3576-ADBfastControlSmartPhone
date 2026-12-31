@@ -20,6 +20,7 @@ from tspi_phone.config import PACKAGE_VERSION, PhoneConfig, ScreenshotConfig, Ui
 from tspi_phone.controller import PhoneController
 from tspi_phone.exceptions import (
     AdbTransportError,
+    ElementNotFoundError,
     GuardBlockedError,
     StaleElementError,
 )
@@ -60,6 +61,8 @@ class _FakeTspiCtrlV2Server:
         self.commands: list[str] = []
         self.toasts: list[tuple[int, str, str]] = [(120, "com.example.shop", "已加入购物车")]
         self.set_text_readback_override: str | None = None
+        self.set_text_null: bool = False
+        self.dump_delay_sec: float = 0.0
         self.shot_null: bool = False
         self.drop_after_cmd: str | None = None
         self.err_after_cmd: str | None = None
@@ -175,6 +178,8 @@ class _FakeTspiCtrlV2Server:
                         conn.sendall(_v2_pkt(1, b"TSPI_OK_" + nonce + b" 0\n"))
                         continue
                     if cmd in ("DUMP_W_C", "DUMP_W_U", "DUMP_C", "DUMP_U"):
+                        if self.dump_delay_sec > 0.0:
+                            time.sleep(self.dump_delay_sec)
                         conn.sendall(_v2_pkt(1, self.mw_xml.encode("utf-8") + b"\nTSPI_END_" + nonce + b"\n"))
                     elif cmd in ("TAP", "SWIPE", "KEY", "WAIT_QUIET"):
                         conn.sendall(_v2_pkt(1, b"TSPI_OK_" + nonce + b" 1\n"))
@@ -190,10 +195,13 @@ class _FakeTspiCtrlV2Server:
                             )
                             conn.sendall(_v2_pkt(1, frame))
                     elif cmd == "SET_TEXT":
-                        raw_txt = base64.b64decode(parts[1]).decode("utf-8")
-                        rb = raw_txt if self.set_text_readback_override is None else self.set_text_readback_override
-                        rb_b64 = base64.b64encode(rb.encode("utf-8"))
-                        conn.sendall(_v2_pkt(1, b"TSPI_TEXT_" + nonce + b" 1 " + rb_b64 + b"\n"))
+                        if self.set_text_null:
+                            conn.sendall(_v2_pkt(1, b"TSPI_NULL_" + nonce + b"\n"))
+                        else:
+                            raw_txt = base64.b64decode(parts[1]).decode("utf-8")
+                            rb = raw_txt if self.set_text_readback_override is None else self.set_text_readback_override
+                            rb_b64 = base64.b64encode(rb.encode("utf-8"))
+                            conn.sendall(_v2_pkt(1, b"TSPI_TEXT_" + nonce + b" 1 " + rb_b64 + b"\n"))
                     elif cmd == "EVENTS":
                         lines = [b"TSPI_EVTS_" + nonce + b" 95 7"]
                         for age, pkg, msg in self.toasts:
@@ -542,7 +550,8 @@ def test_h4_toctou_suppresses_confirm_callback_and_covers_swipe_key_input(
         cb_calls: list[str] = []
         guard = ActionGuard(confirm_callback=lambda d: (cb_calls.append(d.action_summary), True)[1])
 
-        # 1) Swipe slow-path (>80ms elapsed) with sudden Alipay jump MUST raise GuardBlockedError without calling callback
+        # 1) Swipe slow-path (>80ms elapsed AFTER state() during UI refresh) with sudden Alipay jump MUST raise GuardBlockedError
+        fake.dump_delay_sec = 0.095
         tr = _V2MockTransport(
             fake.port,
             state_sequence=[
@@ -550,14 +559,6 @@ def test_h4_toctou_suppresses_confirm_callback_and_covers_swipe_key_input(
                 ("com.eg.android.AlipayGphone", "com.eg.android.AlipayGphone/.Cashier", True),
             ],
         )
-        orig_shell = tr.shell
-
-        def _slow_first_state(serial: str, cmd: str, **kw: Any) -> ShellResult:
-            if "===WM===" in cmd and tr.state_idx == 0:
-                time.sleep(0.095)
-            return orig_shell(serial, cmd, **kw)
-
-        tr.shell = _slow_first_state  # type: ignore[method-assign]
         cfg = PhoneConfig(
             serial="3B157Q00CAX00000",
             runtime_dir=str(tmp_path / "rt1"),
@@ -570,7 +571,7 @@ def test_h4_toctou_suppresses_confirm_callback_and_covers_swipe_key_input(
             assert cb_calls == []
             assert not any(c.startswith("SWIPE ") for c in fake.commands)
 
-        # 2) Non-escape key("enter") triggers TOCTOU on >80ms shift, whereas escape key("back") is never blocked by TOCTOU
+        # 2) Non-escape key("enter") triggers TOCTOU on >80ms post-state gap, whereas escape key("back") is never blocked by TOCTOU
         tr2 = _V2MockTransport(
             fake.port,
             state_sequence=[
@@ -580,14 +581,6 @@ def test_h4_toctou_suppresses_confirm_callback_and_covers_swipe_key_input(
                 ("com.eg.android.AlipayGphone", "com.eg.android.AlipayGphone/.Cashier", True),
             ],
         )
-        orig_shell2 = tr2.shell
-
-        def _slow_state2(serial: str, cmd: str, **kw: Any) -> ShellResult:
-            if "===WM===" in cmd and tr2.state_idx in (0, 2):
-                time.sleep(0.095)
-            return orig_shell2(serial, cmd, **kw)
-
-        tr2.shell = _slow_state2  # type: ignore[method-assign]
         cfg2 = PhoneConfig(
             serial="3B157Q00CAX00000",
             runtime_dir=str(tmp_path / "rt2"),
@@ -597,9 +590,33 @@ def test_h4_toctou_suppresses_confirm_callback_and_covers_swipe_key_input(
         with PhoneController(cfg2, transport=tr2, guard=guard) as phone2:
             with pytest.raises(StaleElementError, match="Active window changed"):
                 phone2.key("enter")
-            # Safe escape key("back") MUST succeed even after a slow state() query
+            # Safe escape key("back") MUST succeed without TOCTOU block
             res_back = phone2.key("back")
             assert res_back["ok"] is True
+
+        # 3) Regression (PR #11): slow state() itself (>80ms) with warm UI cache MUST NOT trigger redundant 2nd state()
+        fake.dump_delay_sec = 0.0
+        tr3 = _V2MockTransport(fake.port)
+        orig_shell3 = tr3.shell
+
+        def _slow_state_only(serial: str, cmd: str, **kw: Any) -> ShellResult:
+            if "===WM===" in cmd:
+                time.sleep(0.095)
+            return orig_shell3(serial, cmd, **kw)
+
+        tr3.shell = _slow_state_only  # type: ignore[method-assign]
+        cfg3 = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt3"),
+            cache_dir=str(tmp_path / "cache3"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg3, transport=tr3, guard=guard) as phone3:
+            phone3.observe(include_screenshot=False)
+            pre_wm = sum(1 for c in tr3.shell_cmds if "===WM===" in c)
+            phone3.swipe(direction="down", duration_ms=150)
+            post_wm = sum(1 for c in tr3.shell_cmds if "===WM===" in c)
+            assert post_wm - pre_wm == 1
     finally:
         fake.close()
 
@@ -835,5 +852,88 @@ def test_stage2_h2_m1_l2_l3_non_idempotent_mutation_cold_escape_and_toast_order(
             res_l2 = phone.input_text("异步回退", desc="输入框", clear_first=False)
             assert res_l2["strategy"] == "clipboard_paste"
             assert seen_clear == [True]
+    finally:
+        fake.close()
+
+
+def test_pr11_unfocused_input_fail_closed_global_search_flags_and_scroll_quiet_dedup(tmp_path: Path) -> None:
+    """[PR #11] Unfocused input_text fails closed, open_global_search resets task, scroll_find skips redundant double-dump."""
+    fake = _FakeTspiCtrlV2Server()
+    try:
+        unfocused_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Search' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' content-desc='搜索框' bounds='[100,150][900,260]' class='android.widget.EditText' clickable='true' focused='false' />"
+            "<node text='关于本机' bounds='[100,400][900,520]' class='android.widget.TextView' clickable='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        fake.mw_xml = unfocused_xml
+        fake.set_text_null = True
+        tr = _V2MockTransport(fake.port)
+        cfg = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt"),
+            cache_dir=str(tmp_path / "cache"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg, transport=tr) as phone:
+            phone.observe(include_screenshot=False)
+
+            # 1a) TspiCtrl TSPI_NULL_ + ime_visible=False MUST raise ElementNotFoundError (zero clipboard paste!)
+            with pytest.raises(ElementNotFoundError) as exc_null:
+                phone.input_text("泰山派", clear_first=True)
+            assert exc_null.value.details.get("stage") == "no_focused_input"
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+
+            # 1b) Unfocused clear_first=False and strategy='clipboard' MUST also fail closed
+            with pytest.raises(ElementNotFoundError) as exc_append:
+                phone.input_text("泰山派", clear_first=False)
+            assert exc_append.value.details.get("stage") == "no_focused_input"
+            with pytest.raises(ElementNotFoundError):
+                phone.input_text("泰山派", strategy="clipboard")
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+
+            # 1c) Passing explicit desc/ref taps target first and succeeds cleanly via fallback
+            res_targeted = phone.input_text("泰山派", desc="搜索框", clear_first=True)
+            assert res_targeted["ok"] is True and res_targeted["strategy"] == "clipboard_paste"
+
+            # 2) open_global_search passes -f 0x10008000 to reset warm task focus on ColorOS
+            phone.open_global_search()
+            assert any("am start -W -f 0x10008000 -a android.search.action.GLOBAL_SEARCH" in c for c in tr.shell_cmds)
+
+            # 3) scroll_find with warm WAIT_QUIET=1 performs only 1 UI dump per post-swipe page (no redundant double-dump)
+            fake.commands.clear()
+            page_state = {"swipes": 0}
+            orig_serve_xml = fake.mw_xml
+            p0_xml = (
+                "<?xml version='1.0' encoding='UTF-8'?>"
+                "<displays><display id='0'>"
+                "<window index='0' title='Settings' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+                "<hierarchy rotation='0'>"
+                "<node text='WLAN' bounds='[100,200][900,320]' class='android.widget.TextView' clickable='true' />"
+                "</hierarchy></window></display></displays>"
+            )
+            fake.mw_xml = p0_xml
+            orig_swipe = phone.swipe
+
+            def _swipe_flip(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                page_state["swipes"] += 1
+                fake.mw_xml = orig_serve_xml
+                return orig_swipe(*args, **kwargs)
+
+            phone.swipe = _swipe_flip  # type: ignore[method-assign]
+            sf = phone.scroll_find(text="关于本机", max_swipes=3, settle_sec=0.3, tap_on_found=False)
+            assert sf["found"] is True and sf["swipes"] == 1
+            dump_cmds = [c for c in fake.commands if c.startswith("DUMP_")]
+            quiet_cmds = [c for c in fake.commands if c.startswith("WAIT_QUIET ")]
+            assert len(quiet_cmds) == 1
+            # 1 initial dump + 1 post-swipe dump (NOT 1 initial + 2 post-swipe!)
+            assert len(dump_cmds) == 2
+
+            # 4) doctor() ext_sr uses word/path boundary so com.oplus.screenrecorder is excluded
+            phone.doctor()
+            assert any("(^|/|[[:space:]])[s]creenrecord($|[[:space:]])" in c for c in tr.shell_cmds)
     finally:
         fake.close()

@@ -245,13 +245,19 @@ def open_global_search(
     transport: AdbTransport,
     serial: str,
     *,
+    clear_top: bool = True,
     cancel_token: CancelLike | None = None,
 ) -> dict[str, Any]:
     """Launch Android system global search (`android.search.action.GLOBAL_SEARCH`)."""
     t0 = time.perf_counter()
+    cmd = (
+        "am start -W -f 0x10008000 -a android.search.action.GLOBAL_SEARCH"
+        if clear_top
+        else "am start -W -a android.search.action.GLOBAL_SEARCH"
+    )
     res = transport.shell(
         serial,
-        "am start -W -a android.search.action.GLOBAL_SEARCH",
+        cmd,
         timeout_sec=12.0,
         cancel_token=cancel_token,
     )

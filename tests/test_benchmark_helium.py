@@ -310,6 +310,18 @@ def test_parse_hygiene_output_fails_closed_on_empty_or_error() -> None:
         "stray_procs": 0,
         "clean": True,
     }
+    # External screenrecord processes are surfaced separately without failing `clean` (aligned with doctor())
+    ext_parsed = bh.parse_hygiene_output("bins=0\ndex=0\nxml=0\nprocs=0\next_sr=1\n", ok=True)
+    assert ext_parsed == {
+        "fastcap_bins": 0,
+        "fastui_dex": 0,
+        "window_dump_xml": 0,
+        "stray_procs": 0,
+        "external_screenrecord_processes": 1,
+        "clean": True,
+    }
+    assert bh.parse_hygiene_output("bins=0\ndex=0\nxml=0\nprocs=0\next_sr=bad\n", ok=True)["external_screenrecord_processes"] == -1
+    assert bh.parse_hygiene_output("bins=0\ndex=0\nxml=0\nprocs=1\next_sr=0\n", ok=True)["clean"] is False
 
 
 def test_tier2_dynamic_task_evaluators_and_presets() -> None:
