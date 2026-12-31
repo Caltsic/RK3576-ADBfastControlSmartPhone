@@ -1,10 +1,24 @@
 # Development Status, Honest Findings & Engineering Roadmap
 
-This document candidly records what is verified and solid today, what real-world limitations we uncovered on physical Android 16 hardware, why they happened, and the step-by-step engineering plan to resolve them before moving to Stage 2 (full-duplex Live Voice integration).
+This document candidly records the current verified state of `tspi_phone`, historical real-world findings uncovered on physical Android 16 hardware, and the Stage-1 convergence plan before shifting to Stage-2 (`liveFullDuplexRK3576drivePhone`) demand-driven adoption.
 
 ---
 
-## 1. Current Verified Baseline (`main @ 2ef3e2e`)
+## 0. Current Verified Snapshot (`main @ 1c1348a` — Stage-1 Convergence)
+
+- **Repository Baseline**: PR #1 through PR #8 merged into `main` (`1c1348a`), zero required third-party dependencies (`dependencies = []`), local unit suite **`121 passed, 6 skipped`**, and full SHA-256 parity synced to TaishanPi 3M (RK3576, Debian 12 arm64, non-root `lckfb`) + `realme RMX5090` (Android 16 / SDK 36, ColorOS V16.1.0, `doctor` `ok=true, hygiene.clean=true`).
+- **Key Verified Real-Hardware Metrics (`1c1348a`)**:
+  - `TspiCtrl v2` pure-Python DEX (`10,940 B`, `dexdump -c` `rc=0`): warm Skia JPEG `SHOT 540px` **`84.5 ms` (`43.1 KiB`)**, native `1264×2780` q=92 **`98.8 ms`**, zero-clipboard Chinese+Emoji `SET_TEXT` **`7.7–33.4 ms`**, warm `TAP`/`KEY` **`16–32 ms`**, cold `key("home")` **`227 ms`** (`daemon_active=False`), `WAIT_QUIET(180,600)` **`187.8 ms`**.
+  - Security & runtime safety: anti-`emulator-5554` isolation, Two-Tier Action-Scoped `ActionGuard` + cross-window Pre-Prune Security Scan, TOCTOU pre-action window-fingerprint lock, `ui_epoch` fencing, lock-free async MCP barge-in, and zero residue on board/phone.
+- **Architectural Convergence & Scope Freeze (PR #9 – PR #10)**:
+  - **Repository boundary locked**: `src/tspi_phone/` is frozen as the Stage-1 smartphone control engine; Phase 3 (Agent runtime / Live Voice) belongs to `liveFullDuplexRK3576drivePhone`, and Phase 4 (NPU/vision sidecar) belongs to separate plugin repos.
+  - **Hand-assembled Dalvik bytecode frozen**: `_tspi_ctrl_builder.py` / `_dex_asm.py` accept bug/security fixes only (no new hand-assembled commands).
+  - **PR #9 (Docs & Governance Convergence — Completed)**: Sync docs/redlines and prune stale remote refs.
+  - **PR #10 (Next)**: Remove half-wired `daemon.py` / `tspi-phone daemon` (which regressed lock-free barge-in and is unneeded for Stage-2's in-process `PhoneController`), bump version to `0.2.0`, and tag `v0.2.0`, then pivot immediately to real-device integration in `liveFullDuplexRK3576drivePhone`.
+
+---
+
+## 1. [Historical] Early Verified Baseline (`main @ ecd4516`, PR #1–#2)
 
 Tested on **LCSC TaishanPi 3M (RK3576, Debian 12 arm64, non-root `lckfb`)** + USB-attached **realme GT7 Pro Racing Edition (`RMX5090`, SM8750, Android 16 / SDK 36, ColorOS V16.1.0, `1264x2780`)**:
 
@@ -16,7 +30,7 @@ Tested on **LCSC TaishanPi 3M (RK3576, Debian 12 arm64, non-root `lckfb`)** + US
 
 ---
 
-## 2. Honest Diagnosis of Real-World Gaps Discovered in PR #2
+## 2. [Historical] Honest Diagnosis of Real-World Gaps Discovered in PR #2
 
 During unlocked real-device E2E testing and the 20-trial Gemini 4 Helium MCP benchmark (`docs/BENCHMARK_HELIUM.md`), we observed a revealing anomaly: `--effort low` scored `5/5 (100%)` while `--effort medium/high/xhigh` scored `4/5 (80%)` on `T3_global_search_chinese`. Investigating the actual transcripts and Android 16 framework bytecode exposed **three concrete engineering gaps** rather than a mere test fluke:
 
@@ -42,11 +56,9 @@ During unlocked real-device E2E testing and the 20-trial Gemini 4 Helium MCP ben
 
 ---
 
-## 3. Concrete Resolution Plan (Before Entering Stage 2)
+## 3. [Historical] Resolution Plan Executed in PR #3–#5
 
-We are intentionally slowing down to fix these root causes cleanly before starting Stage 2 Live Voice work:
-
-1. **PR #3 (Active) — Dynamic-Screen Zero-Idle UI Engine (`fastui`) + Explicit Degradation + Upgraded Benchmark**:
+1. **PR #3 (Completed) — Dynamic-Screen Zero-Idle UI Engine (`fastui`) + Explicit Degradation + Upgraded Benchmark**:
    - **Zero-APK, Zero-Idle `fastui` (`src/tspi_phone/fastui_dex.py`)**: Pure-Python stdlib DEX 035 generator (~2.1 KiB, zero `javac`/`d8`/SDK dependency, zero prebuilt blobs in git, zero APK installed on phone). Pushed transiently with `chmod 444` (Android 14–16 read-only DEX rule) and deleted unconditionally on `close()`/`atexit`/idle timeout. Invokes `UiAutomationShellWrapper` + `AccessibilityNodeInfoDumper` directly via `app_process /system/bin TspiFastUi` **without `waitForIdle(1000, 10000)`**, streaming XML directly to `/proc/self/fd/1` (zero `/sdcard/window_dump.xml`).
    - **3-Tier Perception Cascade & Explicit Degradation Metadata (`src/tspi_phone/ui_tree.py`, `controller.py`)**:
      1. `fastui` (zero-idle full accessibility XML, ~1.8× faster cold / 2.06× faster warm on static screens, immune to animation idle timeouts);
@@ -179,18 +191,18 @@ PR #6 formalizes the 4-phase complex-task architecture roadmap ([ARCHITECTURE_AN
 
 ---
 
-## 8. PR #7 Real-Device Audit Hardening (`main @ 0c6bf5e`) & PR #8 Phase-2 Unified `TspiCtrl v2` + Shared Board Daemon
+## 8. PR #7 Real-Device Audit Hardening (`main @ 0c6bf5e`) & PR #8 Phase-2 Unified `TspiCtrl v2`
 
 ### 8.1 PR #7 Real-Device Hardening Summary (`0c6bf5e`)
 - Closed 12 initial live `RMX5090` audit findings + 11 additional Stage-1/Stage-2 dual-reviewer live-hardware findings: lock-free `SIGTERM` cleanup + nonce-scoped PGID wrapper reaping (`8/8` live trials zero stray at `+0.0s`), 25+ real Android 16 / ColorOS 16 banking/brokerage/FIDO2/credential packages + focused overlay blocking, 2D 8px-quantized 120Hz fling settlement, strict `4096 B` inline JPEG cap, Android 16 `SkRegion` IME height parsing, and `open_setting("settings")` `-f 0x10008000` cross-package reset.
 
-### 8.2 PR #8 Phase-2 Unified `TspiCtrl v2` & Shared Board Daemon (Verified on `RMX5090`, Android 16 / SDK 36, non-root `lckfb`)
-- **Pure-Python Multi-Class DEX 035 (`_dex_asm.py` + `_tspi_ctrl_builder.py`, `10,608 bytes`, `3.15 ms` build, `dexdump -c` verified, zero JDK/`d8`/APK)**:
-  - `UiAutomation.connect(FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)` + `"v2"` capability handshake on `TSPI_READY_<nonce> <pid> v2`.
+### 8.2 PR #8 Phase-2 Unified `TspiCtrl v2` (`main @ 1c1348a`, Verified on `RMX5090`, Android 16 / SDK 36, non-root `lckfb`)
+- **Pure-Python Multi-Class DEX 035 (`_dex_asm.py` + `_tspi_ctrl_builder.py`, `10,940 bytes`, `dexdump -c` `rc=0`, 5 `monitor-enter` / 10 `monitor-exit`, zero JDK/`d8`/APK — frozen post-PR #8)**:
+  - `UiAutomation.connect(FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)` + `"v2"` capability handshake on `TSPI_READY_<nonce> <pid> v2`, with fail-closed `tspi_ctrl_ambiguous_mutation` handling and UI cache invalidation on post-write transport failures.
   - **Multi-window `getWindowsOnAllDisplays()` (`DUMP_W_C` `64.0 ms`)** + Z-order occlusion filtering in `ui_tree.py` (Global Search live verified `[('input_method', layer=1), ('application', layer=0)]`, inactive thin status bar & ColorOS `<UNKNOWN:-1>` handle cleanly excluded; Pre-Prune Security Scan scans all windows).
-  - **In-process input injection (`UiAutomation.injectInputEvent`)**: live `tap()` **`16.4–23.8 ms`** and `key()` **`16.0–29.4 ms`** (10–16× faster than `adb shell input`).
-  - **On-phone Skia JPEG screenshot (`UiAutomation.takeScreenshot()`)**: warm raw `SHOT 540 75` **`74.1 ms`**, full warm `observe()` **`278.3–315.5 ms` (avg `298.1 ms`, `88.2 KiB <= 96 KiB`)**, native full-res `observe_roi()` **`216.2 ms` (`31.9 KiB`)**.
-  - **Zero-clipboard self-verified Chinese `ACTION_SET_TEXT`**: live `'泰山派PR8零剪贴板输入🚀'` in **`22.99 ms`** (`strategy='tspi_ctrl_set_text'`, existing clipboard 100% preserved; auto-falls back to `IClipboard` paste on readback mismatch).
-  - **Live `OnAccessibilityEventListener`**: 5 s Toast/Snackbar ring buffer (`EVENTS` `2.6–3.8 ms`) + Noisy-Node Damper event-driven quiescence (`WAIT_QUIET` `2.4 ms` settled) + TOCTOU pre-click window-fingerprint lock.
-  - **Shared Non-Root Unix-Socket Daemon (`tspi-phone daemon start|status|sleep|stop`)**: `0o600` owner-only socket, warm `observe_ui` **`201.1 ms`**, instant `sleep` / idle release (`controller_open=False`), zero residue (`doctor` `ok=true, hygiene.clean=true`).
+  - **In-process warm input injection (`UiAutomation.injectInputEvent`)**: warm `tap()`/`key()` **`16–32 ms`** (10–16× faster than `adb shell input`); cold single-shot actions such as `key("home")` bypass ART cold boot (`227 ms`, `daemon_active=False`).
+  - **On-phone Skia JPEG screenshot (`UiAutomation.takeScreenshot()`)**: warm `SHOT 540px` **`84.5 ms` (`43.1 KiB`)**, native `1264×2780` q=92 **`98.8 ms`**, full warm `observe()` **`278.3–315.5 ms` (avg `298.1 ms`, `<= 96 KiB`)**, native full-res `observe_roi()` **`216.2 ms` (`31.9 KiB`)**.
+  - **Zero-clipboard self-verified Chinese `ACTION_SET_TEXT`**: live Chinese+Emoji input in **`7.7–33.4 ms`** (`strategy='tspi_ctrl_set_text'`, existing clipboard 100% preserved; excludes password/`FLAG_SECURE` fields and forces `clear_first=True` fallback on mismatch).
+  - **Live `OnAccessibilityEventListener`**: 5 s synchronized Toast/Snackbar ring buffer (`EVENTS`, chronological sort) + inter-event continuous-ticker damper quiescence (`WAIT_QUIET(180,600)` `187.8 ms`) + TOCTOU pre-action window-fingerprint lock across mutating actions.
   - **Controller Modularization**: extracted `_plan_runner.py` & `_scroll_ops.py` from `controller.py`.
+  - **Post-Merge Audit Disposition of `daemon.py`**: PR #8 shipped an experimental non-root Unix-socket `PhoneDaemon` (`tspi-phone daemon start|status|sleep|stop`). Post-PR #8 review identified that it remained half-wired (neither CLI nor MCP routed through it), used a single-threaded blocking lock that regressed lock-free barge-in, and forwarded `**params` without an explicit parameter allowlist; since Stage-2 uses in-process `PhoneController`, **`PhoneDaemon` is scheduled for clean removal in PR #10**.

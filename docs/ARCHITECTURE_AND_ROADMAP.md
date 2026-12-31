@@ -1,8 +1,11 @@
 # Architecture & Multi-Phase Evolution Roadmap (`tspi-phone` v2)
 
-> **Scope**: Formal unified engineering architecture & phased execution roadmap for **LCSC TaishanPi 3M (RK3576, 4 GB LPDDR4X / 3.8 GB usable RAM, 4×A72 + 4×A53, Dual-Core 6-TOPS NPU, MPP/RGA2-Pro, Debian 12 arm64 non-root `lckfb`)** controlling physical Android smartphones over USB ADB (verified baseline: `realme RMX5090`, Android 16 / SDK 36, ColorOS V16.1.0, `1264×2780`).
+> **Scope**: Formal unified engineering architecture & cross-repo boundary specification for **LCSC TaishanPi 3M (RK3576, 4 GB LPDDR4X / 3.8 GB usable RAM, 4×A72 + 4×A53, Dual-Core 6-TOPS NPU, MPP/RGA2-Pro, Debian 12 arm64 non-root `lckfb`)** controlling physical Android smartphones over USB ADB (verified baseline: `realme RMX5090`, Android 16 / SDK 36, ColorOS V16.1.0, `1264×2780`).
 >
-> This document synthesizes the codebase audit of PR #1–#5 (`main @ 2e5be74`), hardware lessons from the sibling `imx415-cam` project, Android 15/16 system internals, and 2024–2026 Mobile GUI Agent breakthroughs into a single actionable engineering specification.
+> **Scope Freeze & Repository Boundary Notice (Effective post-PR #8 / `main @ 1c1348a`)**:
+> 1. **`RK3576-ADBfastControlSmartPhone` (`src/tspi_phone/`) is strictly locked as the Stage-1 low-level smartphone control engine** (transport, perception/action primitives, safety guardrails, CLI, and MCP). Horizontal feature additions are frozen pending real end-to-end evaluation from Stage-2.
+> 2. **Upper-layer Phase 3 (Agent runtime, KV-cache/memory, skill compilation, Live Voice orchestration) belongs exclusively to `liveFullDuplexRK3576drivePhone` (or a dedicated Agent repo)** and **Phase 4 (RK3576 NPU vision / `scrcpy` / `imx415-cam` sidecar) belongs to independent optional plugin repos** — **NEVER merge either into `src/tspi_phone/`**.
+> 3. **Hand-assembled Dalvik bytecode freeze**: `_tspi_ctrl_builder.py` / `_dex_asm.py` (`10,940 B` DEX) are frozen against adding new commands via hand-assembled bytecode (bug/security fixes only; future feature evolution must move to readable Java source + reproducible builds).
 
 ---
 
@@ -69,14 +72,14 @@ flowchart TD
 2. **RK3576 Media Pitfalls (Verified in `imx415-cam`)**:
    - **Never use `mppjpegenc`** on RK3576 Debian 12 (emits corrupt solid-gray entropy streams); encode JPEG via Pillow / `libjpeg-turbo` / on-phone Skia or `gi` `videoconvert ! jpegenc`.
    - **Isolate C-level `fd 1` (`stdout`)** when invoking `librga` / `librknnrt` (native banners corrupt CLI `--json` and MCP stdio).
-   - **Keep video streaming physically decoupled** from the exclusive `UiAutomation` control daemon (`TspiCtrl`), staged as an optional Tier-B `extras/rkmpp` plugin.
-3. **Core Decoupling & Zero Residue (`AGENTS.md`)**: `src/tspi_phone/` depends strictly on Python stdlib + optional Pillow + system `adb` (and optional `gcc` for `fastcap`). Upper-layer agent runtime (`tspi_agent/`) and NPU sidecar (`tspi-reflex-daemon`) plug in solely through clean SDK/protocol interfaces.
+   - **Keep video streaming physically decoupled** from the exclusive `UiAutomation` control daemon (`TspiCtrl`), staged as an external optional Tier-B `rkmpp`/`scrcpy` plugin repo.
+3. **Core Decoupling & Zero Residue (`AGENTS.md`)**: `src/tspi_phone/` depends strictly on Python stdlib + optional Pillow + system `adb` (and optional `gcc` for `fastcap`). Upper-layer Stage-2 agent runtimes (`liveFullDuplexRK3576drivePhone`) and optional NPU sidecars (`tspi-reflex-daemon`) live in **separate repositories** and plug in solely through clean SDK/protocol interfaces.
 
 ---
 
-## 4. Phased Engineering Roadmap (PR #6 – PR #9)
+## 4. Phased Engineering Roadmap & Cross-Repo Boundaries
 
-All PRs branch from `main`, run full unit tests + non-root `lckfb` RK3576 real-device verification (`RMX5090`), and undergo mandatory fresh dual-thread Gemini 4 Neon adversarial audits before Reviewer 1 squash-merges.
+All `tspi_phone` PRs branch from `main`, run full unit tests + non-root `lckfb` RK3576 real-device verification (`RMX5090`), and undergo mandatory fresh dual-thread Gemini 4 Neon adversarial audits before Reviewer 1 squash-merges.
 
 ### Phase 1 — PR #6 & PR #7: Core Security Hardening, `Act-and-Diff`, High-Leverage Primitives & Real-Device Audit (Completed — `main @ 0c6bf5e`)
 - **Scope (`src/tspi_phone/`, zero new external dependencies)**:
@@ -90,31 +93,37 @@ All PRs branch from `main`, run full unit tests + non-root `lckfb` RK3576 real-d
   - Add **`SafeDeepLinkRegistry`** (`phone_app(action="open_deeplink")` with strict allowlist templates, `quote(safe="")`, and `-p <exact_pkg>`), zero-screenshot **`dumpsys input_method` IME sensor** (with Android 16 `SkRegion` keyboard height parsing), and Android 16 **`dumpsys app_function` discovery** (`phone_app(action="app_functions")`; empirically verified `cmd app_function execute-app-function` requires root on Android 16).
   - PR #7 closed 12+ real-device `RMX5090` findings (lock-free `SIGTERM` unwinding, nonce-scoped PGID wrapper reaping, 25+ real Android 16 / ColorOS 16 financial/FIDO/credential packages, focused overlay window blocking, `open_setting("settings")` `-f 0x10008000` cross-package reset).
 
-### Phase 2 — PR #8: Unified Burst Control Daemon (`TspiCtrl v2`), Multi-Window Z-Order & Shared Board Daemon (Active)
-- **Zero-Dependency Pure-Python Multi-Class DEX 035 (`_dex_asm.py` + `_tspi_ctrl_builder.py` + `fastui_dex.py`, ~10.6 KiB, `3.15 ms` build, zero JDK/`d8`/APK)**:
+### Phase 2 — PR #8: Unified Burst Control Daemon (`TspiCtrl v2`) & Multi-Window Z-Order (Completed — `main @ 1c1348a`)
+- **Zero-Dependency Pure-Python Multi-Class DEX 035 (`_dex_asm.py` + `_tspi_ctrl_builder.py` + `fastui_dex.py`, `10,940 bytes`, `dexdump -c` `rc=0`, zero JDK/`d8`/APK — now frozen against new hand-assembled commands)**:
   - Connects `UiAutomation.connect(FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)` so user accessibility services are never killed, and negotiates `"v2"` capability on `TSPI_READY_<nonce> <pid> v2`.
   - **Multi-window `getWindowsOnAllDisplays()` (`DUMP_W_C`/`DUMP_W_U`) + Z-order occlusion filtering (`ui_tree.py`)**: captures dialogs, overlays, and IME with `layer` ordering, drops occluded lower-layer elements behind active modals/IMEs, filters inactive system bars/edge handles, while preserving Pre-Prune Security Scan across ALL windows.
-  - **In-process `< 25 ms` input injection (`TAP`, `SWIPE`, `KEY`)** via `UiAutomation.injectInputEvent` (10–16× faster than spawning `adb shell input`), with transparent shell fallback.
-  - **In-process on-phone Skia JPEG screenshots (`SHOT`)** via `UiAutomation.takeScreenshot()` + `Bitmap.createScaledBitmap` + `Bitmap.compress(JPEG)` (`~74 ms` warm, `278–315 ms` full `observe()`, `216 ms` native ROI), falling back cleanly to `fastcap`/`screencap` on `FLAG_SECURE` or PNG.
-  - **Zero-clipboard self-verified `ACTION_SET_TEXT` (`SET_TEXT`)** (`~23 ms` live Chinese+Emoji input with readback verification & untouched clipboard, auto-falling back to `IClipboard` paste on mismatch).
-  - **Live `OnAccessibilityEventListener` (`TspiFastUi$EvtListener`)**: 5 s synchronized Toast/Snackbar ring buffer (`EVENTS`, surfaced in `observe()` & `Act-and-Diff`) + Noisy-Node Damper event-driven quiescence (`WAIT_QUIET`, `~2.4 ms` when settled).
-  - **TOCTOU Pre-Click Window-Fingerprint Lock**: re-verifies active package/window/`FLAG_SECURE` before dispatching `confirm_token`-approved or refreshed-ref actions.
-  - **Shared Non-Root Unix-Socket Board Daemon (`daemon.py` + `tspi-phone daemon start|status|sleep|stop`)**: `0o600` owner-only socket reusing `imx415-cam`'s hardened daemon pattern with `confirm_token`-aware idle auto-release (`zero idle phone hold`).
+  - **In-process warm input injection (`TAP`, `SWIPE`, `KEY`)** via `UiAutomation.injectInputEvent` (`16–32 ms` warm; cold single-shot actions such as `key("home")` bypass cold ART boot at `~227 ms`), with fail-closed `tspi_ctrl_ambiguous_mutation` handling on post-write transport faults.
+  - **In-process on-phone Skia JPEG screenshots (`SHOT`)** via `UiAutomation.takeScreenshot()` + `Bitmap.createScaledBitmap` + `Bitmap.compress(JPEG)` (`84.5 ms` at `540px` / `43.1 KiB`, `98.8 ms` native `1264×2780` q=92, `278–315 ms` full `observe()`, `216 ms` native ROI), falling back cleanly to `fastcap`/`screencap` on `FLAG_SECURE` or PNG.
+  - **Zero-clipboard self-verified `ACTION_SET_TEXT` (`SET_TEXT`)** (`7.7–33.4 ms` live Chinese+Emoji input with readback verification & untouched clipboard, excluding password/`FLAG_SECURE` fields and forcing `clear_first=True` fallback on mismatch).
+  - **Live `OnAccessibilityEventListener` (`TspiFastUi$EvtListener`)**: 5 s `monitor-enter`/`monitor-exit`-synchronized Toast/Snackbar ring buffer (`EVENTS`, sorted chronologically) + inter-event continuous-ticker damper quiescence (`WAIT_QUIET(180,600)` `187.8 ms`).
+  - **TOCTOU Pre-Action Window-Fingerprint Lock**: re-verifies active package/window/`FLAG_SECURE` across `tap`/`double_tap`/`swipe`/`drag_and_drop`/non-escape `key`/`key_combo`/`input_text`.
   - **Controller Modularization**: extracted `_plan_runner.py` & `_scroll_ops.py` from `controller.py`.
+  - **Post-Merge Audit Disposition of `daemon.py`**: PR #8 also included an experimental Unix-socket `PhoneDaemon` (`tspi-phone daemon`). Because Stage-2 runs an in-process `PhoneController` and `daemon.py` remained half-wired with a single-threaded blocking lock (regressing lock-free barge-in), **`PhoneDaemon` is scheduled for clean removal in Convergence PR #10**.
 
-### Phase 3 — PR #9: Decoupled Stage-2 Persistent Agent Runtime (`tspi_agent/`), Self-Healing & L1 Skill Compiler
-- **Independent upper-layer package (`src/tspi_agent/`, strictly decoupled from `src/tspi_phone/`)**:
-  - Persistent direct Gemini 4 Helium & Live API loop (eliminating `11.28 s` CLI scaffolding), byte-stable Tier-0 KV Prefix Cache (`75%–90%` cache hit), HiSA rolling perception window + structured `Notetaker` scratchpad (`O(N)` tokens).
+### Convergence Track — PR #9 & PR #10 (In-Repo Stabilization & Milestone Cut)
+- **PR #9 (Docs & Governance Convergence — Completed)**: Sync documentation, freeze horizontal features & hand-assembled Dalvik bytecode, lock cross-repo boundaries (moving Phase 3 & Phase 4 out of `src/tspi_phone/`), and prune stale remote branch refs.
+- **PR #10 (Next)**: Remove half-wired `src/tspi_phone/daemon.py` and `tspi-phone daemon` CLI subcommand, bump `pyproject.toml` to `0.2.0`, and tag the first clean Stage-1 milestone (`v0.2.0`) before shifting focus to Stage-2 adoption.
+
+### Phase 3 (External Repository — NOT in `src/tspi_phone/`): Stage-2 Persistent Agent Runtime (`liveFullDuplexRK3576drivePhone`)
+- **Ownership**: Lives strictly in the sibling Stage-2 repository **`liveFullDuplexRK3576drivePhone`** (or a dedicated upper-layer agent repo), consuming `tspi_phone.PhoneController` in-process.
+- **Immediate Priority (Demand-Driven Pull)**: Before building new abstractions, integrate and benchmark existing PR #6–#8 Stage-1 primitives (`Act-and-Diff`, `phone_scroll_find`, `phone_plan`, `TspiCtrl v2`, TOCTOU guardrails) inside `liveFullDuplexRK3576drivePhone` to measure real end-to-end latency and success rate gains.
+- **Planned Upper-Layer Capabilities**:
+  - Persistent direct Gemini 4 Helium & Live API loop (eliminating `11.28 s` CLI scaffolding), byte-stable Tier-0 KV Prefix Cache, HiSA rolling perception window + structured `Notetaker` scratchpad (`O(N)` tokens).
   - 4-level state-graph loop & stagnation breaker + `NavGraph` checkpoint backtracking + dynamic effort escalation (`low → medium → high + ROI zoom`) + `ask_user` clarification for ambiguity/CAPTCHA.
   - Anti-split-brain Stage-2 Live Voice contract (`NON_BLOCKING` frontend with zero write tools, `do_not_claim_done` until authoritative `state_commit=true`, `session_epoch` fencing, and `TaskBlackboard` / `TaskSteerQueue` in-place mid-flight slot patching).
   - Local declarative L1 parameterized skill compiler (`~/.local/share/tspi_phone/memory/`, zero phone residue) with anti-obfuscation multi-anchor scoring (`S >= 0.85`, `ΔS >= 0.15`), semantic text-drift veto, irreversible commit verb veto, human-like dwell/jitter, App UTG, and per-package Tips.
-- **Expected Impact**: Hot recurring workflows reach **9–23× speedup (`4–22 s`)** and **-96% to -99% tokens**, with HITL complex task reliability reaching **72%–96%** depending on horizon and noise.
 
-### Phase 4 — PR #10: Optional RK3576 6-TOPS NPU Vision Sidecar (`tspi-reflex-daemon`) & Physical Synergy
-- **Independent optional process (`<= 170–240 MB` active, `< 25 MB` idle after 60 s unload, `fd 1` isolated)**:
+### Phase 4 (External Optional Sidecar — NOT in `src/tspi_phone/`): RK3576 6-TOPS NPU Vision Sidecar (`tspi-reflex-daemon`) & Physical Synergy
+- **Ownership**: Independent optional sidecar/plugin repository (`<= 170–240 MB` active, `< 25 MB` idle after 60 s unload, `fd 1` isolated), never merged into `src/tspi_phone/`.
+- **Candidate Capabilities (Pulled Only After Stage-2 Real-World Evaluation)**:
   - `ScreenDeltaGuard` (`dHash` 1–3 ms, detects Canvas updates & black `FLAG_SECURE` frames);
   - `YOLO-UI` INT8 (`11–18 ms`) + selective `ch_PP-OCRv4` INT8/FP16 (triggered only on `is_sparse=True` Mini-Programs/WebViews/Canvas) fusing virtual `#ocr_ref` / `#v_ref` targets;
   - **Dual-Scope Visual `ActionGuard`** (full-screen text detect + selective recognition of target + top/center dialog headline + bottom checkout bar, closing Canvas/image payment bypasses);
   - Strict **4-condition cold-launch splash-ad skip** (normal modal `×` stays hint-only `v#close_*`, never auto-clicked without LLM) + optional L0.5 semantic intent router (`~8 ms`);
   - Optional decoupled `imx415-cam` zero-idle-power physical-to-digital workflows (receipts/labels/QR codes/out-of-band USB-debugging recovery; never optical capture of `FLAG_SECURE` screens);
-  - Optional Tier-B `extras/rkmpp` (`scrcpy-server v3.x` → `h264_rkmpp` + `RGA2-Pro`) for continuous high-FPS visual tasks.
+  - Optional external Tier-B `rkmpp`/`scrcpy` plugin repo (`scrcpy-server v3.x` → `h264_rkmpp` + `RGA2-Pro`) for continuous high-FPS visual tasks.
