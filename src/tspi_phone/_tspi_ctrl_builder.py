@@ -418,25 +418,28 @@ def build_tspi_ctrl_dex() -> bytes:
     a.label("rs_try_s")
     a.const_int(0, _TYPE_WINDOW_CONTENT_CHANGED)
     a.if_ne(7, 0, "hard_struct")
-    # Noisy-node damper for high-frequency TYPE_WINDOW_CONTENT_CHANGED
+    # Inter-event noisy-node damper for continuous TYPE_WINDOW_CONTENT_CHANGED tickers:
+    # sBurstStartMs tracks the previous content-changed timestamp. Continuous ticks (gap <= 300ms)
+    # advance sBurstStartMs and stay damped after 3 events so WAIT_QUIET is never starved by 5-60Hz tickers.
     a.sget_wide(0, f_idx[f_s_burst_ms])
-    a.sub_long(2, 8, 0)  # v2:v3 = now - burstStart
-    a.const_wide16(4, 400)
+    a.sub_long(2, 8, 0)  # v2:v3 = now - lastContentMs
+    a.sput_wide(8, f_idx[f_s_burst_ms])
+    a.const_wide16(4, 300)
     a.cmp_long(0, 2, 4)
     a.if_gtz(0, "new_burst")
     a.sget(0, f_idx[f_s_burst_cnt])
-    a.const4(1, 6)
+    a.const4(1, 3)
     a.if_ge(0, 1, "rs_unlock")
     a.add_int_lit8(0, 0, 1)
     a.sput(0, f_idx[f_s_burst_cnt])
     a.goto16("update_s")
     a.label("new_burst")
-    a.sput_wide(8, f_idx[f_s_burst_ms])
     a.const4(0, 1)
     a.sput(0, f_idx[f_s_burst_cnt])
     a.goto16("update_s")
     a.label("hard_struct")
-    a.sput_wide(8, f_idx[f_s_burst_ms])
+    a.const_wide16(0, 0)
+    a.sput_wide(0, f_idx[f_s_burst_ms])
     a.const4(0, 0)
     a.sput(0, f_idx[f_s_burst_cnt])
     a.label("update_s")
@@ -455,7 +458,7 @@ def build_tspi_ctrl_dex() -> bytes:
     insns_rec_struct, lbl_rs = a.finalize()
 
     # 2b) recordAction()V: stamp sLastStructMs on injected tap/swipe/key/set_text so WAIT_QUIET never returns in 3ms
-    # registers=4: v0:v1=now, v2=lock, v3=tmp
+    # registers=5: v0:v1=now, v2=lock, v3:v4=zero/tmp
     a = DexMethodAssembler()
     a.invoke_static(m_idx[m_clock_up])
     a.move_result_wide(0)
@@ -463,7 +466,8 @@ def build_tspi_ctrl_dex() -> bytes:
     a.monitor_enter(2)
     a.label("ra_try_s")
     a.sput_wide(0, f_idx[f_s_last_ms])
-    a.sput_wide(0, f_idx[f_s_burst_ms])
+    a.const_wide16(3, 0)
+    a.sput_wide(3, f_idx[f_s_burst_ms])
     a.const4(3, 0)
     a.sput(3, f_idx[f_s_burst_cnt])
     a.label("ra_try_e")
@@ -985,11 +989,11 @@ def build_tspi_ctrl_dex() -> bytes:
     # 13) drainEvents(String nonce) guarded by monitor-enter/exit(sLock)
     # registers=13: v0:v1=now, v2:v3=tmpLong, v4:v5=quiet/age, v6=seq/i, v7=8/lim, v8=sb, v9=out, v10=arr/msg, v11=lock, v12=nonce
     a = DexMethodAssembler()
-    a.invoke_static(m_idx[m_clock_up])
-    a.move_result_wide(0)  # v0:v1 = now
     a.sget_object(11, f_idx[f_s_lock])
     a.monitor_enter(11)
     a.label("ev_try_s")
+    a.invoke_static(m_idx[m_clock_up])
+    a.move_result_wide(0)  # v0:v1 = now (sampled inside sLock -> guaranteed >= any recorded toast/struct ts)
     a.sget_wide(2, f_idx[f_s_last_ms])
     a.const_wide16(4, 0)
     a.cmp_long(6, 2, 4)
@@ -1561,7 +1565,7 @@ def build_tspi_ctrl_dex() -> bytes:
             EncodedMethodSpec(
                 m_rec_action,
                 ACC_PRIVATE | ACC_STATIC,
-                4,
+                5,
                 0,
                 0,
                 insns_rec_action,

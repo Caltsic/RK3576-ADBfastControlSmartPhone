@@ -21,8 +21,10 @@ from tspi_phone.daemon import (
     _ERROR_CODE_MAP,
     PhoneDaemon,
     PhoneDaemonClient,
+    _probe_existing_socket,
     _recv_line_bounded,
     _reject_nonfinite_json,
+    _unlink_if_same_socket,
 )
 from tspi_phone.exceptions import (
     AdbTransportError,
@@ -76,6 +78,9 @@ class _FakeTspiCtrlV2Server:
         self.toasts: list[tuple[int, str, str]] = [(120, "com.example.shop", "已加入购物车")]
         self.set_text_readback_override: str | None = None
         self.shot_null: bool = False
+        self.drop_after_cmd: str | None = None
+        self.err_after_cmd: str | None = None
+        self.reject_cmd: str | None = None
         self.mw_xml: str = (
             "<?xml version='1.0' encoding='UTF-8'?>"
             "<displays><display id='0'>"
@@ -175,6 +180,17 @@ class _FakeTspiCtrlV2Server:
                     if cmd == "QUIT":
                         conn.sendall(_v2_pkt(3, b"\x00"))
                         return
+                    if self.drop_after_cmd == cmd:
+                        self.drop_after_cmd = None
+                        return
+                    if self.err_after_cmd == cmd:
+                        self.err_after_cmd = None
+                        conn.sendall(_v2_pkt(1, b"TSPI_ERR_" + nonce + b"\n"))
+                        continue
+                    if self.reject_cmd == cmd and cmd in ("TAP", "SWIPE", "KEY"):
+                        self.reject_cmd = None
+                        conn.sendall(_v2_pkt(1, b"TSPI_OK_" + nonce + b" 0\n"))
+                        continue
                     if cmd in ("DUMP_W_C", "DUMP_W_U", "DUMP_C", "DUMP_U"):
                         conn.sendall(_v2_pkt(1, self.mw_xml.encode("utf-8") + b"\nTSPI_END_" + nonce + b"\n"))
                     elif cmd in ("TAP", "SWIPE", "KEY", "WAIT_QUIET"):
@@ -885,5 +901,127 @@ def test_m2_l1_l2_l3_m5_remaining_stage1_regressions(tmp_path: Path) -> None:
             # Exactly ONE fallback shell tap (tap1 via TspiCtrl + tap2 via single shell tap = 2 taps, never 3)
             assert len(post_shell_taps) - len(pre_shell_taps) == 1
             assert "sleep" not in post_shell_taps[-1]
+    finally:
+        fake.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Stage-2 Adversarial Audit Regressions (H1, H2, M1, M2, L1-L3)
+# ---------------------------------------------------------------------------
+
+
+def test_stage2_h1_probe_never_unlinks_regular_file_and_inode_guarded_unlink(tmp_path: Path) -> None:
+    """[Stage-2 H1] _probe_existing_socket rejects non-socket regular files without deleting them."""
+    reg = tmp_path / "important_user_file.txt"
+    reg.write_text("do not delete", encoding="utf-8")
+    with pytest.raises(AdbTransportError, match="not a Unix socket"):
+        _probe_existing_socket(reg)
+    assert reg.exists() and reg.read_text(encoding="utf-8") == "do not delete"
+
+    # _unlink_if_same_socket must never unlink a path with a mismatched (st_dev, st_ino) or non-socket
+    _unlink_if_same_socket(reg, (0, 0))
+    assert reg.exists()
+    if hasattr(socket, "AF_UNIX"):
+        sp = tmp_path / "s_real.sock"
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.bind(str(sp))
+            _unlink_if_same_socket(sp, (-1, -1))
+            assert sp.exists()
+            import os as _os
+
+            st = _os.lstat(sp)
+            _unlink_if_same_socket(sp, (st.st_dev, st.st_ino))
+            assert not sp.exists()
+        finally:
+            s.close()
+            sp.unlink(missing_ok=True)
+
+
+def test_stage2_h2_m1_l2_l3_non_idempotent_mutation_cold_escape_and_toast_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[Stage-2 H2][M1][L2][L3] No replay/fallback on post-write EOF/ERR, cold key avoids ART boot, async SET_TEXT clears, chronological toasts."""
+    fake = _FakeTspiCtrlV2Server()
+    try:
+        tr = _V2MockTransport(fake.port)
+        cfg = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "s2_rt"),
+            cache_dir=str(tmp_path / "s2_cache"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+            screenshot=ScreenshotConfig(use_tspi_ctrl_shot=False, use_fastcap=False),
+        )
+        with PhoneController(cfg, transport=tr) as phone:
+            # [M1] Cold escape key("home") MUST NOT cold-boot TspiCtrl JVM; uses fast `input keyevent` directly
+            phone.key("home")
+            assert phone._fastui is not None and not phone._fastui.daemon_active
+            assert fake.commands == []
+            assert any("input keyevent KEYCODE_HOME" in c for c in tr.shell_cmds)
+
+            # [L3] Wrapped ring-buffer toasts (out-of-order raw slots) MUST be returned oldest->newest chronologically
+            fake.toasts = [
+                (50, "com.app", "newest"),
+                (900, "com.app", "oldest"),
+                (300, "com.app", "middle"),
+            ]
+            obs = phone.observe(include_screenshot=False)
+            assert [t["text"] for t in obs.toasts] == ["oldest", "middle", "newest"]
+            assert phone._fastui.daemon_active and phone._fastui.supports_v2
+
+            # [M1] When warm, key("home") uses <25ms TspiCtrl KEY
+            pre_shell_keys = [c for c in tr.shell_cmds if c.startswith("input keyevent")]
+            phone.key("home")
+            assert [c for c in tr.shell_cmds if c.startswith("input keyevent")] == pre_shell_keys
+            assert "KEY 3 0 0" in fake.commands
+
+            # [H2] Explicit Android rejection (TSPI_OK 0) safely falls back to `input tap`
+            fake.reject_cmd = "TAP"
+            pre_taps = [c for c in tr.shell_cmds if c.startswith("input tap")]
+            phone.tap(x=200, y=300)
+            assert len([c for c in tr.shell_cmds if c.startswith("input tap")]) == len(pre_taps) + 1
+
+            # [H2] Post-write EOF on mutating TAP MUST NOT retry and MUST NOT fall back to `input tap`!
+            fake.commands.clear()
+            pre_taps2 = [c for c in tr.shell_cmds if c.startswith("input tap")]
+            fake.drop_after_cmd = "TAP"
+            with pytest.raises(AdbTransportError) as exc_eof:
+                phone.tap(x=400, y=500)
+            assert exc_eof.value.details.get("stage") == "tspi_ctrl_ambiguous_mutation"
+            assert [c for c in fake.commands if c.startswith("TAP ")] == ["TAP 400 500 0"]
+            assert [c for c in tr.shell_cmds if c.startswith("input tap")] == pre_taps2
+
+            # Re-warm daemon via observe, then test post-write TSPI_ERR_ on SET_TEXT
+            phone.observe(include_screenshot=False)
+            fake.err_after_cmd = "SET_TEXT"
+            with pytest.raises(AdbTransportError) as exc_err:
+                phone.input_text("不能重复", clear_first=True)
+            assert exc_err.value.details.get("stage") == "tspi_ctrl_ambiguous_mutation"
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+
+            # [L2] Async widget returning st_ok=True with empty readback "" MUST force clear_first=True on fallback
+            fake.mw_xml = (
+                "<?xml version='1.0' encoding='UTF-8'?>"
+                "<displays><display id='0'>"
+                "<window index='0' title='S' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+                "<hierarchy rotation='0'>"
+                "<node text='' content-desc='输入框' bounds='[100,200][900,320]' class='android.widget.EditText' clickable='true' />"
+                "</hierarchy></window></display></displays>"
+            )
+            fake.set_text_readback_override = ""
+            seen_clear: list[bool] = []
+            import tspi_phone.controller as ctrl_mod
+
+            orig_it = ctrl_mod._input_text
+
+            def _spy_it(*args: Any, **kwargs: Any) -> Any:
+                seen_clear.append(bool(kwargs.get("clear_first", False)))
+                return orig_it(*args, **kwargs)
+
+            monkeypatch.setattr(ctrl_mod, "_input_text", _spy_it)
+            phone.observe(include_screenshot=False, force_refresh=True)
+            res_l2 = phone.input_text("异步回退", desc="输入框", clear_first=False)
+            assert res_l2["strategy"] == "clipboard_paste"
+            assert seen_clear == [True]
     finally:
         fake.close()

@@ -14,6 +14,7 @@ import math
 import os
 import signal
 import socket
+import stat
 import threading
 import time
 from pathlib import Path
@@ -100,10 +101,41 @@ def _recv_line_bounded(
     return bytes(buf)
 
 
-def _probe_existing_socket(sock_path: Path) -> None:
-    """Refuse to clobber a live daemon socket; remove stale sockets only on ECONNREFUSED/ENOENT."""
-    if not sock_path.exists():
+def _is_unix_socket_stat(st: os.stat_result) -> bool:
+    """Return True only if `lstat` result refers to a Unix domain socket (never a regular file or symlink)."""
+    if stat.S_ISSOCK(st.st_mode):
+        return True
+    if os.name == "nt":
+        return getattr(st, "st_reparse_tag", 0) == 0x80000023  # IO_REPARSE_TAG_AF_UNIX
+    return False
+
+
+def _unlink_if_same_socket(sock_path: Path, bound_id: tuple[int, int] | None) -> None:
+    """Unlink `sock_path` only if it still refers to the exact socket `(st_dev, st_ino)` bound by this process."""
+    if bound_id is None:
         return
+    try:
+        st = os.lstat(sock_path)
+    except OSError:
+        return
+    if not _is_unix_socket_stat(st):
+        return
+    if (st.st_dev, st.st_ino) != bound_id:
+        return
+    try:
+        sock_path.unlink()
+    except OSError:
+        pass
+
+
+def _probe_existing_socket(sock_path: Path) -> None:
+    """Refuse to clobber non-sockets or a live daemon socket; remove stale sockets only on ECONNREFUSED/ENOENT."""
+    try:
+        st = os.lstat(sock_path)
+    except FileNotFoundError:
+        return
+    if not _is_unix_socket_stat(st):
+        raise AdbTransportError(f"Socket path {sock_path} exists and is not a Unix socket")
     if not hasattr(socket, "AF_UNIX"):
         raise AdbTransportError("Unix domain sockets are not supported on this platform")
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -112,10 +144,7 @@ def _probe_existing_socket(sock_path: Path) -> None:
         probe.connect(str(sock_path))
     except OSError as exc:
         if exc.errno in (errno.ECONNREFUSED, errno.ENOENT, 10061):
-            try:
-                sock_path.unlink()
-            except FileNotFoundError:
-                pass
+            _unlink_if_same_socket(sock_path, (st.st_dev, st.st_ino))
             return
         raise AdbTransportError(f"Socket path {sock_path} exists and is unusable: {exc}") from exc
     else:
@@ -402,13 +431,14 @@ class PhoneDaemon:
 
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old_umask: int | None = None
-        bound = False
+        bound_id: tuple[int, int] | None = None
         try:
             if os.name == "posix":
                 old_umask = os.umask(0o177)
             try:
                 srv.bind(self.socket_path)
-                bound = True
+                st_bound = os.lstat(sock_path)
+                bound_id = (st_bound.st_dev, st_bound.st_ino)
             finally:
                 if old_umask is not None:
                     os.umask(old_umask)
@@ -424,11 +454,7 @@ class PhoneDaemon:
             self._sock = srv
         except BaseException:
             srv.close()
-            if bound and sock_path.exists():
-                try:
-                    sock_path.unlink()
-                except OSError:
-                    pass
+            _unlink_if_same_socket(sock_path, bound_id)
             raise
 
         def _on_signal(_signum: int, _frame: Any) -> None:
@@ -479,11 +505,7 @@ class PhoneDaemon:
             if self._sock is not None:
                 self._sock.close()
                 self._sock = None
-            if sock_path.exists():
-                try:
-                    sock_path.unlink()
-                except OSError:
-                    pass
+            _unlink_if_same_socket(sock_path, bound_id)
 
 
 class PhoneDaemonClient:

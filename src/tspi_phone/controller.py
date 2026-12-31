@@ -1013,15 +1013,25 @@ class PhoneController:
         long_press_ms: int = 0,
         cancel_token: CancelLike | None = None,
     ) -> float:
-        """Dispatch tap via `<25 ms` `TspiCtrl` `injectInputEvent`, falling back cleanly to `adb shell input`."""
+        """Dispatch tap via `<25 ms` warm `TspiCtrl` `injectInputEvent`, falling back cleanly to `adb shell input`."""
         t0 = time.perf_counter()
         fu = self._fastui
-        if fu is not None and self.config.ui.use_fastui and self.config.ui.fastui_daemon:
+        if (
+            fu is not None
+            and fu.daemon_active
+            and fu.supports_v2
+            and self.config.ui.use_fastui
+            and self.config.ui.fastui_daemon
+        ):
             try:
-                if fu.inject_tap(x, y, duration_ms=long_press_ms, cancel_token=cancel_token):
+                if fu.inject_tap(x, y, duration_ms=long_press_ms, auto_start=False, cancel_token=cancel_token):
                     return round((time.perf_counter() - t0) * 1000.0, 2)
             except TaskCancelledError:
                 raise
+            except AdbTransportError as exc:
+                if exc.details.get("stage") == "tspi_ctrl_ambiguous_mutation":
+                    self.invalidate_ui_cache()
+                    raise
             except Exception:
                 pass
         res = _tap(self.transport, serial, x, y, long_press_ms=long_press_ms, cancel_token=cancel_token)
@@ -1039,17 +1049,27 @@ class PhoneController:
         hold_ms: int = 0,
         cancel_token: CancelLike | None = None,
     ) -> float:
-        """Dispatch swipe or drag-and-drop via `TspiCtrl` `injectInputEvent`, falling back cleanly to `input`."""
+        """Dispatch swipe or drag-and-drop via warm `TspiCtrl` `injectInputEvent`, falling back cleanly to `input`."""
         t0 = time.perf_counter()
         fu = self._fastui
-        if fu is not None and self.config.ui.use_fastui and self.config.ui.fastui_daemon:
+        if (
+            fu is not None
+            and fu.daemon_active
+            and fu.supports_v2
+            and self.config.ui.use_fastui
+            and self.config.ui.fastui_daemon
+        ):
             try:
                 if fu.inject_swipe(
-                    x1, y1, x2, y2, duration_ms=duration_ms, hold_ms=hold_ms, cancel_token=cancel_token
+                    x1, y1, x2, y2, duration_ms=duration_ms, hold_ms=hold_ms, auto_start=False, cancel_token=cancel_token
                 ):
                     return round((time.perf_counter() - t0) * 1000.0, 2)
             except TaskCancelledError:
                 raise
+            except AdbTransportError as exc:
+                if exc.details.get("stage") == "tspi_ctrl_ambiguous_mutation":
+                    self.invalidate_ui_cache()
+                    raise
             except Exception:
                 pass
         if hold_ms > 0:
@@ -1070,22 +1090,28 @@ class PhoneController:
         long_press: bool = False,
         cancel_token: CancelLike | None = None,
     ) -> float:
-        """Dispatch key event via `<25 ms` `TspiCtrl` `injectInputEvent`, falling back cleanly to `input keyevent`."""
+        """Dispatch key event via `<25 ms` warm `TspiCtrl` `injectInputEvent`, falling back cleanly to `input keyevent`."""
         t0 = time.perf_counter()
         fu = self._fastui
         kc_int = keycode_to_int(kc)
         if (
             not long_press
             and fu is not None
+            and fu.daemon_active
+            and fu.supports_v2
             and kc_int is not None
             and self.config.ui.use_fastui
             and self.config.ui.fastui_daemon
         ):
             try:
-                if fu.inject_key(kc_int, long_press_ms=0, cancel_token=cancel_token):
+                if fu.inject_key(kc_int, long_press_ms=0, auto_start=False, cancel_token=cancel_token):
                     return round((time.perf_counter() - t0) * 1000.0, 2)
             except TaskCancelledError:
                 raise
+            except AdbTransportError as exc:
+                if exc.details.get("stage") == "tspi_ctrl_ambiguous_mutation":
+                    self.invalidate_ui_cache()
+                    raise
             except Exception:
                 pass
         res = _keyevent(self.transport, serial, kc, long_press=long_press, cancel_token=cancel_token)
@@ -1305,17 +1331,27 @@ class PhoneController:
 
             before_ui = guard_ui or self._ui_cache
             fu = self._fastui
-            if fu is not None and self.config.ui.use_fastui and self.config.ui.fastui_daemon and fu.supports_v2:
+            if (
+                fu is not None
+                and fu.daemon_active
+                and fu.supports_v2
+                and self.config.ui.use_fastui
+                and self.config.ui.fastui_daemon
+            ):
                 t_dt = time.perf_counter()
                 ok1 = False
                 ok2 = False
                 try:
-                    ok1 = fu.inject_tap(px, py, cancel_token=cancel_token)
+                    ok1 = fu.inject_tap(px, py, auto_start=False, cancel_token=cancel_token)
                     if ok1:
                         cancellable_sleep(cancel_token, eff_gap / 1000.0)
-                        ok2 = fu.inject_tap(px, py, cancel_token=cancel_token)
+                        ok2 = fu.inject_tap(px, py, auto_start=False, cancel_token=cancel_token)
                 except TaskCancelledError:
                     raise
+                except AdbTransportError as exc:
+                    if exc.details.get("stage") == "tspi_ctrl_ambiguous_mutation":
+                        self.invalidate_ui_cache()
+                        raise
                 except Exception:
                     pass
                 if ok1 and ok2:
@@ -1800,6 +1836,8 @@ class PhoneController:
                 and not is_pwd_or_secure
                 and (clear_first or (target_el is not None and not target_el.text))
                 and self._fastui is not None
+                and self._fastui.daemon_active
+                and self._fastui.supports_v2
                 and self.config.ui.use_fastui
                 and self.config.ui.fastui_daemon
             )
@@ -1807,9 +1845,14 @@ class PhoneController:
                 assert self._fastui is not None
                 t_in = time.perf_counter()
                 try:
-                    st_out = self._fastui.set_text(text, cancel_token=cancel_token)
+                    st_out = self._fastui.set_text(text, auto_start=False, cancel_token=cancel_token)
                 except TaskCancelledError:
                     raise
+                except AdbTransportError as exc:
+                    if exc.details.get("stage") == "tspi_ctrl_ambiguous_mutation":
+                        self.invalidate_ui_cache()
+                        raise
+                    st_out = None
                 except Exception:
                     st_out = None
                 if st_out is not None:
@@ -1825,9 +1868,9 @@ class PhoneController:
                             cleared_first=clear_first,
                             elapsed_ms=round((time.perf_counter() - t_in) * 1000.0, 2),
                         )
-                    elif st_ok and readback:
-                        # ACTION_SET_TEXT partially mutated the widget; force clear before fallback
-                        # so clipboard/ADB fallback never appends duplicate text onto partial output.
+                    elif st_ok:
+                        # ACTION_SET_TEXT returned true (possibly mutating synchronously or asynchronously);
+                        # force clear before fallback so clipboard/ADB input never duplicates text.
                         fallback_clear_first = True
 
             if res is None:

@@ -444,6 +444,7 @@ class FastUiSession:
         timeout_sec: float,
         cancel_token: CancelLike | None,
         auto_start: bool = True,
+        idempotent: bool = True,
     ) -> tuple[str | None, bytes, str, str] | None:
         """Send one v2 command to the burst daemon. Returns `(matched_prefix, body, mk_line, stderr)` or `None` if v2 unavailable."""
         if not self._want_daemon():
@@ -476,11 +477,13 @@ class FastUiSession:
             all_markers = markers + (err_mk,)
             stream.take_stderr()
 
+            written = False
             try:
                 rem_w = deadline - time.monotonic()
                 if rem_w <= 0.0:
                     raise AdbTransportError(f"TspiCtrl request timed out after {timeout_sec}s")
                 stream.write_stdin(req_line, timeout_sec=min(rem_w, 5.0), cancel_token=cancel_token)
+                written = True
                 rem_r = deadline - time.monotonic()
                 if rem_r <= 0.0:
                     raise AdbTransportError(f"TspiCtrl request timed out after {timeout_sec}s")
@@ -494,8 +497,19 @@ class FastUiSession:
                 raise
             except AdbTransportError as exc:
                 self._stop_daemon_locked(graceful=False)
+                if written and not idempotent:
+                    raise AdbTransportError(
+                        f"Ambiguous TspiCtrl mutation outcome after command dispatch: {exc}",
+                        details={"stage": "tspi_ctrl_ambiguous_mutation"},
+                    ) from exc
                 low_err = str(exc).lower()
-                if not fresh_start and not restarted and "timed out" not in low_err and "max_bytes" not in low_err:
+                if (
+                    idempotent
+                    and not fresh_start
+                    and not restarted
+                    and "timed out" not in low_err
+                    and "max_bytes" not in low_err
+                ):
                     restarted = True
                     continue
                 raise
@@ -505,6 +519,11 @@ class FastUiSession:
 
             if mk is None:
                 self._stop_daemon_locked(graceful=False)
+                if not idempotent:
+                    raise AdbTransportError(
+                        "TspiCtrl stream reached EOF after mutating command was sent; outcome is ambiguous",
+                        details={"stage": "tspi_ctrl_ambiguous_mutation"},
+                    )
                 if not fresh_start and not restarted:
                     restarted = True
                     continue
@@ -515,6 +534,11 @@ class FastUiSession:
                     stream.wait_exit(timeout_sec=0.3)
                 finally:
                     self._stop_daemon_locked(graceful=False)
+                if not idempotent:
+                    raise AdbTransportError(
+                        "TspiCtrl reported an internal error after mutating command was sent; outcome is ambiguous",
+                        details={"stage": "tspi_ctrl_ambiguous_mutation"},
+                    )
                 return None
 
             self._schedule_idle_timer_locked()
@@ -534,6 +558,7 @@ class FastUiSession:
         *,
         duration_ms: int = 0,
         timeout_sec: float = 5.0,
+        auto_start: bool = True,
         cancel_token: CancelLike | None = None,
     ) -> bool:
         """Inject touch tap or long-press via in-process `UiAutomation.injectInputEvent` (<25 ms)."""
@@ -548,6 +573,8 @@ class FastUiSession:
                 ("TSPI_OK_",),
                 timeout_sec=max(timeout_sec, dur / 1000.0 + 3.0),
                 cancel_token=cancel_token,
+                auto_start=auto_start,
+                idempotent=False,
             )
             if res is None:
                 return False
@@ -568,6 +595,7 @@ class FastUiSession:
         steps: int | None = None,
         hold_ms: int = 0,
         timeout_sec: float = 8.0,
+        auto_start: bool = True,
         cancel_token: CancelLike | None = None,
     ) -> bool:
         """Inject smooth interpolated swipe or drag-and-drop via `UiAutomation.injectInputEvent`."""
@@ -584,6 +612,8 @@ class FastUiSession:
                 ("TSPI_OK_",),
                 timeout_sec=max(timeout_sec, (dur + hold) / 1000.0 + 3.0),
                 cancel_token=cancel_token,
+                auto_start=auto_start,
+                idempotent=False,
             )
             if res is None:
                 return False
@@ -600,6 +630,7 @@ class FastUiSession:
         meta_state: int = 0,
         long_press_ms: int = 0,
         timeout_sec: float = 5.0,
+        auto_start: bool = True,
         cancel_token: CancelLike | None = None,
     ) -> bool:
         """Inject KeyEvent via in-process `UiAutomation.injectInputEvent` (<25 ms)."""
@@ -614,6 +645,8 @@ class FastUiSession:
                 ("TSPI_OK_",),
                 timeout_sec=max(timeout_sec, lp / 1000.0 + 3.0),
                 cancel_token=cancel_token,
+                auto_start=auto_start,
+                idempotent=False,
             )
             if res is None:
                 return False
@@ -679,6 +712,7 @@ class FastUiSession:
         text: str,
         *,
         timeout_sec: float = 4.0,
+        auto_start: bool = True,
         cancel_token: CancelLike | None = None,
     ) -> tuple[bool, str] | None:
         """Set focused EditText directly via `ACTION_SET_TEXT` + live readback (~25 ms, zero clipboard)."""
@@ -695,6 +729,8 @@ class FastUiSession:
                 ("TSPI_TEXT_", "TSPI_NULL_"),
                 timeout_sec=timeout_sec,
                 cancel_token=cancel_token,
+                auto_start=auto_start,
+                idempotent=False,
             )
             if res is None:
                 return None
@@ -746,6 +782,7 @@ class FastUiSession:
                 if len(parts) == 3 and parts[2].strip():
                     age = int(parts[0]) if parts[0].lstrip("-").isdigit() else 0
                     toasts.append({"age_ms": age, "package": parts[1].strip(), "text": parts[2].strip()[:180]})
+            toasts.sort(key=lambda t: t["age_ms"], reverse=True)
             return quiet_ms, seq, toasts
 
     def wait_quiet(
