@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from _test_fakes import make_state_output
 from tspi_phone.cli import build_parser, main as cli_main
 from tspi_phone.config import PhoneConfig, ScreenshotConfig, UiBudgetConfig
 from tspi_phone.controller import PhoneController
@@ -102,12 +103,8 @@ def test_fastpath_spoken_normalization_short_video_and_anti_greedy(tmp_path: Pat
         def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
             self.cmds.append(shell_cmd)
             if "===WM===" in shell_cmd:
-                fl = "fl=SECURE" if self.secure else "fl=HARDWARE_ACCELERATED"
                 return ShellResult(
-                    f"===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
-                    f"===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{{1 u0 com.ss.android.ugc.aweme/.Main}}\n"
-                    f"===WIN===\n  Window #1 Window{{1 u0 com.ss.android.ugc.aweme/Main}}:\n    {fl}\n    isOnScreen=true\n"
-                    f"  mCurrentFocus=Window{{1 u0 com.ss.android.ugc.aweme/Main}}\n===END===\n",
+                    make_state_output(pkg="com.ss.android.ugc.aweme", act=".Main", win="com.ss.android.ugc.aweme/Main", flag_secure=self.secure),
                     "",
                     0,
                     2.0,
@@ -403,9 +400,7 @@ def test_transport_clean_eof_cancellation_cli_flags_and_launch_security_error(
         def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
             if "===WM===" in shell_cmd:
                 return ShellResult(
-                    "===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
-                    "===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{1 u0 com.android.launcher/.Launcher}\n"
-                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.android.launcher/Launcher}\n===END===\n",
+                    make_state_output(pkg="com.android.launcher", act=".Launcher", win="com.android.launcher/Launcher"),
                     "",
                     0,
                     1.0,
@@ -658,9 +653,7 @@ def test_r2_fixes_exact_folded_match_interrupt_join_ascii_qmark_and_desc_rid(
         def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
             if "===WM===" in shell_cmd:
                 return ShellResult(
-                    "===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
-                    "===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{1 u0 com.demo/.Main}\n"
-                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.demo/Main}\n===END===\n",
+                    make_state_output(pkg="com.demo", act=".Main", win="com.demo/Main"),
                     "",
                     0,
                     1.0,

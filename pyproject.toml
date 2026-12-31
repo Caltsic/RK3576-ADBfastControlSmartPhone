@@ -29,3 +29,4 @@ tspi_phone = ["native/*.c"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src", "tests"]
