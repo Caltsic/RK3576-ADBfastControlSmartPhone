@@ -5,10 +5,8 @@ from __future__ import annotations
 import io
 import json
 import os
-import random
 import time
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -21,11 +19,10 @@ from tspi_phone.mcp_server import MCPPhoneSession, handle_jsonrpc_message
 from tspi_phone.screenshot import _validate_roi_box, encode_inline_jpeg, finalize_screenshot
 from tspi_phone.state import ScreenState
 from tspi_phone.system_ops import open_setting, parse_ime_state_output
-from tspi_phone.transport import AdbTransport, ShellResult
 from tspi_phone.ui_tree import CRITICAL_MODAL_KEYWORDS, compute_ui_diff, dump_ui_tree
 
 
-from conftest import (
+from _test_fakes import (
     ScriptedPhoneTransport as _MockTr,
     make_noisy_png as _noisy_png,
     make_scripted_controller as _ctrl,

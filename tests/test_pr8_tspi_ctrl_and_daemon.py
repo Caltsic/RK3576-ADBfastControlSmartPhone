@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import base64
 import importlib
 import io
-import socket
 import struct
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -28,7 +25,7 @@ from tspi_phone.fastui_dex import DEX_MAGIC_035, ENDIAN_CONSTANT, FastUiSession,
 from tspi_phone.guard import ActionGuard
 from tspi_phone.input_engine import keycode_to_int
 from tspi_phone.mcp_server import SERVER_INFO
-from tspi_phone.transport import AdbTransport, ShellResult
+from tspi_phone.transport import ShellResult
 from tspi_phone.ui_tree import _parse_uiautomator_xml_full
 
 try:
@@ -37,11 +34,9 @@ except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
 
-from conftest import (
+from _test_fakes import (
     FakeTspiCtrlV2Server as _FakeTspiCtrlV2Server,
     V2MockTransport as _V2MockTransport,
-    make_jpeg_bytes as _make_jpeg_bytes,
-    v2_pkt as _v2_pkt,
 )
 
 

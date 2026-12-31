@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from PIL import Image
 
 from tspi_phone.config import GuardConfig, PhoneConfig, ScreenshotConfig, UiBudgetConfig
 from tspi_phone.controller import PhoneController
@@ -40,7 +39,7 @@ from tspi_phone.transport import AdbTransport, ShellResult
 from tspi_phone.ui_tree import compute_ui_diff, dump_ui_tree
 
 
-from conftest import (
+from _test_fakes import (
     ScriptedPhoneTransport as _ScriptedTransport,
     make_scripted_controller as _make_ctrl,
     make_solid_png as _make_png,

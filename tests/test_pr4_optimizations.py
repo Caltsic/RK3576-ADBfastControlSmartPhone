@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import make_state_output
+from _test_fakes import make_state_output
 from tspi_phone.cli import build_parser, main as cli_main
 from tspi_phone.config import PhoneConfig, ScreenshotConfig, UiBudgetConfig
 from tspi_phone.controller import PhoneController
