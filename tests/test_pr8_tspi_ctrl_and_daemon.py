@@ -63,6 +63,7 @@ class _FakeTspiCtrlV2Server:
         self.set_text_readback_override: str | None = None
         self.set_text_null: bool = False
         self.dump_delay_sec: float = 0.0
+        self.wait_quiet_delay_sec: float = 0.0
         self.shot_null: bool = False
         self.drop_after_cmd: str | None = None
         self.err_after_cmd: str | None = None
@@ -182,6 +183,8 @@ class _FakeTspiCtrlV2Server:
                             time.sleep(self.dump_delay_sec)
                         conn.sendall(_v2_pkt(1, self.mw_xml.encode("utf-8") + b"\nTSPI_END_" + nonce + b"\n"))
                     elif cmd in ("TAP", "SWIPE", "KEY", "WAIT_QUIET"):
+                        if cmd == "WAIT_QUIET" and self.wait_quiet_delay_sec > 0.0:
+                            time.sleep(self.wait_quiet_delay_sec)
                         conn.sendall(_v2_pkt(1, b"TSPI_OK_" + nonce + b" 1\n"))
                     elif cmd == "SHOT":
                         if self.shot_null or Image is None:
@@ -899,13 +902,21 @@ def test_pr11_unfocused_input_fail_closed_global_search_flags_and_scroll_quiet_d
             res_targeted = phone.input_text("泰山派", desc="搜索框", clear_first=True)
             assert res_targeted["ok"] is True and res_targeted["strategy"] == "clipboard_paste"
 
-            # 2) open_global_search passes -f 0x10008000 to reset warm task focus on ColorOS
+            # 2) open_global_search passes -f 0x10008000 by default and honors clear_task=False
             phone.open_global_search()
             assert any("am start -W -f 0x10008000 -a android.search.action.GLOBAL_SEARCH" in c for c in tr.shell_cmds)
+            tr.shell_cmds.clear()
+            phone.open_global_search(clear_task=False)
+            assert any(c == "am start -W -a android.search.action.GLOBAL_SEARCH" for c in tr.shell_cmds)
 
-            # 3) scroll_find with warm WAIT_QUIET=1 performs only 1 UI dump per post-swipe page (no redundant double-dump)
+            # 3a) PhoneController._wait_ui_settled default poll_sec is aligned to 0.12 (not stale 0.18)
+            import inspect
+
+            assert inspect.signature(PhoneController._wait_ui_settled).parameters["poll_sec"].default == 0.12
+
+            # 3b) scroll_find with genuine WAIT_QUIET (>=60% quiet_ms) performs only 1 post-swipe UI dump
             fake.commands.clear()
-            page_state = {"swipes": 0}
+            fake.wait_quiet_delay_sec = 0.10
             orig_serve_xml = fake.mw_xml
             p0_xml = (
                 "<?xml version='1.0' encoding='UTF-8'?>"
@@ -919,7 +930,6 @@ def test_pr11_unfocused_input_fail_closed_global_search_flags_and_scroll_quiet_d
             orig_swipe = phone.swipe
 
             def _swipe_flip(*args: Any, **kwargs: Any) -> dict[str, Any]:
-                page_state["swipes"] += 1
                 fake.mw_xml = orig_serve_xml
                 return orig_swipe(*args, **kwargs)
 
@@ -932,8 +942,117 @@ def test_pr11_unfocused_input_fail_closed_global_search_flags_and_scroll_quiet_d
             # 1 initial dump + 1 post-swipe dump (NOT 1 initial + 2 post-swipe!)
             assert len(dump_cmds) == 2
 
+            # 3c) Instant WAIT_QUIET (<min_quiet_sec, e.g. stale stamp) MUST NOT skip 8px layout-match verification
+            fake.commands.clear()
+            fake.wait_quiet_delay_sec = 0.0
+            fake.mw_xml = p0_xml
+            sf_inst = phone.scroll_find(text="关于本机", max_swipes=3, settle_sec=0.3, tap_on_found=False)
+            assert sf_inst["found"] is True and sf_inst["swipes"] == 1
+            assert len([c for c in fake.commands if c.startswith("DUMP_")]) >= 3
+
             # 4) doctor() ext_sr uses word/path boundary so com.oplus.screenrecorder is excluded
             phone.doctor()
             assert any("(^|/|[[:space:]])[s]creenrecord($|[[:space:]])" in c for c in tr.shell_cmds)
+    finally:
+        fake.close()
+
+
+def test_pr11_r1_stale_guard_ordering_cached_focus_bypass_and_custom_focused_view(tmp_path: Path) -> None:
+    """[PR #11 R1] Pre-guard refresh blocks late password modal, prevents stale-focus bypass, and preserves custom focused Views."""
+    fake = _FakeTspiCtrlV2Server()
+    try:
+        benign_unfocused_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Home' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='设置' bounds='[80,400][520,620]' class='android.widget.TextView' clickable='true' />"
+            "<node text='相机' bounds='[560,400][1000,620]' class='android.widget.TextView' clickable='true' />"
+            "<node text='相册' bounds='[80,700][520,920]' class='android.widget.TextView' clickable='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        sparse_canvas_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='MiniApp' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='返回' bounds='[40,80][180,150]' class='android.widget.TextView' clickable='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        pwd_modal_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Pay' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' content-desc='支付密码' bounds='[100,400][900,520]' class='android.widget.EditText' clickable='true' focused='true' password='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        focused_edit_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Search' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' content-desc='搜索框' bounds='[100,150][900,260]' class='android.widget.EditText' clickable='true' focused='true' />"
+            "</hierarchy></window></display></displays>"
+        )
+        custom_focused_view_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<displays><display id='0'>"
+            "<window index='0' title='Web' bounds='[0,0][1080,2400]' active='true' focused='true' id='1' layer='1' type='TYPE_APPLICATION'>"
+            "<hierarchy rotation='0'>"
+            "<node text='' bounds='[100,200][900,320]' class='android.view.View' clickable='false' focused='true' />"
+            "<node text='网页标题' bounds='[100,80][600,140]' class='android.widget.TextView' />"
+            "</hierarchy></window></display></displays>"
+        )
+        tr = _V2MockTransport(fake.port)
+        cfg = PhoneConfig(
+            serial="3B157Q00CAX00000",
+            runtime_dir=str(tmp_path / "rt"),
+            cache_dir=str(tmp_path / "cache"),
+            ui=UiBudgetConfig(use_fastui=True, fastui_daemon=True),
+        )
+        with PhoneController(cfg, transport=tr) as phone:
+            # R1-1: Cached benign unfocused UI (>50ms old), then password modal pops -> MUST refresh BEFORE ActionGuard & block!
+            fake.mw_xml = benign_unfocused_xml
+            phone.observe(include_screenshot=False)
+            time.sleep(0.06)
+            fake.mw_xml = pwd_modal_xml
+            with pytest.raises(GuardBlockedError):
+                phone.input_text("123456", clear_first=False)
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+
+            # R1-2a: Cached focused EditText (both >50ms AND <50ms), then live foreground loses focus + TSPI_NULL_ -> MUST fail closed!
+            fake.mw_xml = focused_edit_xml
+            fake.set_text_null = True
+            phone.observe(include_screenshot=False, force_refresh=True)
+            fake.mw_xml = benign_unfocused_xml  # immediately lost focus (<50ms cache age!)
+            with pytest.raises(ElementNotFoundError) as exc_stale:
+                phone.input_text("漏网之鱼", clear_first=True)
+            assert exc_stale.value.details.get("stage") == "no_focused_input"
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
+
+            # R1-2b: Unlabeled custom android.view.View with focused='true' MUST survive ui_tree pruning AND not be falsely rejected!
+            fake.mw_xml = custom_focused_view_xml
+            fake.set_text_null = True
+            obs_custom = phone.observe(include_screenshot=False, force_refresh=True)
+            assert obs_custom.ui is not None and any(el.focused and not el.editable for el in obs_custom.ui.elements)
+            res_custom = phone.input_text("自定义输入", clear_first=True)
+            assert res_custom["ok"] is True and res_custom["strategy"] == "clipboard_paste"
+
+            # R1-2b (sparse): Canvas/MiniApp sparse tree MUST NOT be falsely rejected on TSPI_NULL_
+            fake.mw_xml = sparse_canvas_xml
+            obs_sparse = phone.observe(include_screenshot=False, force_refresh=True)
+            assert obs_sparse.ui is not None and obs_sparse.ui.is_sparse is True
+            res_sparse = phone.input_text("小程序输入", clear_first=True)
+            assert res_sparse["ok"] is True and res_sparse["strategy"] == "clipboard_paste"
+
+            # R1-1 (post-guard refresh): <50ms cached focus + TSPI_NULL_ refreshes into pwd_modal -> MUST re-run Guard & block!
+            fake.mw_xml = focused_edit_xml
+            phone.observe(include_screenshot=False, force_refresh=True)
+            fake.mw_xml = pwd_modal_xml
+            tr.shell_cmds.clear()
+            with pytest.raises(GuardBlockedError):
+                phone.input_text("654321", clear_first=True)
+            assert not any("service call clipboard" in c for c in tr.shell_cmds)
     finally:
         fake.close()

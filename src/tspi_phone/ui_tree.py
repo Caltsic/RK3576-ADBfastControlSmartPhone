@@ -952,12 +952,12 @@ def _parse_uiautomator_xml_full(
         cls = _short_class(cls_full)
         clickable, long_clickable, scrollable, checkable, checked, enabled, focused, password, editable = _node_flags(node)
 
-        interactive = clickable or long_clickable or editable or checkable or scrollable
+        interactive = clickable or long_clickable or editable or checkable or scrollable or focused
         has_label = bool(text or desc)
 
         if not interactive and not (cfg.include_non_interactive_text and has_label):
             return
-        if not has_label and not editable and not checkable and not res_id and cls in _GENERIC_CONTAINERS:
+        if not has_label and not editable and not checkable and not focused and not res_id and cls in _GENERIC_CONTAINERS:
             if not scrollable:
                 return
 

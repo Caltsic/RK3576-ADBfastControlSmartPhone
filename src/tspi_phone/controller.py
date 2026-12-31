@@ -1785,6 +1785,20 @@ class PhoneController:
                 )
 
             guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token, preserve_cache=(ref is not None))
+            # When typing into the focused field with IME hidden, stale cached UI (>50 ms old) can mask
+            # both asynchronous focus loss and newly popped sensitive/password dialogs; refresh BEFORE
+            # ActionGuard, password detection, and TOCTOU verification so all three evaluate live UI.
+            pre_guard_refreshed = False
+            if (
+                target_el is None
+                and bool(text)
+                and confirm_token is None
+                and not st.ime_visible
+                and guard_ui is not None
+                and (time.monotonic() - guard_ui.timestamp) > 0.05
+            ):
+                guard_ui = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
+                pre_guard_refreshed = True
             if ref is not None and target_el is not None:
                 self._verify_live_ref_target(ref, target_el, guard_ui)
             covering_els = (
@@ -1811,7 +1825,9 @@ class PhoneController:
                 st,
                 action_kind="input_text",
                 action_target=f"{target_summary}:len={len(text)}{submit_tag}",
-                check_needed=(confirm_token is not None or (time.monotonic() - st_ts) > 0.08),
+                check_needed=(
+                    confirm_token is not None or pre_guard_refreshed or (time.monotonic() - st_ts) > 0.08
+                ),
                 cancel_token=cancel_token,
             )
 
@@ -1889,37 +1905,51 @@ class PhoneController:
                     and not st.ime_visible
                     and not set_text_found_focus
                 ):
-                    has_editable_focus = guard_ui is not None and any(
-                        el.focused and el.editable for el in guard_ui.elements
-                    )
-                    if set_text_no_focus and not has_editable_focus:
+                    check_ui = guard_ui
+                    refreshed_after_guard = False
+                    # If live TspiCtrl findFocus returned TSPI_NULL_ contradicting guard_ui, re-dump live UI.
+                    if set_text_no_focus and (check_ui is None or any(el.focused for el in check_ui.elements)):
+                        check_ui = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
+                        refreshed_after_guard = True
+                    # Unified focus verification: respect text_omitted, is_sparse, and any focused node
+                    # (including custom Views / WebView inputs where editable may be False).
+                    if (
+                        check_ui is not None
+                        and not check_ui.text_omitted
+                        and not check_ui.is_sparse
+                        and bool(check_ui.elements)
+                        and not any(el.focused for el in check_ui.elements)
+                    ):
+                        reason = (
+                            "TspiCtrl findFocus returned null, ime_visible=False"
+                            if set_text_no_focus
+                            else "ime_visible=False and no focused UI element"
+                        )
                         raise ElementNotFoundError(
-                            "No focused input field detected (TspiCtrl findFocus returned null, ime_visible=False); "
+                            f"No focused input field detected ({reason}); "
                             "pass ref/locator_text/desc/res_id or tap an input box before calling input_text.",
                             details={"stage": "no_focused_input", "ime_visible": False},
                         )
-                    has_any_focus = guard_ui is not None and any(el.focused for el in guard_ui.elements)
-                    if (
-                        not has_any_focus
-                        and guard_ui is not None
-                        and not guard_ui.text_omitted
-                        and not guard_ui.is_sparse
-                        and bool(guard_ui.elements)
-                    ):
-                        check_ui = guard_ui
-                        if (time.monotonic() - guard_ui.timestamp) > 0.5:
-                            check_ui = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
-                        if (
-                            not check_ui.text_omitted
-                            and not check_ui.is_sparse
-                            and bool(check_ui.elements)
-                            and not any(el.focused for el in check_ui.elements)
-                        ):
-                            raise ElementNotFoundError(
-                                "No focused input field detected (ime_visible=False and no focused UI element); "
-                                "pass ref/locator_text/desc/res_id or tap an input box before calling input_text.",
-                                details={"stage": "no_focused_input", "ime_visible": False},
-                            )
+                    # If live UI was refreshed after ActionGuard and input will proceed, re-verify Guard & TOCTOU.
+                    if refreshed_after_guard and check_ui is not None:
+                        self.guard.check_or_raise(
+                            action_kind="input_text",
+                            action_target=f"{target_summary}:len={len(text)}{submit_tag}",
+                            state=st,
+                            target_element=target_el,
+                            covering_elements=covering_els,
+                            ui_snapshot=check_ui,
+                            submit=submit,
+                            binding_extra=f"sha256={text_hash}|clear={int(clear_first)}|submit={int(submit)}",
+                            confirm_token=confirm_token,
+                        )
+                        self._verify_toctou_window_locked(
+                            st,
+                            action_kind="input_text",
+                            action_target=f"{target_summary}:len={len(text)}{submit_tag}",
+                            check_needed=True,
+                            cancel_token=cancel_token,
+                        )
                 res = _input_text(
                     self.transport,
                     serial,
@@ -2227,6 +2257,7 @@ class PhoneController:
     def open_global_search(
         self,
         *,
+        clear_task: bool = True,
         observe_after: str = "none",
         settle_sec: float = 0.35,
         confirm_token: str | None = None,
@@ -2246,7 +2277,12 @@ class PhoneController:
                 confirm_token=confirm_token,
             )
             before_ui = guard_ui or self._ui_cache
-            res = _open_global_search(self.transport, serial, cancel_token=cancel_token)
+            res = _open_global_search(
+                self.transport,
+                serial,
+                clear_task=clear_task,
+                cancel_token=cancel_token,
+            )
             self.invalidate_ui_cache()
             return self._attach_post_observe_locked(
                 res,
@@ -2448,7 +2484,7 @@ class PhoneController:
         *,
         settle_sec: float,
         max_checks: int = 6,
-        poll_sec: float = 0.18,
+        poll_sec: float = 0.12,
         cancel_token: CancelLike | None = None,
     ) -> UiSnapshot:
         """Wait until consecutive UI dumps have identical 8px-quantized layout (eliminates 120Hz fling drift, H2)."""

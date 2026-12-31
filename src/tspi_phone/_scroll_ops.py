@@ -32,19 +32,25 @@ def wait_ui_settled(
     cancel_token: CancelLike | None = None,
 ) -> UiSnapshot:
     """Wait until UI stops mutating (event quiescence or 8px-quantized layout match, eliminating 120Hz fling drift)."""
-    quiet_ok = False
+    quiet_verified = False
     if settle_sec > 0.0:
+        quiet_ms = max(120, min(220, int(settle_sec * 500)))
+        timeout_ms = max(250, min(650, int(settle_sec * 2000)))
         t_q = time.monotonic()
         quiet_ok = ctrl._wait_event_quiet_best_effort(
-            quiet_ms=max(120, min(220, int(settle_sec * 500))),
-            timeout_ms=max(250, min(650, int(settle_sec * 2000))),
+            quiet_ms=quiet_ms,
+            timeout_ms=timeout_ms,
             cancel_token=cancel_token,
         )
-        # If TspiCtrl daemon was unavailable (returned immediately), allow brief fling startup before first dump
-        if not quiet_ok and (time.monotonic() - t_q) < 0.05:
+        elapsed_q = time.monotonic() - t_q
+        # Require a genuine quiet window (>= max(50 ms, 60% of quiet_ms)) before trusting quiet_ok;
+        # guards against instant returns when swipe fell back outside TspiCtrl (no recordAction stamp).
+        min_quiet_sec = max(0.05, (quiet_ms / 1000.0) * 0.6)
+        quiet_verified = quiet_ok and elapsed_q >= min_quiet_sec
+        if not quiet_verified and elapsed_q < 0.05:
             cancellable_sleep(cancel_token, min(settle_sec, 0.15))
     prev = ctrl.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
-    if settle_sec <= 0.0 or prev.text_omitted or quiet_ok:
+    if settle_sec <= 0.0 or prev.text_omitted or quiet_verified:
         return prev
     prev_sig = ui_layout_signature(prev)
     for _ in range(max_checks):
