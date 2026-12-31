@@ -102,53 +102,26 @@ class _CtrlSym:
     f_idx: dict[FieldKey, int]
     m_idx: dict[MethodKey, int]
 
-    # Classes & types
+    # Classes & types referenced directly by bytecode emitters / ClassDefSpec
     cls_self: str
     cls_evt: str
     cls_obj: str
     cls_str: str
     cls_str_arr: str
-    cls_byte_arr: str
     cls_long_arr: str
-    cls_cs: str
     cls_sb: str
-    cls_int: str
-    cls_thr: str
-    cls_sys: str
-    cls_thread: str
     cls_file: str
-    cls_is: str
-    cls_os: str
     cls_baos: str
-    cls_reader: str
     cls_isr: str
     cls_br: str
-    cls_ps: str
     cls_list: str
-    cls_proc: str
-    cls_clock: str
     cls_ht: str
-    cls_looper: str
     cls_bundle: str
-    cls_b64: str
-    cls_sa: str
     cls_ua: str
     cls_ua_conn: str
-    cls_iua_conn: str
     cls_ua_listener: str
-    cls_asi: str
-    cls_ae: str
-    cls_ar: str
-    cls_ani: str
-    cls_ie: str
-    cls_me: str
     cls_ke: str
-    cls_dmg: str
-    cls_disp: str
     cls_pt: str
-    cls_bmp: str
-    cls_fmt: str
-    cls_dumper: str
 
     # External fields
     f_sys_in: FieldKey
@@ -482,47 +455,20 @@ def _build_symbol_pool() -> _CtrlSym:
         cls_obj=cls_obj,
         cls_str=cls_str,
         cls_str_arr=cls_str_arr,
-        cls_byte_arr=cls_byte_arr,
         cls_long_arr=cls_long_arr,
-        cls_cs=cls_cs,
         cls_sb=cls_sb,
-        cls_int=cls_int,
-        cls_thr=cls_thr,
-        cls_sys=cls_sys,
-        cls_thread=cls_thread,
         cls_file=cls_file,
-        cls_is=cls_is,
-        cls_os=cls_os,
         cls_baos=cls_baos,
-        cls_reader=cls_reader,
         cls_isr=cls_isr,
         cls_br=cls_br,
-        cls_ps=cls_ps,
         cls_list=cls_list,
-        cls_proc=cls_proc,
-        cls_clock=cls_clock,
         cls_ht=cls_ht,
-        cls_looper=cls_looper,
         cls_bundle=cls_bundle,
-        cls_b64=cls_b64,
-        cls_sa=cls_sa,
         cls_ua=cls_ua,
         cls_ua_conn=cls_ua_conn,
-        cls_iua_conn=cls_iua_conn,
         cls_ua_listener=cls_ua_listener,
-        cls_asi=cls_asi,
-        cls_ae=cls_ae,
-        cls_ar=cls_ar,
-        cls_ani=cls_ani,
-        cls_ie=cls_ie,
-        cls_me=cls_me,
         cls_ke=cls_ke,
-        cls_dmg=cls_dmg,
-        cls_disp=cls_disp,
         cls_pt=cls_pt,
-        cls_bmp=cls_bmp,
-        cls_fmt=cls_fmt,
-        cls_dumper=cls_dumper,
         f_sys_in=f_sys_in,
         f_sys_out=f_sys_out,
         f_sys_err=f_sys_err,

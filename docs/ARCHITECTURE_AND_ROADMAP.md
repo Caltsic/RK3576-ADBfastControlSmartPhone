@@ -5,7 +5,7 @@
 > **Scope Freeze & Repository Boundary Notice (Effective post-PR #8 / `main @ 1c1348a`)**:
 > 1. **`RK3576-ADBfastControlSmartPhone` (`src/tspi_phone/`) is strictly locked as the Stage-1 low-level smartphone control engine** (transport, perception/action primitives, safety guardrails, CLI, and MCP). Horizontal feature additions are frozen pending real end-to-end evaluation from Stage-2.
 > 2. **Upper-layer Phase 3 (Agent runtime, KV-cache/memory, skill compilation, Live Voice orchestration) belongs exclusively to `liveFullDuplexRK3576drivePhone` (or a dedicated Agent repo)** and **Phase 4 (RK3576 NPU vision / `scrcpy` / `imx415-cam` sidecar) belongs to independent optional plugin repos** — **NEVER merge either into `src/tspi_phone/`**.
-> 3. **Hand-assembled Dalvik bytecode freeze**: `_tspi_ctrl_builder.py` / `_dex_asm.py` (`10,940 B` DEX) are frozen against adding new commands via hand-assembled bytecode (bug/security fixes only; future feature evolution must move to readable Java source + reproducible builds).
+> 3. **Hand-assembled Dalvik bytecode freeze**: `_tspi_ctrl_builder.py`, `_tspi_ctrl_ops.py`, `_tspi_ctrl_protocol.py`, and `_dex_asm.py` (`10,940 B` DEX) are frozen against adding new commands via hand-assembled bytecode (bug/security fixes only; future feature evolution must move to readable Java source [`docs/TspiCtrl.java`](TspiCtrl.java) + reproducible builds).
 
 ---
 
@@ -94,7 +94,7 @@ All `tspi_phone` PRs branch from `main`, run full unit tests + non-root `lckfb` 
   - PR #7 closed 12+ real-device `RMX5090` findings (lock-free `SIGTERM` unwinding, nonce-scoped PGID wrapper reaping, 25+ real Android 16 / ColorOS 16 financial/FIDO/credential packages, focused overlay window blocking, `open_setting("settings")` `-f 0x10008000` cross-package reset).
 
 ### Phase 2 — PR #8: Unified Burst Control Daemon (`TspiCtrl v2`) & Multi-Window Z-Order (Completed — `main @ 1c1348a`)
-- **Zero-Dependency Pure-Python Multi-Class DEX 035 (`_dex_asm.py` + `_tspi_ctrl_builder.py` + `fastui_dex.py`, `10,940 bytes`, `dexdump -c` `rc=0`, zero JDK/`d8`/APK — now frozen against new hand-assembled commands)**:
+- **Zero-Dependency Pure-Python Multi-Class DEX 035 (`_dex_asm.py` + `_tspi_ctrl_builder.py` / `_tspi_ctrl_ops.py` / `_tspi_ctrl_protocol.py` + `fastui_dex.py`, `10,940 bytes`, `dexdump -c` `rc=0`, zero JDK/`d8`/APK — now frozen against new hand-assembled commands)**:
   - Connects `UiAutomation.connect(FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)` so user accessibility services are never killed, and negotiates `"v2"` capability on `TSPI_READY_<nonce> <pid> v2`.
   - **Multi-window `getWindowsOnAllDisplays()` (`DUMP_W_C`/`DUMP_W_U`) + Z-order occlusion filtering (`ui_tree.py`)**: captures dialogs, overlays, and IME with `layer` ordering, drops occluded lower-layer elements behind active modals/IMEs, filters inactive system bars/edge handles, while preserving Pre-Prune Security Scan across ALL windows.
   - **In-process warm input injection (`TAP`, `SWIPE`, `KEY`)** via `UiAutomation.injectInputEvent` (`16–32 ms` warm; cold single-shot actions such as `key("home")` bypass cold ART boot at `~227 ms`), with fail-closed `tspi_ctrl_ambiguous_mutation` handling on post-write transport faults.

@@ -32,21 +32,28 @@
  *   2. Hidden AOSP framework APIs: `TspiFastUi` binds four `@hide`/`@SystemApi`
  *      classes absent from public `android.jar` (`UiAutomationConnection`,
  *      `IUiAutomationConnection`, `DisplayManagerGlobal`, and
- *      `com.android.uiautomator.core.AccessibilityNodeInfoDumper`), which would
- *      require maintaining compile-only framework stubs for `javac`.
+ *      `com.android.uiautomator.core.AccessibilityNodeInfoDumper`) plus four
+ *      `@hide` members on `android.app.UiAutomation` (`UiAutomation(Looper,
+ *      IUiAutomationConnection)`, `connect()`, `connect(int)`, `disconnect()`),
+ *      requiring compile-only framework stubs ahead of `android.jar` for `javac`.
  *   3. Zero opaque binary blobs in git, deterministic SHA-256 verification in
  *      unit tests, and complete coverage of all 12 Stage-1 commands.
  *
  * Migration trigger & reproducible `javac` + `d8` blueprint (per `AGENTS.md` Rule 7):
- *   - `_tspi_ctrl_builder.py` / `_dex_asm.py` are FROZEN against new hand-assembled
- *     commands (bug/security fixes only).
+ *   - `_tspi_ctrl_builder.py`, `_tspi_ctrl_ops.py`, `_tspi_ctrl_protocol.py`,
+ *     and `_dex_asm.py` are FROZEN against new hand-assembled commands
+ *     (bug/security fixes only).
  *   - If Stage-2 (`liveFullDuplexRK3576drivePhone`) or Android 17+ ever requires
  *     expanding the on-phone companion protocol, migrate to compiling this Java
  *     source via a reproducible build pipeline:
- *       1. Place compile-only stub signatures for the 4 hidden classes in a
- *          dedicated `stubs/` directory (never shipped in the DEX).
+ *       1. Compile minimal compile-only stubs (never shipped in the DEX) into
+ *          `build/stubs` covering the 4 hidden classes above plus a shadowing
+ *          `android.app.UiAutomation` stub exposing its 4 `@hide` members
+ *          alongside the public methods used below.
  *       2. `cp docs/TspiCtrl.java build/TspiFastUi.java`
- *       3. `javac --release 11 -cp android.jar:build/stubs -d build/classes build/TspiFastUi.java`
+ *       3. `javac --release 11 -Xlint:all -cp build/stubs:android.jar -d build/classes build/TspiFastUi.java`
+ *          (put `build/stubs` BEFORE API 30+ `android.jar` so hidden `UiAutomation`
+ *          members shadow public `android.jar`; use `;` instead of `:` on Windows).
  *       4. `d8 --min-api 28 --release --output build/dex build/classes/TspiFastUi*.class`
  *       5. Verify `dexdump -c build/dex/classes.dex` (`rc=0`) and pin its SHA-256
  *          in a reproducible build test.
@@ -70,6 +77,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import com.android.uiautomator.core.AccessibilityNodeInfoDumper;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -284,9 +292,9 @@ public final class TspiFastUi {
         setCompressed(ua, compressed);
         if (allWindows) {
             try {
-                SparseArray<?> wins = ua.getWindowsOnAllDisplays();
+                SparseArray<List<AccessibilityWindowInfo>> wins = ua.getWindowsOnAllDisplays();
                 if (wins != null && wins.size() > 0) {
-                    List<?> display0 = (List<?>) wins.get(0);
+                    List<AccessibilityWindowInfo> display0 = wins.get(0);
                     if (display0 != null && display0.size() > 0) {
                         AccessibilityNodeInfoDumper.dumpWindowsToFile(
                                 wins, outFile, DisplayManagerGlobal.getInstance());
