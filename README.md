@@ -12,18 +12,19 @@
    - 内置直连 ADB Server TCP 协议客户端（`127.0.0.1:5037`）与跨进程每设备 `flock`，杜绝多 Agent 并发打架与僵尸进程。
 2. **极速截屏与低上下文感知（实测提速 ~9x）**
    - **端侧 C 盒式滤波下采样器（`fastcap.c`）**：纯源码（~140 行 C，无第三方库），在 RK3576 上按需调用预装 `gcc -O3 -static` 编译为 arm64 静态二进制，流式接收 `screencap` 原始 RGBA 并实时完成抗锯齿盒式缩放后再经 USB 2.0 回传，结束立即删除手机端临时文件（零残留）；在不支持或无 `gcc` 环境自动回退至直连 Socket 原始 RGBA `exec:screencap`。
-   - **零空闲等待控件树引擎（`fastui` 突发常驻循环 + 三级级联 + 显式降级元数据）**：
-     1. **Tier 1 — `fastui`（默认，零 APK、突发会话自动退出）**：由纯 Python（`fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖）按需生成的 ~3.1 KiB 只读 DEX，复用 Android 系统内置 `UiAutomationShellWrapper` + `AccessibilityNodeInfoDumper` 直出 `<hierarchy>` 至 `/proc/self/fd/1`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（彻底根治抖音/B站/淘宝/地图/全局搜索等持续动效页卡死 10 秒并报 `ERROR: could not get idle state.`）。默认开启短生命周期突发常驻模式（`fastui_daemon=True`，空闲 `8.0 s` 自动发送 `QUIT` 并执行 `wrapper.disconnect()` + `System.exit(0)`，断流/崩溃由 stdin EOF `< 1.1 s` 自动退出，支持 `fastui_daemon=False` 一键回退单次模式），热态单次控件树压至 **~83–127 ms**（较 PR #3 单次模式提速 **10–15x**，较原生 `uiautomator` 提速 **20–28x**），退出会话无条件清理进程、临时 DEX 及 `oat` 侧车文件（零残留）；
+   - **零空闲等待控件树与统一突发引擎（`TspiCtrl v2` + 多窗口 Z 序 + 三级级联 + 显式降级元数据）**：
+     1. **Tier 1 — `TspiCtrl v2` / `fastui`（默认，零 APK、突发会话自动退出）**：由纯 Python（`_dex_asm.py` + `_tspi_ctrl_builder.py` + `fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖；当前手写字节码已按 `AGENTS.md` 红线冻结新增指令）按需生成的 `10,940 B` 只读 DEX，以 `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` 复用系统 `UiAutomation`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（根治抖音/B站/淘宝/地图/全局搜索等动效页卡死 10 秒）。支持多窗口 `getWindowsOnAllDisplays()` + Z 序遮挡过滤、进程内热态触控/按键（`16–32 ms`）、手机端 Skia JPEG 截屏（`~74–85 ms`）、5 s Toast 环形缓冲与事件驱动 `WAIT_QUIET`，空闲或退出时无条件清理进程、临时 DEX 及 `oat` 侧车文件（零残留），并支持 `fastui_daemon=False` 回退单次模式；
      2. **Tier 2 — 原生 `uiautomator dump --compressed /dev/tty`**：当系统签名或隐藏 API 变更导致 `fastui` 不可用时自动无缝回退；
      3. **Tier 3 — `dumpsys` 轻量视图回退（`mode="auto"`）**：仅当完整无障碍采集失败时回退，并在结果中**显式标注 `source="dumpsys"`、`degraded_from="full"`、`degraded_reason` 与 `text_omitted=true`**，防止 Agent 误把结构性缺文本的视图当作真实文本为空。
-   - **低上下文预算、语义折叠与可选 Set-of-Mark（`annotate_som=True`）**：递归将无交互子文本无损折叠进可点击父容器（保留可交互/密码子节点、`exact=True` 分段精确匹配与 `ActionGuard` 关键词）、省去 JSON 冗余 `center` 像素，压缩 ~35–50% 上下文 token；支持在 `observe()` 中并行拉取 `state` + 突发 `fastui` + `fastcap`（热态全量感知 **`~310–370 ms`**，纯状态+控件树 **`~188 ms`**），并可选单遍绘制 `#ref` SoM 视觉标号（严格 `<= 96 KiB`）。
+   - **低上下文预算、语义折叠、高杠杆原语与可选 Set-of-Mark（`annotate_som=True`）**：递归将无交互子文本无损折叠进可点击父容器，按顶/底操作区保护节点预算并附带 `ui_epoch` 防陈旧点击（`StaleElementError`）；提供原子 `Act-and-Diff`（`observe_after="diff"`）、受控 2–5 步微计划（`phone_plan`）、板端本地滚动查找/分页聚合（`phone_scroll_find` / `phone_collect_list`）及原生分辨率 ROI 裁剪放大（`phone_observe_roi`，严格 `<= 96 KiB`）。
 3. **免 APK 中文输入多策略级联**
    - 针对 Android 16 原生 `input text "中文"` 直接触发 `NullPointerException` 崩溃的问题，内置多级无痛策略：
-     1. 检测到 `ADBKeyboard` 时优先使用 `ADB_INPUT_B64` 广播；
-     2. **原生零 APK 方案**：通过实测验证的 Android 14–16 规范 `IClipboard.setPrimaryClip` UTF-8 (`string8`) Parcel 写入剪贴板（`~80 ms`）+ `KEYCODE_PASTE (279)`，无需安装第三方 APK 或切换输入法，并自动检测锁屏状态；
-     3. 纯安全 ASCII 短串直通 `input text` 快速路径。
-4. **支付与敏感页面强制人工确认护栏（`ActionGuard`）**
-   - 所有变更动作执行前自动检测前台包名/Activity（支付宝/微信支付/云闪付/银行钱包/系统密码与生物识别/权限授权/安装卸载/恢复出厂）、聚焦窗口 `FLAG_SECURE`（`fl=... SECURE`）及敏感控件文案（确认支付、立即支付、转账、密码、卸载、恢复出厂等）。
+     1. **热态零剪贴板直写（`TspiCtrl v2` `ACTION_SET_TEXT`）**：对非密码、非 `FLAG_SECURE` 聚焦输入框直接写入中文/Emoji 并回读自校验（实测 **`8–33 ms`**，完全不触碰系统剪贴板），回读不符自动回退清理重填；
+     2. 检测到 `ADBKeyboard` 时优先使用 `ADB_INPUT_B64` 广播；
+     3. **原生零 APK 剪贴板方案**：通过实测验证的 Android 14–16 规范 `IClipboard.setPrimaryClip` UTF-8 (`string8`) Parcel 写入剪贴板（`~80 ms`）+ `KEYCODE_PASTE (279)`（含剪贴板原样恢复），无需安装第三方 APK 或切换输入法，并自动检测锁屏状态；
+     4. 纯安全 ASCII 短串直通 `input text` 快速路径。
+4. **支付与敏感页面强制人工确认护栏（`ActionGuard` + TOCTOU 复验）**
+   - 结合**跨窗口预裁剪全树安全扫描**与**两级动作作用域护栏**（Tier-A 全屏锁定 / Tier-B 提交确认门禁），覆盖支付宝/微信支付/云闪付/银行与券商/FIDO2 凭据/权限授权/安装卸载/恢复出厂、聚焦与悬浮窗口 `FLAG_SECURE` 及敏感控件文案，并在派发前执行 **TOCTOU 窗口指纹复验**。
    - 命中风险时强制拦截并抛出 `GuardBlockedError`（`code="confirmation_required"`，详情位于 `exc.confirmation` / `exc.details`，CLI/MCP 统一通过 `exc.to_response_dict()` 返回含 **单次有效、60s 过期、绑定动作与页面指纹的 `confirm_token`** 的结构化拦截结果）；安全只读查询与逃生键（`back` / `home` / `sleep`）永不阻塞。
 5. **第二阶段全双工 Live 语音就绪接口（核心与上层严格解耦）**
    - `TaskController` + `CancellationToken`：支持语音打断（barge-in）瞬间抢占当前任务，立即中断在途 ADB Socket/子进程并安全退出，并通过无依赖 `TaskEvent` 回调向外广播状态。
@@ -37,12 +38,12 @@
 
 | 能力项 | 实测基线 | 本引擎方案 | 实测表现 |
 | :--- | :--- | :--- | :--- |
-| 亮屏彩色截图 + 缩略 JPEG | `screencap -p` + PIL：`3003 ms`（4.56 MB PNG） | 端侧 `fastcap` 盒式下采样 + RK3576 JPEG | **301–416 ms（MCP 热会话）/ 470–571 ms（冷启动含推送清理）**，提速 **6.4–10x**，体积 `<= 96 KiB` |
+| 亮屏彩色截图 + 缩略 JPEG | `screencap -p` + PIL：`3003 ms`（4.56 MB PNG） | 热态 `TspiCtrl v2` 手机端 Skia JPEG / 回退 `fastcap` 盒式下采样 | **`74–85 ms`（热态 Skia JPEG，`43 KiB`）** / `301–416 ms`（`fastcap` 热态），体积 `<= 96 KiB` |
 | 无 C 工具回退截图 | `screencap -p` + PIL：`3003 ms` | 直连 Socket 原始 RGBA `exec:screencap` | **1079 ms** 端到端 JPEG（提速 **2.8x**） |
 | 设备/窗口/锁屏/`FLAG_SECURE` 状态 | 多次 `adb shell` 子进程 | 单次直连 Socket `shell,v2` 合并查询 | **~176–215 ms** |
-| 一站式低上下文感知（`observe` 含截屏 + 控件树） | 串行 `state + fastui + fastcap`：`~1885 ms` | 并发多 Socket `state` + 突发常驻 `fastui --daemon` + `fastcap` + 语义折叠 + 可选 `annotate_som` | 桌面热均值 **`341 ms`（普通）/ `370 ms`（SoM）**（提速 **5.5x**），纯 UI `observe` **`188 ms`**（提速 **10x**）；单次 `fastui` 控件树热均值 **`83–127 ms`**（`oneshot` 模式亦因 `System.exit(0)` 降至 **`403–469 ms`**） |
-| 触控注入权限状态 | ColorOS「禁止权限监控」校验 | `INJECT_EVENTS` 非破坏性自检 | `RMX5090` 已验证派发至 `InputDispatcher`（**38 ms**） |
-| 中文与 Emoji 输入（零第三方 APK） | `input text "你好"` 触发 Android 16 NPE 崩溃 | `ADBKeyboard` → Android 14–16 `IClipboard` UTF-8 双向读写 + `PASTE` + 剪贴板恢复 | **295 ms** 实机上屏（含剪贴板原样恢复），免装 APK |
+| 一站式低上下文感知（`observe` 含截屏 + 控件树） | 串行 `state + fastui + fastcap`：`~1885 ms` | 并发多 Socket `state` + `TspiCtrl v2` 多窗口 `DUMP_W_C` + Skia JPEG + 语义折叠 | 全量热态 **`278–315 ms`**（提速 **6×**），纯 UI `observe` **`188–201 ms`**；单次 `DUMP_W_C` **`~64–127 ms`** |
+| 触控与按键注入 | `adb shell input`（`~230–350 ms`） | 热态 `TspiCtrl v2` 进程内 `injectInputEvent` / 冷态直通 `input` | 热态 `tap`/`key` **`16–32 ms`**（提速 **10×**）；冷态 `key("home")` **`227 ms`**（避免 880 ms ART 冷启） |
+| 中文与 Emoji 输入（零第三方 APK） | `input text "你好"` 触发 Android 16 NPE 崩溃 | 热态自校验零剪贴板 `ACTION_SET_TEXT` → `ADBKeyboard` → Android 14–16 `IClipboard` 粘贴并恢复 | 热态直写 **`8–33 ms`**（零剪贴板扰动）；剪贴板回退 **`295 ms`**（含原样恢复），免装 APK |
 | 系统快捷操作（直达设置 / 全局搜索） | 人工翻页截图寻找 | `open_setting` / `open_global_search` / L0 `fastpath` | 蓝牙设置直达 **255 ms** / 全局搜索直达 **122 ms** |
 
 ### 板端 Agent 多推理等级评测（Gemini 4 Helium + `tspi_phone` MCP）
@@ -54,7 +55,7 @@
 - **Stage-2 实机剖析结论**：`T1` 18.61 s 中 `tspi_phone` 真机操控仅 **`0.61 s (3.3%)`**，冷 CLI 启停与懒加载 Schema 占 `11.28 s (60.6%)`，配合常驻进程 + 直连 API 与 `< 2 ms` 实机打断抢占可压缩至 `~7.3 s`（L0 快通道 `~0.6 s`）；
 - 完整实测数据、分任务拆解与可复现脚本见 [docs/BENCHMARK_HELIUM.md](docs/BENCHMARK_HELIUM.md) 与 [scripts/benchmark_helium.py](scripts/benchmark_helium.py)。
 - 阶段一当前进展、真实发现、架构取舍与后续打磨路线见 [docs/DEVELOPMENT_STATUS.md](docs/DEVELOPMENT_STATUS.md)。
-- 面向复杂长程任务的五层架构设计与四阶段演进路线（PR #6–#9）见 [docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md)。
+- 跨仓五层架构、Stage-1 仓库边界红线与演进记录见 [docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md)。
 
 ---
 
@@ -151,11 +152,12 @@ with PhoneController(PhoneConfig()) as phone:
 
 ---
 
-## 开发与严苛审阅规范
+## 仓库边界与严苛审阅规范
 
-本项目严格遵循 [AGENTS.md](AGENTS.md) 中的开发与审阅流程：
-- 初版基线位于 `main`；后续超过几十行的改动一律新建分支并提 PR；
-- 每个 PR 必须拉起**全新独立 Gemini 4 Neon 线程**（仅给简明低偏置上下文）进行对抗式审计，全部修复复验通过后由审阅方 **Squash 合并并关闭**。
+- **仓库边界（Stage-1 引擎冻结）**：本仓库（`src/tspi_phone/`）严格定位为 **Stage-1 底层手机操控引擎**（ADB 传输、感知/执行原语、安全护栏、CLI 与 MCP），当前暂停横向功能扩张，优先由上游 Stage-2 全双工语音仓（`liveFullDuplexRK3576drivePhone`）以进程内 `PhoneController` 实机消化现有能力；上层 Agent 运行时与可选 RK3576 NPU/视觉 Sidecar 均独立分仓，**绝不合入 `src/tspi_phone/`**。（注：PR #8 引入的实验性跨进程 `PhoneDaemon` / `tspi-phone daemon` 因 Stage-2 采用进程内复用且存在单线程阻塞急停倒退，已计划于收敛 PR #10 精简剥离，不建议外部依赖。）
+- **开发与双线程对抗审阅规范**：严格遵循 [AGENTS.md](AGENTS.md) 中的开发与审阅流程：
+  - 初版基线位于 `main`；后续非平凡改动一律新建分支并提 PR，禁止直接推送 `main`；
+  - 每个 PR 必须依次经过两个**全新独立 Gemini 4 Neon 线程（`Reviewer 1` → 独立复核 `Reviewer 2`）**的对抗式审阅（支持授权执行独立、非破坏性真机实测），待双方明确零异议后，由 **`Reviewer 1`** 执行 **Squash 合并并删除分支**。
 
 ## 开源协议
 
