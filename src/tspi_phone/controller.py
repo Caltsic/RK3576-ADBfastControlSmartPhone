@@ -2035,7 +2035,7 @@ class PhoneController:
         """Quantized (8px) 2D layout signature for detecting active vertical or horizontal fling inertia (H2)."""
         return tuple(
             (el.text, el.desc, el.res_id, el.bounds[0] // 8, el.bounds[1] // 8, el.bounds[2] // 8, el.bounds[3] // 8)
-            for el in snap.elements[:32]
+            for el in snap.elements
         )
 
     def _wait_ui_settled(

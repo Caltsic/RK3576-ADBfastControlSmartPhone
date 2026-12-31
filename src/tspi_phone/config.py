@@ -65,6 +65,14 @@ def get_cache_dir(explicit: str | None = None) -> Path:
     return p
 
 
+def _is_valid_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_valid_finite_number(val: object) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+
 @dataclass(frozen=True)
 class ScreenshotConfig:
     """Screenshot acceleration and inline token-budget settings."""
@@ -77,14 +85,18 @@ class ScreenshotConfig:
     prefer_raw_fallback: bool = True
 
     def validated(self) -> "ScreenshotConfig":
-        if self.max_width < 0 or self.max_width > 4096:
-            raise ValueError(f"max_width must be in 0..4096, got {self.max_width}")
+        if not _is_valid_int(self.max_width) or self.max_width < 0 or self.max_width > 4096:
+            raise ValueError(f"max_width must be an int in 0..4096, got {self.max_width!r}")
         if self.image_format not in ("jpeg", "png"):
             raise ValueError(f"image_format must be 'jpeg' or 'png', got {self.image_format!r}")
-        if not (10 <= self.jpeg_quality <= 95):
-            raise ValueError(f"jpeg_quality must be in 10..95, got {self.jpeg_quality}")
-        if self.max_inline_bytes < 4096:
-            raise ValueError(f"max_inline_bytes must be >= 4096, got {self.max_inline_bytes}")
+        if not _is_valid_int(self.jpeg_quality) or not (10 <= self.jpeg_quality <= 95):
+            raise ValueError(f"jpeg_quality must be an int in 10..95, got {self.jpeg_quality!r}")
+        if not _is_valid_int(self.max_inline_bytes) or self.max_inline_bytes < 4096:
+            raise ValueError(f"max_inline_bytes must be an int >= 4096, got {self.max_inline_bytes!r}")
+        if not isinstance(self.use_fastcap, bool):
+            raise ValueError(f"use_fastcap must be a bool, got {self.use_fastcap!r}")
+        if not isinstance(self.prefer_raw_fallback, bool):
+            raise ValueError(f"prefer_raw_fallback must be a bool, got {self.prefer_raw_fallback!r}")
         return self
 
 
@@ -102,16 +114,11 @@ class UiBudgetConfig:
     fastui_daemon_idle_sec: float = DEFAULT_FASTUI_DAEMON_IDLE_SEC
 
     def validated(self) -> "UiBudgetConfig":
-        if not (1 <= self.max_nodes <= 500):
-            raise ValueError(f"max_nodes must be in 1..500, got {self.max_nodes}")
-        if not (256 <= self.max_chars <= 65536):
-            raise ValueError(f"max_chars must be in 256..65536, got {self.max_chars}")
-        if (
-            isinstance(self.cache_ttl_sec, bool)
-            or not isinstance(self.cache_ttl_sec, (int, float))
-            or not math.isfinite(self.cache_ttl_sec)
-            or self.cache_ttl_sec < 0.0
-        ):
+        if not _is_valid_int(self.max_nodes) or not (1 <= self.max_nodes <= 500):
+            raise ValueError(f"max_nodes must be an int in 1..500, got {self.max_nodes!r}")
+        if not _is_valid_int(self.max_chars) or not (256 <= self.max_chars <= 65536):
+            raise ValueError(f"max_chars must be an int in 256..65536, got {self.max_chars!r}")
+        if not _is_valid_finite_number(self.cache_ttl_sec) or self.cache_ttl_sec < 0.0:
             raise ValueError(f"cache_ttl_sec must be a finite number >= 0, got {self.cache_ttl_sec!r}")
         if self.default_mode not in ("auto", "full", "fast", "none"):
             raise ValueError(f"invalid default_mode: {self.default_mode!r}")
@@ -119,12 +126,7 @@ class UiBudgetConfig:
             raise ValueError(f"use_fastui must be a bool, got {self.use_fastui!r}")
         if not isinstance(self.fastui_daemon, bool):
             raise ValueError(f"fastui_daemon must be a bool, got {self.fastui_daemon!r}")
-        if (
-            isinstance(self.fastui_daemon_idle_sec, bool)
-            or not isinstance(self.fastui_daemon_idle_sec, (int, float))
-            or not math.isfinite(self.fastui_daemon_idle_sec)
-            or not (0.5 <= self.fastui_daemon_idle_sec <= 60.0)
-        ):
+        if not _is_valid_finite_number(self.fastui_daemon_idle_sec) or not (0.5 <= self.fastui_daemon_idle_sec <= 60.0):
             raise ValueError(
                 f"fastui_daemon_idle_sec must be a number in 0.5..60.0, got {self.fastui_daemon_idle_sec!r}"
             )
@@ -204,8 +206,8 @@ class PhoneConfig:
             or self.lock_timeout_sec < 0.0
         ):
             raise ValueError(f"lock_timeout_sec must be a finite number >= 0, got {self.lock_timeout_sec!r}")
-        if not (1 <= self.adb_port <= 65535):
-            raise ValueError(f"adb_port must be in 1..65535, got {self.adb_port}")
+        if not _is_valid_int(self.adb_port) or not (1 <= self.adb_port <= 65535):
+            raise ValueError(f"adb_port must be an int in 1..65535, got {self.adb_port!r}")
         self.screenshot.validated()
         self.ui.validated()
         self.guard.validated()

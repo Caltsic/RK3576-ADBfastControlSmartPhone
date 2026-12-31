@@ -477,3 +477,89 @@ def test_pr7_r1_fixes_sigterm_nondeadlock_overlays_nan_inf_horiz_fling_budget_an
     st_sc = parse_ime_state_output(svc_then_client_closed)
     assert st_sc.ime_visible is False and st_sc.ime_height_px is None
 
+
+def test_pr7_r2_fixes_wrapper_kill_aosp16_security_pkgs_layout_sig_config_and_signed_skregion(
+    tmp_path: Path,
+) -> None:
+    from tspi_phone.fastui_dex import FastUiSession
+
+    # 1) R2-MEDIUM#1: Nonce-scoped kill cleans BOTH app_process AND adbd `sh -c ... | exec cat` wrapper PGID safely
+    tr_k = _MockTr()
+    fu = FastUiSession(tr_k, "3B157Q00CAX00000")
+    fu._kill_daemon_best_effort(pid=9883, nonce="7cbb80b725993758")
+    assert tr_k.shell_cmds
+    kcmd = tr_k.shell_cmds[-1]
+    assert "kill -TERM 9883" in kcmd
+    assert "ps -A -o PID,PGID,ARGS" in kcmd
+    assert "exec ''app_process" in kcmd
+    assert "TspiFastUi --daemon 7cbb80b725993758" in kcmd
+    assert 'kill -TERM -- "-$pg"' in kcmd
+    assert 'kill -KILL -- "-$pg"' in kcmd
+    assert '[ "$pg" = "$mypg" ] && continue' in kcmd
+    # Ensure split-quoting prevents literal `exec app_process` in kill shell's own cmdline
+    assert "exec app_process" not in kcmd
+
+    # 2) R2-MEDIUM#2: Core Android 14-16 & ColorOS 16 security/credential/FIDO/medical-pay packages blocked
+    guard = ActionGuard()
+    r2_pkgs = (
+        "com.android.credentialmanager",
+        "com.android.keychain",
+        "com.android.managedprovisioning",
+        "com.android.devicelockcontroller",
+        "com.oplus.securitykeyboard",
+        "com.fido.fido2client",
+        "com.fido.uafclient",
+        "com.coloros.lockassistant",
+        "com.coloros.remoteguardservice",
+        "com.coloros.smartlock",
+        "cn.hsa.app",
+    )
+    for pkg in r2_pkgs:
+        st_fg = ScreenState(screen_on=True, wakefulness="Awake", package=pkg, activity=".Main", focused_window=f"{pkg}/.Main")
+        assert guard.assess_risk(action_kind="tap", action_target="10,10", state=st_fg)[0] == "critical", pkg
+        st_ov = ScreenState(
+            screen_on=True,
+            wakefulness="Awake",
+            package="com.example.app",
+            activity=".Main",
+            focused_window=f"{pkg}/{pkg}.SheetActivity",
+        )
+        assert guard.assess_risk(action_kind="tap", action_target="10,10", state=st_ov)[0] == "critical", pkg
+
+    # 3) R2-LOW#1: _ui_layout_signature hashes ALL bounded elements beyond index 32
+    nodes_a = "".join(
+        f"<node text='item_{i}' bounds='[0,{i * 40}][500,{i * 40 + 36}]' class='android.widget.TextView' clickable='true' />"
+        for i in range(40)
+    )
+    nodes_b = "".join(
+        f"<node text='item_{i}' bounds='[0,{i * 40 + (80 if i >= 35 else 0)}][500,{i * 40 + 36 + (80 if i >= 35 else 0)}]' class='android.widget.TextView' clickable='true' />"
+        for i in range(40)
+    )
+    snap_a = dump_ui_tree(_MockTr([f"<hierarchy rotation='0'>{nodes_a}</hierarchy>"]), "3B157Q00CAX00000", mode="full", budget=UiBudgetConfig(use_fastui=False))
+    snap_b = dump_ui_tree(_MockTr([f"<hierarchy rotation='0'>{nodes_b}</hierarchy>"]), "3B157Q00CAX00000", mode="full", budget=UiBudgetConfig(use_fastui=False))
+    assert len(snap_a.elements) == 40
+    assert PhoneController._ui_layout_signature(snap_a) != PhoneController._ui_layout_signature(snap_b)
+
+    # 4) R2-LOW#2: ScreenshotConfig / UiBudgetConfig / PhoneConfig reject bool and nan/inf int fields
+    for bad_val in (True, False, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            ScreenshotConfig(max_width=bad_val).validated()  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            ScreenshotConfig(max_inline_bytes=bad_val).validated()  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            ScreenshotConfig(jpeg_quality=bad_val).validated()  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            UiBudgetConfig(max_nodes=bad_val).validated()  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            PhoneConfig(adb_port=bad_val).validated()  # type: ignore[arg-type]
+
+    # 5) R2-LOW#3: Negative floating keyboard coordinates in SkRegion handled cleanly
+    float_kbd = (
+        "Input method service state for ime:\n"
+        "  mDecorViewVisible=true mWindowVisible=true\n"
+        "  touchableRegion=SkRegion((-12,1600,900,2320))\n"
+    )
+    st_fk = parse_ime_state_output(float_kbd)
+    assert st_fk.ime_visible is True and st_fk.ime_height_px == 720
+
+

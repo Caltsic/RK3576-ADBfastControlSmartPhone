@@ -1011,21 +1011,43 @@ class FastUiSession:
             self._kill_daemon_best_effort(pid=pid, nonce=nonce)
 
     def _kill_daemon_best_effort(self, *, pid: int | None, nonce: str) -> None:
-        """Best-effort nonce-scoped, self-match-safe PID terminate so stopped daemons never linger."""
-        if pid is not None and pid > 1:
-            match_pat = f"TspiFastUi --daemon {nonce}" if nonce else "TspiFastUi"
+        """Best-effort nonce-scoped, self-match-safe terminate for daemon `app_process` + `sh -c` wrapper."""
+        if nonce:
+            pid_part = ""
+            if pid is not None and pid > 1:
+                pid_part = (
+                    f"(tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null | grep -Fq 'TspiFastUi --daemon {nonce}' "
+                    f"&& kill -TERM {pid} 2>/dev/null || true); "
+                )
+            # Single `ps` scan (~15 ms) terminates both `app_process` and its `adbd` `sh -c ... | exec cat`
+            # wrapper process group (excluding our own kill shell PID/PGID and split-quoting `exec app_process`
+            # so this kill shell's own `sh -c` cmdline can never self-match), then briefly reaps before return.
             cmd = (
-                f"tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null | grep -Fq '{match_pat}' "
-                f"&& kill -TERM {pid} 2>/dev/null || true"
+                pid_part
+                + "mypg=$$; "
+                + "if read -r _s < /proc/$$/stat 2>/dev/null; then "
+                + "_s=${_s##*) }; set -- $_s; [ -n \"${3:-}\" ] && mypg=$3; fi; "
+                + "(ps -A -o PID,PGID,ARGS 2>/dev/null) | while read -r p pg args; do "
+                + "case \"$p\" in ''|*[!0-9]*) continue ;; esac; "
+                + "[ \"$p\" -le 1 ] && continue; "
+                + "[ \"$p\" = \"$$\" ] && continue; "
+                + "[ -n \"$pg\" ] && [ \"$pg\" = \"$mypg\" ] && continue; "
+                + "case \"$args\" in "
+                + "app_process*\\ *|*/app_process*\\ *|*'exec ''app_process'*) "
+                + f"case \"$args\" in *'TspiFastUi --daemon {nonce}'*) "
+                + "kill -TERM \"$p\" 2>/dev/null || true; "
+                + "if [ \"$p\" = \"$pg\" ]; then kill -TERM -- \"-$pg\" 2>/dev/null || true; fi; "
+                + "i=0; while [ \"$i\" -lt 8 ] && kill -0 \"$p\" 2>/dev/null; do sleep 0.02 2>/dev/null || break; i=$((i+1)); done; "
+                + "if kill -0 \"$p\" 2>/dev/null; then "
+                + "kill -KILL \"$p\" 2>/dev/null || true; "
+                + "if [ \"$p\" = \"$pg\" ]; then kill -KILL -- \"-$pg\" 2>/dev/null || true; fi; "
+                + "fi ;; esac ;; esac; "
+                + "done"
             )
-        elif nonce:
-            # Cold-startup abort before READY <pid>: single `ps` scan (~15 ms vs 500+ /proc forks)
-            # anchored at `app_process` argv[0] so neither `sh -c` nor `ps` can ever self-match.
+        elif pid is not None and pid > 1:
             cmd = (
-                f"(ps -A -o PID,ARGS 2>/dev/null) | while read -r pid args; do "
-                f"case \"$args\" in app_process*\\ *|*/app_process*\\ *) "
-                f"case \"$args\" in *'TspiFastUi --daemon {nonce}'*) kill -TERM \"$pid\" 2>/dev/null || true ;; esac ;; esac; "
-                f"done"
+                f"tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null | grep -Fq 'TspiFastUi' "
+                f"&& kill -TERM {pid} 2>/dev/null || true"
             )
         else:
             return

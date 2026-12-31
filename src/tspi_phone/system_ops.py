@@ -600,7 +600,7 @@ _IME_FRAME_RE = re.compile(
     r"(?:mShownFrame|contentInsets|visibleInsets)=.*?(?:\[(\d+),(\d+)\]\[(\d+),(\d+)\]|Rect\(\s*(\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\s*\))"
 )
 _IME_SKREGION_BODY_RE = re.compile(r"touchableRegion=SkRegion\(([^()]*(?:\([^()]*\)[^()]*)*)\)")
-_IME_SKREGION_RECT_RE = re.compile(r"\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)")
+_IME_SKREGION_RECT_RE = re.compile(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)")
 
 
 def _is_password_input_type(input_type: int) -> bool:
