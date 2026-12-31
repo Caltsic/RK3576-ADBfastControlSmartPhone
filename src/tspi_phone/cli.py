@@ -20,6 +20,7 @@ from .config import (
     UiBudgetConfig,
 )
 from .controller import PhoneController
+from .daemon import DEFAULT_DAEMON_IDLE_TIMEOUT_SEC, PhoneDaemon, PhoneDaemonClient
 from .discovery import list_devices
 from .exceptions import (
     EmulatorBlockedError,
@@ -307,6 +308,25 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mcp = sub.add_parser("mcp", help="Run zero-dependency low-context MCP server over stdio")
     sp_mcp.add_argument("--idle-timeout", type=float, default=None, help="Auto-cleanup idle timeout in seconds")
 
+    # daemon
+    sp_dm = sub.add_parser("daemon", parents=[json_parent], help="Manage shared non-root warm Unix-socket board daemon")
+    dm_sub = sp_dm.add_subparsers(dest="daemon_cmd", required=True)
+    sp_dms = dm_sub.add_parser("start", parents=[json_parent], help="Run foreground shared warm daemon")
+    sp_dms.add_argument("--socket", default=None, help="Custom Unix socket path")
+    sp_dms.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=DEFAULT_DAEMON_IDLE_TIMEOUT_SEC,
+        help="Auto-release phone idle timeout in seconds (default 20)",
+    )
+    for sub_name, help_txt in (
+        ("status", "Check warm daemon status"),
+        ("sleep", "Release phone & TspiCtrl immediately while keeping daemon alive"),
+        ("stop", "Shut down running warm daemon cleanly"),
+    ):
+        sp_dx = dm_sub.add_parser(sub_name, parents=[json_parent], help=help_txt)
+        sp_dx.add_argument("--socket", default=None, help="Custom Unix socket path")
+
     return p
 
 
@@ -340,6 +360,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             cfg = _make_config(ns)
             return run_mcp_stdio(cfg, idle_timeout_sec=ns.idle_timeout)
+        except ValueError as exc:
+            _emit({"ok": False, "error": "invalid_argument", "message": str(exc)})
+            return 1
+
+    if ns.cmd == "daemon":
+        try:
+            if ns.daemon_cmd == "start":
+                cfg = _make_config(ns)
+                daemon = PhoneDaemon(cfg, socket_path=ns.socket, idle_timeout_sec=ns.idle_timeout)
+                daemon.serve_forever()
+                return 0
+            client = PhoneDaemonClient(socket_path=ns.socket)
+            if ns.daemon_cmd == "status":
+                _emit(client.call("status", timeout_sec=3.0))
+                return 0
+            if ns.daemon_cmd == "sleep":
+                _emit(client.call("sleep", timeout_sec=5.0))
+                return 0
+            if ns.daemon_cmd == "stop":
+                _emit(client.call("shutdown", timeout_sec=5.0))
+                return 0
+        except PhoneError as exc:
+            _emit({"ok": False, **exc.to_dict()})
+            return 1
         except ValueError as exc:
             _emit({"ok": False, "error": "invalid_argument", "message": str(exc)})
             return 1

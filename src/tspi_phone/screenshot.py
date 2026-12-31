@@ -385,6 +385,7 @@ def capture_pil_image(
     config: ScreenshotConfig,
     capabilities: PhoneCapabilities | None = None,
     fastcap_session: FastcapSession | None = None,
+    fastui_session: Any = None,
     screen_size: tuple[int, int] | None = None,
     cancel_token: CancelLike | None = None,
 ) -> tuple[Any, bytes | None, int, int, str]:
@@ -400,9 +401,35 @@ def capture_pil_image(
     method = ""
     raw_png_bytes: bytes | None = None
 
+    # Path 0: In-process `TspiCtrl` `UiAutomation.takeScreenshot()` + on-phone Skia JPEG (~75 ms warm)
+    if (
+        config.use_tspi_ctrl_shot
+        and config.image_format == "jpeg"
+        and Image is not None
+        and fastui_session is not None
+        and callable(getattr(fastui_session, "take_screenshot", None))
+    ):
+        try:
+            shot_out = fastui_session.take_screenshot(
+                max_width=config.max_width,
+                jpeg_quality=config.jpeg_quality,
+                cancel_token=cancel_token,
+            )
+            if shot_out is not None:
+                jpg_bytes, s_orig_w, s_orig_h, _out_w, _out_h = shot_out
+                im = Image.open(io.BytesIO(jpg_bytes)).convert("RGB")
+                if s_orig_w > 0 and s_orig_h > 0:
+                    orig_w, orig_h = s_orig_w, s_orig_h
+                method = "tspi_ctrl"
+        except TaskCancelledError:
+            raise
+        except Exception:
+            im = None
+
     # Path 1: On-phone C box-filter downsampler (`fastcap`) when PIL + arm64 + downscaling
     if (
-        config.use_fastcap
+        im is None
+        and config.use_fastcap
         and Image is not None
         and fastcap_session is not None
         and (config.max_width > 0 or config.image_format == "jpeg")
@@ -595,13 +622,14 @@ def capture_screenshot(
     config: ScreenshotConfig | None = None,
     capabilities: PhoneCapabilities | None = None,
     fastcap_session: FastcapSession | None = None,
+    fastui_session: Any = None,
     include_base64: bool = False,
     runtime_dir: str | None = None,
     screen_size: tuple[int, int] | None = None,
     som_elements: Any = None,
     cancel_token: CancelLike | None = None,
 ) -> ScreenshotResult:
-    """Capture a phone screenshot using fastest available path (`fastcap` -> raw RGBA -> PNG)."""
+    """Capture a phone screenshot using fastest available path (`tspi_ctrl` -> `fastcap` -> raw RGBA -> PNG)."""
     cfg = (config or ScreenshotConfig()).validated()
     t0 = time.perf_counter()
     im, raw_png_bytes, orig_w, orig_h, method = capture_pil_image(
@@ -610,6 +638,7 @@ def capture_screenshot(
         config=cfg,
         capabilities=capabilities,
         fastcap_session=fastcap_session,
+        fastui_session=fastui_session,
         screen_size=screen_size,
         cancel_token=cancel_token,
     )
@@ -653,6 +682,7 @@ def capture_roi_screenshot(
     output_path: str | None = None,
     config: ScreenshotConfig | None = None,
     capabilities: PhoneCapabilities | None = None,
+    fastui_session: Any = None,
     include_base64: bool = False,
     runtime_dir: str | None = None,
     screen_size: tuple[int, int] | None = None,
@@ -672,10 +702,11 @@ def capture_roi_screenshot(
     native_cfg = ScreenshotConfig(
         max_width=0,
         image_format=base_cfg.image_format,
-        jpeg_quality=base_cfg.jpeg_quality,
+        jpeg_quality=max(base_cfg.jpeg_quality, 92) if base_cfg.image_format == "jpeg" else base_cfg.jpeg_quality,
         max_inline_bytes=base_cfg.max_inline_bytes,
         use_fastcap=False,
         prefer_raw_fallback=base_cfg.prefer_raw_fallback,
+        use_tspi_ctrl_shot=base_cfg.use_tspi_ctrl_shot,
     ).validated()
 
     t0 = time.perf_counter()
@@ -685,6 +716,7 @@ def capture_roi_screenshot(
         config=native_cfg,
         capabilities=capabilities,
         fastcap_session=None,
+        fastui_session=fastui_session,
         screen_size=screen_size,
         cancel_token=cancel_token,
     )

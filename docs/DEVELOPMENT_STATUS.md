@@ -176,3 +176,21 @@ PR #6 formalizes the 4-phase complex-task architecture roadmap ([ARCHITECTURE_AN
    - Atomic `Act-and-Diff` (`observe_after="none"|"diff"|"full"` + `compute_ui_diff()`), `phone_plan` (2–5 step controlled speculative micro-plan enforcing 5 safety laws), `phone_scroll_find`, `phone_collect_list`, `phone_observe_roi` (native-resolution ROI crop + local SoM), `SafeDeepLinkRegistry` (`open_deeplink` with `quote(safe="")` + `-p <exact_pkg>`), zero-screenshot IME sensor (`dumpsys input_method`), and Android 16 `cmd app_function list-app-functions` discovery.
 4. **Tier-3 Complex Benchmark Suite (`T8–T14`)**:
    - Added 7 complex multi-step/recovery/cross-app/guardrail benchmark tasks in `scripts/benchmark_helium.py` (`--tasks complex`).
+
+---
+
+## 8. PR #7 Real-Device Audit Hardening (`main @ 0c6bf5e`) & PR #8 Phase-2 Unified `TspiCtrl v2` + Shared Board Daemon
+
+### 8.1 PR #7 Real-Device Hardening Summary (`0c6bf5e`)
+- Closed 12 initial live `RMX5090` audit findings + 11 additional Stage-1/Stage-2 dual-reviewer live-hardware findings: lock-free `SIGTERM` cleanup + nonce-scoped PGID wrapper reaping (`8/8` live trials zero stray at `+0.0s`), 25+ real Android 16 / ColorOS 16 banking/brokerage/FIDO2/credential packages + focused overlay blocking, 2D 8px-quantized 120Hz fling settlement, strict `4096 B` inline JPEG cap, Android 16 `SkRegion` IME height parsing, and `open_setting("settings")` `-f 0x10008000` cross-package reset.
+
+### 8.2 PR #8 Phase-2 Unified `TspiCtrl v2` & Shared Board Daemon (Verified on `RMX5090`, Android 16 / SDK 36, non-root `lckfb`)
+- **Pure-Python Multi-Class DEX 035 (`_dex_asm.py` + `_tspi_ctrl_builder.py`, `10,608 bytes`, `3.15 ms` build, `dexdump -c` verified, zero JDK/`d8`/APK)**:
+  - `UiAutomation.connect(FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)` + `"v2"` capability handshake on `TSPI_READY_<nonce> <pid> v2`.
+  - **Multi-window `getWindowsOnAllDisplays()` (`DUMP_W_C` `64.0 ms`)** + Z-order occlusion filtering in `ui_tree.py` (Global Search live verified `[('input_method', layer=1), ('application', layer=0)]`, inactive thin status bar & ColorOS `<UNKNOWN:-1>` handle cleanly excluded; Pre-Prune Security Scan scans all windows).
+  - **In-process input injection (`UiAutomation.injectInputEvent`)**: live `tap()` **`16.4–23.8 ms`** and `key()` **`16.0–29.4 ms`** (10–16× faster than `adb shell input`).
+  - **On-phone Skia JPEG screenshot (`UiAutomation.takeScreenshot()`)**: warm raw `SHOT 540 75` **`74.1 ms`**, full warm `observe()` **`278.3–315.5 ms` (avg `298.1 ms`, `88.2 KiB <= 96 KiB`)**, native full-res `observe_roi()` **`216.2 ms` (`31.9 KiB`)**.
+  - **Zero-clipboard self-verified Chinese `ACTION_SET_TEXT`**: live `'泰山派PR8零剪贴板输入🚀'` in **`22.99 ms`** (`strategy='tspi_ctrl_set_text'`, existing clipboard 100% preserved; auto-falls back to `IClipboard` paste on readback mismatch).
+  - **Live `OnAccessibilityEventListener`**: 5 s Toast/Snackbar ring buffer (`EVENTS` `2.6–3.8 ms`) + Noisy-Node Damper event-driven quiescence (`WAIT_QUIET` `2.4 ms` settled) + TOCTOU pre-click window-fingerprint lock.
+  - **Shared Non-Root Unix-Socket Daemon (`tspi-phone daemon start|status|sleep|stop`)**: `0o600` owner-only socket, warm `observe_ui` **`201.1 ms`**, instant `sleep` / idle release (`controller_open=False`), zero residue (`doctor` `ok=true, hygiene.clean=true`).
+  - **Controller Modularization**: extracted `_plan_runner.py` & `_scroll_ops.py` from `controller.py`.

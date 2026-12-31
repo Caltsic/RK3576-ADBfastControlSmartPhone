@@ -140,6 +140,61 @@ def resolve_keycode(key: str | int) -> str:
     raise ValueError(f"Unknown Android key name: {key!r}")
 
 
+# Android KeyEvent integer keycodes for fast in-process `TspiCtrl.inject_key`
+KEYCODE_TO_INT: dict[str, int] = {
+    "KEYCODE_HOME": 3,
+    "KEYCODE_BACK": 4,
+    "KEYCODE_DPAD_UP": 19,
+    "KEYCODE_DPAD_DOWN": 20,
+    "KEYCODE_DPAD_LEFT": 21,
+    "KEYCODE_DPAD_RIGHT": 22,
+    "KEYCODE_DPAD_CENTER": 23,
+    "KEYCODE_VOLUME_UP": 24,
+    "KEYCODE_VOLUME_DOWN": 25,
+    "KEYCODE_POWER": 26,
+    "KEYCODE_CAMERA": 27,
+    "KEYCODE_A": 29,
+    "KEYCODE_C": 31,
+    "KEYCODE_V": 50,
+    "KEYCODE_X": 52,
+    "KEYCODE_Z": 54,
+    "KEYCODE_ALT_LEFT": 57,
+    "KEYCODE_SHIFT_LEFT": 59,
+    "KEYCODE_TAB": 61,
+    "KEYCODE_SPACE": 62,
+    "KEYCODE_ENTER": 66,
+    "KEYCODE_DEL": 67,
+    "KEYCODE_MENU": 82,
+    "KEYCODE_SEARCH": 84,
+    "KEYCODE_MEDIA_PLAY_PAUSE": 85,
+    "KEYCODE_MEDIA_NEXT": 87,
+    "KEYCODE_MEDIA_PREVIOUS": 88,
+    "KEYCODE_PAGE_UP": 92,
+    "KEYCODE_PAGE_DOWN": 93,
+    "KEYCODE_ESCAPE": 111,
+    "KEYCODE_CTRL_LEFT": 113,
+    "KEYCODE_CTRL_RIGHT": 114,
+    "KEYCODE_MOVE_HOME": 122,
+    "KEYCODE_MOVE_END": 123,
+    "KEYCODE_VOLUME_MUTE": 164,
+    "KEYCODE_APP_SWITCH": 187,
+    "KEYCODE_SLEEP": 223,
+    "KEYCODE_WAKEUP": 224,
+    "KEYCODE_CUT": 277,
+    "KEYCODE_COPY": 278,
+    "KEYCODE_PASTE": 279,
+}
+
+
+def keycode_to_int(keycode: str) -> int | None:
+    """Resolve a normalized `KEYCODE_*` or numeric string to its integer Android KeyEvent code."""
+    s = keycode.strip().upper()
+    if s.isascii() and s.isdigit():
+        val = int(s)
+        return val if 0 <= val <= 1024 else None
+    return KEYCODE_TO_INT.get(s)
+
+
 def _raise_if_injection_blocked(res: ShellResult, action: str) -> None:
     combined = res.combined
     if "SecurityException" in combined or "INJECT_EVENTS" in combined:
