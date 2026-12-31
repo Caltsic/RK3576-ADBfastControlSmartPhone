@@ -83,6 +83,7 @@ class ScreenshotConfig:
     max_inline_bytes: int = DEFAULT_MAX_INLINE_BYTES
     use_fastcap: bool = True
     prefer_raw_fallback: bool = True
+    use_tspi_ctrl_shot: bool = True
 
     def validated(self) -> "ScreenshotConfig":
         if not _is_valid_int(self.max_width) or self.max_width < 0 or self.max_width > 4096:
@@ -97,6 +98,8 @@ class ScreenshotConfig:
             raise ValueError(f"use_fastcap must be a bool, got {self.use_fastcap!r}")
         if not isinstance(self.prefer_raw_fallback, bool):
             raise ValueError(f"prefer_raw_fallback must be a bool, got {self.prefer_raw_fallback!r}")
+        if not isinstance(self.use_tspi_ctrl_shot, bool):
+            raise ValueError(f"use_tspi_ctrl_shot must be a bool, got {self.use_tspi_ctrl_shot!r}")
         return self
 
 
@@ -112,6 +115,7 @@ class UiBudgetConfig:
     use_fastui: bool = True
     fastui_daemon: bool = True
     fastui_daemon_idle_sec: float = DEFAULT_FASTUI_DAEMON_IDLE_SEC
+    multi_window: bool = True
 
     def validated(self) -> "UiBudgetConfig":
         if not _is_valid_int(self.max_nodes) or not (1 <= self.max_nodes <= 500):
@@ -126,6 +130,8 @@ class UiBudgetConfig:
             raise ValueError(f"use_fastui must be a bool, got {self.use_fastui!r}")
         if not isinstance(self.fastui_daemon, bool):
             raise ValueError(f"fastui_daemon must be a bool, got {self.fastui_daemon!r}")
+        if not isinstance(self.multi_window, bool):
+            raise ValueError(f"multi_window must be a bool, got {self.multi_window!r}")
         if not _is_valid_finite_number(self.fastui_daemon_idle_sec) or not (0.5 <= self.fastui_daemon_idle_sec <= 60.0):
             raise ValueError(
                 f"fastui_daemon_idle_sec must be a number in 0.5..60.0, got {self.fastui_daemon_idle_sec!r}"

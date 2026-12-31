@@ -55,7 +55,7 @@ def test_build_fastui_dex_v2_two_methods_valid_dex035() -> None:
     assert sha1 == hashlib.sha1(dex[32:]).digest()
     assert checksum == (zlib.adler32(dex[12:]) & 0xFFFFFFFF)
 
-    # Verify map_list reports 2 code_items (dumpOnce + main) and daemon protocol strings exist
+    # Verify map_list reports >= 18 code_items (TspiFastUi + EvtListener) and v2 unified protocol strings exist
     map_off = struct.unpack_from("<I", dex, 52)[0]
     map_size = struct.unpack_from("<I", dex, map_off)[0]
     code_count = 0
@@ -63,9 +63,33 @@ def test_build_fastui_dex_v2_two_methods_valid_dex035() -> None:
         item_type, _, count, _ = struct.unpack_from("<HHII", dex, map_off + 4 + i * 12)
         if item_type == 0x2001:  # TYPE_CODE_ITEM
             code_count = count
-    assert code_count == 2
+    assert code_count >= 18
 
-    for tok in (b"--daemon", b"DUMP_C", b"DUMP_U", b"QUIT", b"TSPI_READY_", b"TSPI_END_", b"TSPI_NULL_", b"TSPI_ERR_", b"dumpOnce"):
+    for tok in (
+        b"--daemon",
+        b"DUMP_C",
+        b"DUMP_U",
+        b"DUMP_W_C",
+        b"DUMP_W_U",
+        b"TAP",
+        b"SWIPE",
+        b"KEY",
+        b"SHOT",
+        b"SET_TEXT",
+        b"EVENTS",
+        b"WAIT_QUIET",
+        b"QUIT",
+        b"TSPI_READY_",
+        b"TSPI_END_",
+        b"TSPI_NULL_",
+        b"TSPI_ERR_",
+        b"TSPI_OK_",
+        b"TSPI_SHOT_",
+        b"TSPI_TEXT_",
+        b"TSPI_EVTS_",
+        b"dumpOnce",
+        b"EvtListener",
+    ):
         assert tok in dex, f"Expected token {tok!r} in generated DEX"
 
 

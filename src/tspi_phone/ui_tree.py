@@ -226,6 +226,7 @@ class UiSnapshot:
     raw_commit_hits: tuple[str, ...] = ()
     raw_passive_hits: tuple[str, ...] = ()
     raw_norm_texts: tuple[str, ...] = ()
+    windows: tuple[dict[str, Any], ...] = ()
 
     def find_by_ref(self, ref: int) -> UiElement | None:
         for el in self.elements:
@@ -362,6 +363,8 @@ class UiSnapshot:
             out["text_omitted"] = True
         if self.is_sparse:
             out["sparse"] = True
+        if len(self.windows) > 1:
+            out["windows"] = list(self.windows)
         return out
 
     def to_compact_dict(self, *, max_chars: int = 4500) -> dict[str, Any]:
@@ -413,6 +416,15 @@ def _clean_text(raw: str, max_len: int = 96) -> str:
 
 
 def _extract_xml_payload(raw_output: str) -> str:
+    end_disp = raw_output.rfind("</displays>")
+    if end_disp != -1:
+        start = raw_output.find("<?xml")
+        disp_start = raw_output.find("<displays")
+        if disp_start != -1 and (start == -1 or start > disp_start):
+            start = disp_start
+        if start != -1 and start < end_disp:
+            return raw_output[start : end_disp + len("</displays>")]
+
     start = raw_output.find("<?xml")
     if start == -1:
         start = raw_output.find("<hierarchy")
@@ -841,17 +853,50 @@ def _parse_uiautomator_xml_full(
 
     # Compute viewport geometry from top-level window root(s) so off-screen ScrollView children
     # (e.g. bottom=8000) never distort `root_height` or `viewport_coverage` (M2).
-    for top in root:
-        if top.tag == "node":
-            tb = _node_bounds(top)
-            if tb is not None:
-                ta = (tb[2] - tb[0]) * (tb[3] - tb[1])
-                if ta > root_area:
-                    root_area = ta
-                if tb[3] > root_height:
-                    root_height = tb[3]
+    is_multi_window = root.tag == "displays"
+    parsed_windows: list[tuple[int, int, dict[str, Any], ET.Element, tuple[int, int, int, int] | None]] = []
+    if is_multi_window:
+        displays = list(root.findall("display"))
+        primary_disp = next((d for d in displays if d.attrib.get("id") == "0"), displays[0] if displays else root)
+        for w_idx, win_el in enumerate(primary_disp.iter("window")):
+            try:
+                layer = int(win_el.attrib.get("layer", "0"))
+            except ValueError:
+                layer = 0
+            wtype = (win_el.attrib.get("type") or "").strip()
+            active = win_el.attrib.get("active") == "true"
+            focused = win_el.attrib.get("focused") == "true"
+            title = _clean_text(win_el.attrib.get("title", ""), max_len=48)
+            wb = _node_bounds(win_el)
+            if wb is not None and wtype == "TYPE_APPLICATION":
+                wa = (wb[2] - wb[0]) * (wb[3] - wb[1])
+                if wa > root_area:
+                    root_area = wa
+                if wb[3] > root_height:
+                    root_height = wb[3]
+            w_meta: dict[str, Any] = {
+                "type": wtype.replace("TYPE_", "").lower() if wtype.startswith("TYPE_") else wtype,
+                "layer": layer,
+                "active": active,
+                "focused": focused,
+            }
+            if title:
+                w_meta["title"] = title
+            if wb is not None:
+                w_meta["bounds"] = list(wb)
+            parsed_windows.append((layer, -w_idx, w_meta, win_el, wb))
+    else:
+        for top in root:
+            if top.tag == "node":
+                tb = _node_bounds(top)
+                if tb is not None:
+                    ta = (tb[2] - tb[0]) * (tb[3] - tb[1])
+                    if ta > root_area:
+                        root_area = ta
+                    if tb[3] > root_height:
+                        root_height = tb[3]
 
-    # Pre-prune pass: capture ALL visible text/password flags BEFORE truncation (V2)
+    # Pre-prune pass: capture ALL visible text/password flags across ALL windows BEFORE truncation (V2)
     fallback_area = 0
     fallback_height = 0
     for nd in root.iter("node"):
@@ -879,6 +924,18 @@ def _parse_uiautomator_xml_full(
     candidates: list[tuple[int, UiElement]] = []
     seen_keys: set[tuple[str, str, tuple[int, int, int, int]]] = set()
     folded_texts: list[str] = []
+    occluding_rects: list[tuple[int, int, int, int]] = []
+    windows_summary: list[dict[str, Any]] = []
+
+    def _is_occluded(bounds: tuple[int, int, int, int]) -> bool:
+        if not occluding_rects:
+            return False
+        cx = (bounds[0] + bounds[2]) // 2
+        cy = (bounds[1] + bounds[3]) // 2
+        for ol, ot, or_, ob in occluding_rects:
+            if ol <= cx <= or_ and ot <= cy <= ob:
+                return True
+        return False
 
     def _emit_node(
         node: ET.Element,
@@ -903,6 +960,9 @@ def _parse_uiautomator_xml_full(
         if not has_label and not editable and not checkable and not res_id and cls in _GENERIC_CONTAINERS:
             if not scrollable:
                 return
+
+        if _is_occluded(bounds):
+            return
 
         dedup_key = (text, desc, bounds)
         if dedup_key in seen_keys:
@@ -1004,9 +1064,44 @@ def _parse_uiautomator_xml_full(
             if child.tag == "node":
                 _walk(child)
 
-    for top in root:
-        if top.tag == "node":
-            _walk(top)
+    if is_multi_window:
+        # Walk highest Z-order windows first; track occluding dialogs/IMEs so covered buttons behind them are dropped
+        parsed_windows.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for layer, _neg_idx, w_meta, win_el, wb in parsed_windows:
+            wtype = (win_el.attrib.get("type") or "").strip()
+            active = bool(w_meta["active"])
+            focused = bool(w_meta["focused"])
+            wh = (wb[3] - wb[1]) if wb is not None else 0
+            warea = ((wb[2] - wb[0]) * wh) if wb is not None else 0
+            # Skip non-active thin system status/nav bars and non-active OEM floating edge handles
+            if wtype == "TYPE_SYSTEM" and not active and not focused and wh < max(220, int(root_height * 0.12)):
+                continue
+            if "UNKNOWN" in wtype and not active and not focused:
+                continue
+            windows_summary.append(w_meta)
+            before_cands = len(candidates)
+            for hier in win_el.findall("hierarchy"):
+                for top in hier:
+                    if top.tag == "node":
+                        _walk(top)
+            emitted_in_win = len(candidates) - before_cands
+            # Register opaque/interactive higher-layer windows as Z-order occluders for lower layers
+            # (require visible nodes emitted for TYPE_SYSTEM so transparent/empty overlays never blank out app UI)
+            if wb is not None and warea > 0:
+                is_occluder = (
+                    wtype in ("TYPE_APPLICATION", "TYPE_INPUT_METHOD")
+                    or (
+                        wtype == "TYPE_SYSTEM"
+                        and emitted_in_win > 0
+                        and (active or focused or (root_area > 0 and warea >= int(root_area * 0.25)))
+                    )
+                )
+                if is_occluder:
+                    occluding_rects.append(wb)
+    else:
+        for top in root:
+            if top.tag == "node":
+                _walk(top)
 
     elements, total_raw_out, truncated = _finalize_ui_candidates(candidates, total_raw, cfg)
     all_raw = raw_texts + folded_texts
@@ -1021,6 +1116,7 @@ def _parse_uiautomator_xml_full(
         "raw_commit_hits": commit_hits,
         "raw_passive_hits": passive_hits,
         "raw_norm_texts": tuple(_normalize_kw_text(t) for t in all_raw if t),
+        "windows": tuple(windows_summary[:6]),
     }
     return elements, total_raw_out, truncated, meta
 
@@ -1175,7 +1271,9 @@ def _has_fastui_fatal_error(output: str) -> bool:
 
 
 def _has_complete_hierarchy(output: str) -> bool:
-    return "<hierarchy" in output and "</hierarchy>" in output
+    return ("<hierarchy" in output and "</hierarchy>" in output) or (
+        "<displays" in output and "</displays>" in output
+    )
 
 
 def dump_ui_tree(
@@ -1225,7 +1323,21 @@ def dump_ui_tree(
         fast_xml = ""
         for compressed in (True, False):
             try:
-                cand_xml = fastui.dump_xml(compressed=compressed, timeout_sec=10.0, cancel_token=cancel_token)
+                try:
+                    cand_xml = fastui.dump_xml(
+                        compressed=compressed,
+                        all_windows=cfg.multi_window,
+                        timeout_sec=10.0,
+                        cancel_token=cancel_token,
+                    )
+                except TypeError as exc:
+                    if "all_windows" not in str(exc):
+                        raise
+                    cand_xml = fastui.dump_xml(
+                        compressed=compressed,
+                        timeout_sec=10.0,
+                        cancel_token=cancel_token,
+                    )
             except AdbTransportError as exc:
                 if cancel_token is not None:
                     cancel_token.check()

@@ -53,6 +53,7 @@ from .guard import (
     matches_sensitive_res_id,
 )
 from .input_engine import (
+    InputResult,
     _require_int,
     check_touch_injection,
     clear_clipboard as _clear_clipboard,
@@ -62,6 +63,7 @@ from .input_engine import (
     get_clipboard_text as _get_clipboard_text,
     input_text as _input_text,
     key_combo as _key_combo,
+    keycode_to_int,
     keyevent as _keyevent,
     probe_clipboard_write,
     resolve_keycode,
@@ -100,6 +102,20 @@ from .system_ops import (
 )
 from .tasks import CancellationToken, cancellable_sleep
 from .transport import AdbTransport, CancelLike
+from ._plan_runner import (
+    PLAN_IRREVERSIBLE_NONFINAL_KEYWORDS as _PLAN_IRREVERSIBLE_NONFINAL_KEYWORDS,
+    check_plan_expect as _check_plan_expect_impl,
+    finalize_plan_result as _finalize_plan_result_impl,
+    matches_nonfinal_irreversible_text as _matches_nonfinal_irreversible_text_impl,
+    run_plan_impl as _run_plan_impl,
+    validate_plan_expect as _validate_plan_expect_impl,
+)
+from ._scroll_ops import (
+    collect_list_impl as _collect_list_impl,
+    scroll_find_impl as _scroll_find_impl,
+    ui_layout_signature as _ui_layout_signature_impl,
+    wait_ui_settled as _wait_ui_settled_impl,
+)
 from .ui_tree import (
     COMMIT_UI_KEYWORDS,
     CRITICAL_MODAL_KEYWORDS,
@@ -110,11 +126,6 @@ from .ui_tree import (
     dump_ui_tree,
 )
 
-_PLAN_IRREVERSIBLE_NONFINAL_KEYWORDS: tuple[str, ...] = (
-    CRITICAL_MODAL_KEYWORDS
-    + COMMIT_UI_KEYWORDS
-    + ("发送", "提交", "删除", "send", "submit", "delete")
-)
 _VALID_OBSERVE_AFTER: frozenset[str] = frozenset({"none", "diff", "full"})
 _SIGTERM_HOOK_LOCK = threading.Lock()
 _SIGTERM_HOOK_INSTALLED = False
@@ -182,6 +193,7 @@ class ObservationResult:
     ui: UiSnapshot | None
     screenshot: ScreenshotResult | None
     elapsed_ms: float
+    toasts: tuple[dict[str, Any], ...] = ()
 
     def to_compact_dict(
         self,
@@ -197,6 +209,8 @@ class ObservationResult:
             out["ui"] = self.ui.to_compact_dict(max_chars=max_ui_chars)
         if self.screenshot is not None:
             out["screenshot"] = self.screenshot.as_dict(include_base64=include_base64)
+        if self.toasts:
+            out["toasts"] = list(self.toasts)
         return out
 
 
@@ -432,6 +446,7 @@ class PhoneController:
                 max_inline_bytes=base.max_inline_bytes if max_inline_bytes is None else int(max_inline_bytes),
                 use_fastcap=base.use_fastcap if use_fastcap is None else bool(use_fastcap),
                 prefer_raw_fallback=base.prefer_raw_fallback,
+                use_tspi_ctrl_shot=base.use_tspi_ctrl_shot,
             ).validated()
             res = capture_screenshot(
                 self.transport,
@@ -440,6 +455,7 @@ class PhoneController:
                 config=cfg,
                 capabilities=caps,
                 fastcap_session=self._fastcap,
+                fastui_session=(self._fastui if self.config.ui.use_fastui else None),
                 include_base64=include_base64,
                 runtime_dir=self.config.runtime_dir,
                 cancel_token=cancel_token,
@@ -574,13 +590,10 @@ class PhoneController:
             ss_cfg: ScreenshotConfig | None = None
             if include_screenshot:
                 base_ss = self.config.screenshot
-                ss_cfg = ScreenshotConfig(
+                ss_cfg = replace(
+                    base_ss,
                     max_width=base_ss.max_width if max_width is None else int(max_width),
-                    image_format=base_ss.image_format,
-                    jpeg_quality=base_ss.jpeg_quality,
                     max_inline_bytes=base_ss.max_inline_bytes if max_inline_bytes is None else int(max_inline_bytes),
-                    use_fastcap=base_ss.use_fastcap,
-                    prefer_raw_fallback=base_ss.prefer_raw_fallback,
                 ).validated()
 
             need_ui = ui_mode != "none" and cached_ui is None
@@ -629,6 +642,7 @@ class PhoneController:
                             config=ss_cfg,
                             capabilities=caps,
                             fastcap_session=fastcap_sess,
+                            fastui_session=(fastui_sess if self.config.ui.use_fastui else None),
                             cancel_token=local_tok,
                         )
                     except BaseException as exc:
@@ -687,6 +701,7 @@ class PhoneController:
                                     config=ss_cfg,
                                     capabilities=caps,
                                     fastcap_session=fastcap_sess,
+                                    fastui_session=(fastui_sess if self.config.ui.use_fastui else None),
                                     cancel_token=local_tok,
                                 )
                             finally:
@@ -764,11 +779,23 @@ class PhoneController:
                 if not output_path:
                     self._track_auto_temp(shot.path)
 
+            toasts: list[dict[str, Any]] = []
+            if self._fastui is not None and self._fastui.supports_v2:
+                try:
+                    ev = self._fastui.drain_events(cancel_token=cancel_token)
+                    if ev is not None and ev[2]:
+                        toasts = ev[2]
+                except TaskCancelledError:
+                    raise
+                except Exception:
+                    pass
+
             return ObservationResult(
                 state=st_res,
                 ui=ui_snap,
                 screenshot=shot,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                toasts=tuple(toasts),
             )
 
     def _resolve_target_element(
@@ -905,7 +932,12 @@ class PhoneController:
         if observe_after == "none":
             return out
         if settle_sec > 0.0:
-            cancellable_sleep(cancel_token, settle_sec)
+            if not self._wait_event_quiet_best_effort(
+                quiet_ms=max(60, min(160, int(settle_sec * 450))),
+                timeout_ms=max(120, int(settle_sec * 1000)),
+                cancel_token=cancel_token,
+            ):
+                cancellable_sleep(cancel_token, settle_sec)
         obs = self.observe(
             include_screenshot=False,
             ui_mode="auto",
@@ -913,6 +945,8 @@ class PhoneController:
             cancel_token=cancel_token,
         )
         out["state"] = obs.state.as_dict()
+        if obs.toasts:
+            out["toasts"] = list(obs.toasts)
         if obs.ui is not None:
             out["observation"] = compute_ui_diff(
                 before_ui,
@@ -924,6 +958,164 @@ class PhoneController:
             )
             out["ui_epoch"] = obs.ui.ui_epoch
         return out
+
+    def _verify_toctou_window_locked(
+        self,
+        expected_state: ScreenState,
+        *,
+        action_kind: str,
+        action_target: str,
+        check_needed: bool,
+        cancel_token: CancelLike | None,
+    ) -> None:
+        """TOCTOU pre-click window-fingerprint lock: abort if active window/package/FLAG_SECURE shifted."""
+        if not check_needed:
+            return
+        live_st = self.state(cancel_token=cancel_token)
+        if (
+            live_st.package == expected_state.package
+            and live_st.focused_window == expected_state.focused_window
+            and live_st.flag_secure == expected_state.flag_secure
+        ):
+            return
+        risk, _reasons = self.guard.assess_risk(
+            action_kind=action_kind,
+            action_target=action_target,
+            state=live_st,
+        )
+        if risk != "none":
+            self.guard.check_or_raise(
+                action_kind=action_kind,
+                action_target=action_target,
+                state=live_st,
+                confirm_token=None,
+                allow_callback=False,
+            )
+        raise StaleElementError(
+            f"Active window changed before {action_kind} dispatch: "
+            f"{expected_state.package}/{expected_state.focused_window} -> "
+            f"{live_st.package}/{live_st.focused_window}",
+            details={
+                "stage": "toctou_window_changed",
+                "expected_package": expected_state.package,
+                "expected_window": expected_state.focused_window,
+                "live_package": live_st.package,
+                "live_window": live_st.focused_window,
+            },
+        )
+
+    def _fast_tap_locked(
+        self,
+        serial: str,
+        x: int,
+        y: int,
+        *,
+        long_press_ms: int = 0,
+        cancel_token: CancelLike | None = None,
+    ) -> float:
+        """Dispatch tap via `<25 ms` warm `TspiCtrl` `injectInputEvent`, falling back cleanly to `adb shell input`."""
+        t0 = time.perf_counter()
+        fu = self._fastui
+        if (
+            fu is not None
+            and fu.daemon_active
+            and fu.supports_v2
+            and self.config.ui.use_fastui
+            and self.config.ui.fastui_daemon
+        ):
+            try:
+                if fu.inject_tap(x, y, duration_ms=long_press_ms, auto_start=False, cancel_token=cancel_token):
+                    return round((time.perf_counter() - t0) * 1000.0, 2)
+            except TaskCancelledError:
+                raise
+            except AdbTransportError as exc:
+                if exc.details.get("stage") == "tspi_ctrl_ambiguous_mutation":
+                    self.invalidate_ui_cache()
+                    raise
+            except Exception:
+                pass
+        res = _tap(self.transport, serial, x, y, long_press_ms=long_press_ms, cancel_token=cancel_token)
+        return res.elapsed_ms
+
+    def _fast_swipe_locked(
+        self,
+        serial: str,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        duration_ms: int = 280,
+        hold_ms: int = 0,
+        cancel_token: CancelLike | None = None,
+    ) -> float:
+        """Dispatch swipe or drag-and-drop via warm `TspiCtrl` `injectInputEvent`, falling back cleanly to `input`."""
+        t0 = time.perf_counter()
+        fu = self._fastui
+        if (
+            fu is not None
+            and fu.daemon_active
+            and fu.supports_v2
+            and self.config.ui.use_fastui
+            and self.config.ui.fastui_daemon
+        ):
+            try:
+                if fu.inject_swipe(
+                    x1, y1, x2, y2, duration_ms=duration_ms, hold_ms=hold_ms, auto_start=False, cancel_token=cancel_token
+                ):
+                    return round((time.perf_counter() - t0) * 1000.0, 2)
+            except TaskCancelledError:
+                raise
+            except AdbTransportError as exc:
+                if exc.details.get("stage") == "tspi_ctrl_ambiguous_mutation":
+                    self.invalidate_ui_cache()
+                    raise
+            except Exception:
+                pass
+        if hold_ms > 0:
+            res = _drag_and_drop(
+                self.transport, serial, x1, y1, x2, y2, duration_ms=duration_ms, cancel_token=cancel_token
+            )
+        else:
+            res = _swipe(
+                self.transport, serial, x1, y1, x2, y2, duration_ms=duration_ms, cancel_token=cancel_token
+            )
+        return res.elapsed_ms
+
+    def _fast_key_locked(
+        self,
+        serial: str,
+        kc: str,
+        *,
+        long_press: bool = False,
+        cancel_token: CancelLike | None = None,
+    ) -> float:
+        """Dispatch key event via `<25 ms` warm `TspiCtrl` `injectInputEvent`, falling back cleanly to `input keyevent`."""
+        t0 = time.perf_counter()
+        fu = self._fastui
+        kc_int = keycode_to_int(kc)
+        if (
+            not long_press
+            and fu is not None
+            and fu.daemon_active
+            and fu.supports_v2
+            and kc_int is not None
+            and self.config.ui.use_fastui
+            and self.config.ui.fastui_daemon
+        ):
+            try:
+                if fu.inject_key(kc_int, long_press_ms=0, auto_start=False, cancel_token=cancel_token):
+                    return round((time.perf_counter() - t0) * 1000.0, 2)
+            except TaskCancelledError:
+                raise
+            except AdbTransportError as exc:
+                if exc.details.get("stage") == "tspi_ctrl_ambiguous_mutation":
+                    self.invalidate_ui_cache()
+                    raise
+            except Exception:
+                pass
+        res = _keyevent(self.transport, serial, kc, long_press=long_press, cancel_token=cancel_token)
+        return res.elapsed_ms
 
     @staticmethod
     def _require_non_neg_int(val: Any, name: str) -> int:
@@ -1021,6 +1213,7 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             px, py, target_str, target_el, guard_ui, covering_els = self._resolve_tap_target(
                 action_name="tap",
@@ -1037,8 +1230,9 @@ class PhoneController:
                 cancel_token=cancel_token,
             )
 
+            action_kind = "long_press" if eff_lp > 0 else "tap"
             self.guard.check_or_raise(
-                action_kind="long_press" if eff_lp > 0 else "tap",
+                action_kind=action_kind,
                 action_target=target_str,
                 state=st,
                 target_element=target_el,
@@ -1046,16 +1240,23 @@ class PhoneController:
                 ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
+            self._verify_toctou_window_locked(
+                st,
+                action_kind=action_kind,
+                action_target=target_str,
+                check_needed=(confirm_token is not None or (time.monotonic() - st_ts) > 0.08),
+                cancel_token=cancel_token,
+            )
 
             before_ui = guard_ui or self._ui_cache
-            res = _tap(self.transport, serial, px, py, long_press_ms=eff_lp, cancel_token=cancel_token)
+            elapsed_ms = self._fast_tap_locked(serial, px, py, long_press_ms=eff_lp, cancel_token=cancel_token)
             self.invalidate_ui_cache()
             out: dict[str, Any] = {
                 "ok": True,
-                "action": "long_press" if eff_lp > 0 else "tap",
+                "action": action_kind,
                 "x": px,
                 "y": py,
-                "elapsed_ms": res.elapsed_ms,
+                "elapsed_ms": elapsed_ms,
             }
             if eff_lp > 0:
                 out["long_press_ms"] = eff_lp
@@ -1094,6 +1295,7 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             px, py, target_str, target_el, guard_ui, covering_els = self._resolve_tap_target(
                 action_name="double_tap",
@@ -1119,9 +1321,52 @@ class PhoneController:
                 ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
+            self._verify_toctou_window_locked(
+                st,
+                action_kind="double_tap",
+                action_target=target_str,
+                check_needed=(confirm_token is not None or (time.monotonic() - st_ts) > 0.08),
+                cancel_token=cancel_token,
+            )
 
             before_ui = guard_ui or self._ui_cache
-            res = _double_tap(self.transport, serial, px, py, interval_ms=eff_gap, cancel_token=cancel_token)
+            fu = self._fastui
+            if (
+                fu is not None
+                and fu.daemon_active
+                and fu.supports_v2
+                and self.config.ui.use_fastui
+                and self.config.ui.fastui_daemon
+            ):
+                t_dt = time.perf_counter()
+                ok1 = False
+                ok2 = False
+                try:
+                    ok1 = fu.inject_tap(px, py, auto_start=False, cancel_token=cancel_token)
+                    if ok1:
+                        cancellable_sleep(cancel_token, eff_gap / 1000.0)
+                        ok2 = fu.inject_tap(px, py, auto_start=False, cancel_token=cancel_token)
+                except TaskCancelledError:
+                    raise
+                except AdbTransportError as exc:
+                    if exc.details.get("stage") == "tspi_ctrl_ambiguous_mutation":
+                        self.invalidate_ui_cache()
+                        raise
+                except Exception:
+                    pass
+                if ok1 and ok2:
+                    dt_elapsed = round((time.perf_counter() - t_dt) * 1000.0, 2)
+                elif ok1:
+                    _tap(self.transport, serial, px, py, cancel_token=cancel_token)
+                    dt_elapsed = round((time.perf_counter() - t_dt) * 1000.0, 2)
+                else:
+                    dt_elapsed = _double_tap(
+                        self.transport, serial, px, py, interval_ms=eff_gap, cancel_token=cancel_token
+                    ).elapsed_ms
+            else:
+                dt_elapsed = _double_tap(
+                    self.transport, serial, px, py, interval_ms=eff_gap, cancel_token=cancel_token
+                ).elapsed_ms
             self.invalidate_ui_cache()
             out: dict[str, Any] = {
                 "ok": True,
@@ -1129,7 +1374,7 @@ class PhoneController:
                 "x": px,
                 "y": py,
                 "interval_ms": eff_gap,
-                "elapsed_ms": res.elapsed_ms,
+                "elapsed_ms": dt_elapsed,
             }
             if target_el is not None:
                 out["element"] = target_el.compact_dict()
@@ -1185,6 +1430,7 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             if direction is not None:
                 w = st.width or self.capabilities(cancel_token=cancel_token).width or 1080
@@ -1213,10 +1459,16 @@ class PhoneController:
                 swipe_span_px=swipe_span_px,
                 confirm_token=confirm_token,
             )
+            self._verify_toctou_window_locked(
+                st,
+                action_kind="swipe",
+                action_target=target_str,
+                check_needed=(confirm_token is not None or (time.monotonic() - st_ts) > 0.08),
+                cancel_token=cancel_token,
+            )
 
             before_ui = guard_ui or self._ui_cache
-            res = _swipe(
-                self.transport,
+            elapsed_ms = self._fast_swipe_locked(
                 serial,
                 sx1,
                 sy1,
@@ -1232,7 +1484,7 @@ class PhoneController:
                 "from": [sx1, sy1],
                 "to": [sx2, sy2],
                 "duration_ms": eff_dur,
-                "elapsed_ms": res.elapsed_ms,
+                "elapsed_ms": elapsed_ms,
             }
             return self._attach_post_observe_locked(
                 out,
@@ -1263,6 +1515,7 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             sx1, sy1 = self._resolve_pixel_point(x1, y1, normalized=normalized, state=st, cancel_token=cancel_token)
             sx2, sy2 = self._resolve_pixel_point(x2, y2, normalized=normalized, state=st, cancel_token=cancel_token)
@@ -1279,16 +1532,23 @@ class PhoneController:
                 ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
+            self._verify_toctou_window_locked(
+                st,
+                action_kind="drag_and_drop",
+                action_target=f"{sx1},{sy1}->{sx2},{sy2}",
+                check_needed=(confirm_token is not None or (time.monotonic() - st_ts) > 0.08),
+                cancel_token=cancel_token,
+            )
 
             before_ui = guard_ui or self._ui_cache
-            res = _drag_and_drop(
-                self.transport,
+            elapsed_ms = self._fast_swipe_locked(
                 serial,
                 sx1,
                 sy1,
                 sx2,
                 sy2,
                 duration_ms=eff_dur,
+                hold_ms=300,
                 cancel_token=cancel_token,
             )
             self.invalidate_ui_cache()
@@ -1298,7 +1558,7 @@ class PhoneController:
                 "from": [sx1, sy1],
                 "to": [sx2, sy2],
                 "duration_ms": eff_dur,
-                "elapsed_ms": res.elapsed_ms,
+                "elapsed_ms": elapsed_ms,
             }
             return self._attach_post_observe_locked(
                 out,
@@ -1325,6 +1585,7 @@ class PhoneController:
         is_escape = kc.strip().lower() in SAFE_ESCAPE_KEYS
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             guard_ui = self._ui_cache if is_escape else self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
@@ -1334,14 +1595,21 @@ class PhoneController:
                 ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
+            self._verify_toctou_window_locked(
+                st,
+                action_kind="key",
+                action_target=kc,
+                check_needed=(not is_escape and (confirm_token is not None or (time.monotonic() - st_ts) > 0.08)),
+                cancel_token=cancel_token,
+            )
             before_ui = guard_ui or self._ui_cache
-            res = _keyevent(self.transport, serial, kc, long_press=long_press, cancel_token=cancel_token)
+            elapsed_ms = self._fast_key_locked(serial, kc, long_press=long_press, cancel_token=cancel_token)
             self.invalidate_ui_cache()
             out: dict[str, Any] = {
                 "ok": True,
                 "action": "key",
                 "keycode": kc,
-                "elapsed_ms": res.elapsed_ms,
+                "elapsed_ms": elapsed_ms,
             }
             return self._attach_post_observe_locked(
                 out,
@@ -1371,6 +1639,7 @@ class PhoneController:
         resolved = [resolve_keycode(k) for k in keys]
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
             self.guard.check_or_raise(
@@ -1379,6 +1648,13 @@ class PhoneController:
                 state=st,
                 ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
+            )
+            self._verify_toctou_window_locked(
+                st,
+                action_kind="key_combo",
+                action_target="+".join(resolved),
+                check_needed=(confirm_token is not None or (time.monotonic() - st_ts) > 0.08),
+                cancel_token=cancel_token,
             )
             before_ui = guard_ui or self._ui_cache
             res = _key_combo(self.transport, serial, resolved, hold_ms=eff_hold, cancel_token=cancel_token)
@@ -1493,6 +1769,7 @@ class PhoneController:
         obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
         with self._mu:
             serial = self.serial
+            st_ts = time.monotonic()
             st = self.state(cancel_token=cancel_token)
             caps = self.capabilities(cancel_token=cancel_token)
 
@@ -1530,25 +1807,86 @@ class PhoneController:
                 confirm_token=confirm_token,
             )
 
+            self._verify_toctou_window_locked(
+                st,
+                action_kind="input_text",
+                action_target=f"{target_summary}:len={len(text)}{submit_tag}",
+                check_needed=(confirm_token is not None or (time.monotonic() - st_ts) > 0.08),
+                cancel_token=cancel_token,
+            )
+
             before_ui = guard_ui or self._ui_cache
             if target_el is not None:
                 px, py = target_el.center
-                _tap(self.transport, serial, px, py, cancel_token=cancel_token)
-                cancellable_sleep(cancel_token, 0.15)
+                self._fast_tap_locked(serial, px, py, cancel_token=cancel_token)
+                cancellable_sleep(cancel_token, 0.12)
 
-            res = _input_text(
-                self.transport,
-                serial,
-                text,
-                strategy=strategy,
-                capabilities=caps,
-                state=st,
-                clear_first=clear_first,
-                submit=submit,
-                clear_clipboard_after=clear_clipboard_after,
-                restore_clipboard=restore_clipboard,
-                cancel_token=cancel_token,
+            # Hybrid zero-clipboard `ACTION_SET_TEXT` fast-path (self-verified via live readback).
+            # Exclude password fields and FLAG_SECURE screens where readback is masked/unverifiable.
+            is_pwd_or_secure = bool(
+                st.flag_secure
+                or (target_el is not None and target_el.password)
+                or (guard_ui is not None and guard_ui.has_password_field())
             )
+            res: InputResult | None = None
+            fallback_clear_first = clear_first
+            can_try_set_text = (
+                strategy == "auto"
+                and bool(text)
+                and not is_pwd_or_secure
+                and (clear_first or (target_el is not None and not target_el.text))
+                and self._fastui is not None
+                and self._fastui.daemon_active
+                and self._fastui.supports_v2
+                and self.config.ui.use_fastui
+                and self.config.ui.fastui_daemon
+            )
+            if can_try_set_text:
+                assert self._fastui is not None
+                t_in = time.perf_counter()
+                try:
+                    st_out = self._fastui.set_text(text, auto_start=False, cancel_token=cancel_token)
+                except TaskCancelledError:
+                    raise
+                except AdbTransportError as exc:
+                    if exc.details.get("stage") == "tspi_ctrl_ambiguous_mutation":
+                        self.invalidate_ui_cache()
+                        raise
+                    st_out = None
+                except Exception:
+                    st_out = None
+                if st_out is not None:
+                    st_ok, readback = st_out
+                    # Self-verify: require exact unmasked readback match
+                    if st_ok and readback == text:
+                        if submit:
+                            self._fast_key_locked(serial, "KEYCODE_ENTER", cancel_token=cancel_token)
+                        res = InputResult(
+                            strategy="tspi_ctrl_set_text",
+                            char_count=len(text),
+                            submitted=submit,
+                            cleared_first=clear_first,
+                            elapsed_ms=round((time.perf_counter() - t_in) * 1000.0, 2),
+                        )
+                    elif st_ok:
+                        # ACTION_SET_TEXT returned true (possibly mutating synchronously or asynchronously);
+                        # force clear before fallback so clipboard/ADB input never duplicates text.
+                        fallback_clear_first = True
+
+            if res is None:
+                res = _input_text(
+                    self.transport,
+                    serial,
+                    text,
+                    strategy=strategy,
+                    capabilities=caps,
+                    state=st,
+                    clear_first=fallback_clear_first,
+                    submit=submit,
+                    clear_clipboard_after=clear_clipboard_after,
+                    restore_clipboard=restore_clipboard,
+                    cancel_token=cancel_token,
+                )
             self.invalidate_ui_cache()
             out = res.as_dict()
             out["ok"] = True
@@ -1995,6 +2333,7 @@ class PhoneController:
                 max_inline_bytes=base.max_inline_bytes if max_inline_bytes is None else int(max_inline_bytes),
                 use_fastcap=False,
                 prefer_raw_fallback=base.prefer_raw_fallback,
+                use_tspi_ctrl_shot=base.use_tspi_ctrl_shot,
             ).validated()
             som_els: Any = None
             used_epoch = self._ui_cache.ui_epoch if self._ui_cache is not None else 0
@@ -2012,6 +2351,7 @@ class PhoneController:
                 output_path=output_path,
                 config=cfg,
                 capabilities=caps,
+                fastui_session=(self._fastui if self.config.ui.use_fastui else None),
                 include_base64=include_base64,
                 runtime_dir=self.config.runtime_dir,
                 screen_size=screen_sz,
@@ -2033,10 +2373,29 @@ class PhoneController:
     @staticmethod
     def _ui_layout_signature(snap: UiSnapshot) -> tuple[tuple[str, str, str, int, int, int, int], ...]:
         """Quantized (8px) 2D layout signature for detecting active vertical or horizontal fling inertia (H2)."""
-        return tuple(
-            (el.text, el.desc, el.res_id, el.bounds[0] // 8, el.bounds[1] // 8, el.bounds[2] // 8, el.bounds[3] // 8)
-            for el in snap.elements
-        )
+        return _ui_layout_signature_impl(snap)
+
+    def _wait_event_quiet_best_effort(
+        self,
+        *,
+        quiet_ms: int = 120,
+        timeout_ms: int = 500,
+        cancel_token: CancelLike | None = None,
+    ) -> bool:
+        """Best-effort event-driven quiescence gate via warm `TspiCtrl` daemon; returns False if unavailable."""
+        with self._mu:
+            fu = self._fastui
+        if fu is None or not getattr(fu, "daemon_active", False):
+            return False
+        wait_fn = getattr(fu, "wait_quiet", None)
+        if not callable(wait_fn):
+            return False
+        try:
+            return bool(wait_fn(quiet_ms=quiet_ms, timeout_ms=timeout_ms, cancel_token=cancel_token))
+        except TaskCancelledError:
+            raise
+        except Exception:
+            return False
 
     def _wait_ui_settled(
         self,
@@ -2047,21 +2406,13 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> UiSnapshot:
         """Wait until consecutive UI dumps have identical 8px-quantized layout (eliminates 120Hz fling drift, H2)."""
-        prev = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
-        if settle_sec <= 0.0 or prev.text_omitted:
-            return prev
-        prev_sig = self._ui_layout_signature(prev)
-        for _ in range(max_checks):
-            cancellable_sleep(cancel_token, poll_sec)
-            cur = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
-            if cur.text_omitted:
-                return cur
-            cur_sig = self._ui_layout_signature(cur)
-            if cur_sig == prev_sig:
-                return cur
-            prev = cur
-            prev_sig = cur_sig
-        return prev
+        return _wait_ui_settled_impl(
+            self,
+            settle_sec=settle_sec,
+            max_checks=max_checks,
+            poll_sec=poll_sec,
+            cancel_token=cancel_token,
+        )
 
     def scroll_find(
         self,
@@ -2080,104 +2431,21 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Autonomously scroll and search locally on RK3576 without round-tripping to the LLM per page."""
-        def _clean(val: str | None, name: str) -> str | None:
-            if val is None:
-                return None
-            if not isinstance(val, str) or not val.strip():
-                raise ValueError(f"{name} must be a non-empty string")
-            return val.strip()
-
-        c_text = _clean(text, "text")
-        c_desc = _clean(desc, "desc")
-        c_res_id = _clean(res_id, "res_id")
-        if c_text is None and c_desc is None and c_res_id is None:
-            raise ValueError("scroll_find requires at least one of text, desc, or res_id")
-        if direction not in ("up", "down", "left", "right"):
-            raise ValueError(f"direction must be up|down|left|right, got {direction!r}")
-        m_swipes = self._require_non_neg_int(max_swipes, "max_swipes")
-        if m_swipes > 15:
-            raise ValueError(f"max_swipes must be in 0..15, got {m_swipes}")
-        obs_mode, eff_settle = self._validate_observe_after(observe_after, settle_sec)
-
-        t0 = time.perf_counter()
-        swipes_done = 0
-        prev_hash = ""
-        end_of_list = False
-        last_snap: UiSnapshot | None = None
-
-        for attempt in range(m_swipes + 1):
-            if cancel_token is not None:
-                cancel_token.check()
-            if attempt > 0 and eff_settle > 0.0:
-                snap = self._wait_ui_settled(settle_sec=eff_settle, cancel_token=cancel_token)
-            else:
-                snap = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
-            last_snap = snap
-            if snap.text_omitted and (c_text is not None or c_desc is not None):
-                return {
-                    "found": False,
-                    "swipes": swipes_done,
-                    "end_of_list": False,
-                    "text_omitted": True,
-                    "degraded_from": snap.degraded_from,
-                    "degraded_reason": snap.degraded_reason,
-                    "ui_epoch": snap.ui_epoch,
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                }
-            matches = snap.find_matches(text=c_text, desc=c_desc, res_id=c_res_id, exact=exact)
-            if matches:
-                matches.sort(key=lambda e: (0 if (e.clickable or e.editable) else 1, e.area))
-                best = matches[0]
-                out: dict[str, Any] = {
-                    "found": True,
-                    "swipes": swipes_done,
-                    "ui_epoch": snap.ui_epoch,
-                    "element": best.compact_dict(),
-                    "tapped": False,
-                }
-                if tap_on_found:
-                    tap_res = self.tap(
-                        ref=best.ref,
-                        expected_epoch=snap.ui_epoch,
-                        observe_after=obs_mode,
-                        settle_sec=eff_settle,
-                        cancel_token=cancel_token,
-                    )
-                    out["tapped"] = True
-                    out["tap_result"] = tap_res
-                    out["ui_epoch"] = tap_res.get("ui_epoch", self.ui_epoch)
-                out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-                return out
-
-            if attempt > 0 and snap.ui_hash and snap.ui_hash == prev_hash:
-                end_of_list = True
-                break
-            prev_hash = snap.ui_hash
-            if attempt >= m_swipes:
-                break
-
-            self.swipe(
-                direction=direction,
-                distance_ratio=distance_ratio,
-                duration_ms=duration_ms,
-                cancel_token=cancel_token,
-            )
-            swipes_done += 1
-            if eff_settle > 0.0:
-                cancellable_sleep(cancel_token, eff_settle)
-
-        out_miss: dict[str, Any] = {
-            "found": False,
-            "swipes": swipes_done,
-            "end_of_list": end_of_list,
-            "ui_epoch": last_snap.ui_epoch if last_snap is not None else self.ui_epoch,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
-        if last_snap is not None and last_snap.text_omitted:
-            out_miss["text_omitted"] = True
-            out_miss["degraded_from"] = last_snap.degraded_from
-            out_miss["degraded_reason"] = last_snap.degraded_reason
-        return out_miss
+        return _scroll_find_impl(
+            self,
+            text=text,
+            desc=desc,
+            res_id=res_id,
+            exact=exact,
+            direction=direction,
+            max_swipes=max_swipes,
+            distance_ratio=distance_ratio,
+            duration_ms=duration_ms,
+            settle_sec=settle_sec,
+            tap_on_found=tap_on_found,
+            observe_after=observe_after,
+            cancel_token=cancel_token,
+        )
 
     def collect_list(
         self,
@@ -2193,165 +2461,22 @@ class PhoneController:
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
         """Scroll and aggregate deduplicated list items locally across pages within `max_chars` budget."""
-        if direction not in ("up", "down", "left", "right"):
-            raise ValueError(f"direction must be up|down|left|right, got {direction!r}")
-        m_pages = _require_int(max_pages, "max_pages", min_val=1)
-        if m_pages > 10:
-            raise ValueError(f"max_pages must be in 1..10, got {m_pages}")
-        m_items = _require_int(max_items, "max_items", min_val=1)
-        if m_items > 100:
-            raise ValueError(f"max_items must be in 1..100, got {m_items}")
-        char_cap = self.config.ui.max_chars if max_chars is None else _require_int(max_chars, "max_chars", min_val=256)
-        if char_cap > 32768:
-            raise ValueError(f"max_chars must be in 256..32768, got {char_cap}")
-        _, eff_settle = self._validate_observe_after("none", settle_sec)
-
-        t0 = time.perf_counter()
-        items: list[dict[str, Any]] = []
-        item_keys: list[tuple[str, str, str]] = []
-        seen_keys: set[tuple[str, str, str]] = set()
-        pages_scanned = 0
-        swipes_done = 0
-        end_of_list = False
-        did_truncate = False
-        prev_hash = ""
-        last_snap: UiSnapshot | None = None
-        used_chars = 220
-
-        for page in range(m_pages):
-            if cancel_token is not None:
-                cancel_token.check()
-            if page > 0 and eff_settle > 0.0:
-                snap = self._wait_ui_settled(settle_sec=eff_settle, cancel_token=cancel_token)
-            else:
-                snap = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
-            last_snap = snap
-            pages_scanned += 1
-
-            if snap.text_omitted:
-                break
-            if page > 0 and snap.ui_hash and snap.ui_hash == prev_hash:
-                end_of_list = True
-                break
-            prev_hash = snap.ui_hash
-
-            new_on_page = 0
-            hit_cap = False
-            for el in snap.elements:
-                if clickable_only and not (el.clickable or el.editable):
-                    continue
-                if not (el.text or el.desc):
-                    continue
-                key = (el.text, el.desc, el.res_id)
-                if key in seen_keys:
-                    continue
-                if len(items) >= m_items:
-                    did_truncate = True
-                    hit_cap = True
-                    break
-                entry: dict[str, Any] = {"page": page}
-                if el.text:
-                    entry["text"] = el.text
-                if el.desc:
-                    entry["desc"] = el.desc
-                if el.res_id:
-                    entry["id"] = el.res_id
-                if el.clickable:
-                    entry["clickable"] = True
-                entry_len = len(json.dumps(entry, ensure_ascii=False, separators=(",", ":"))) + 16
-                if used_chars + entry_len > char_cap and items:
-                    did_truncate = True
-                    hit_cap = True
-                    break
-                seen_keys.add(key)
-                items.append(entry)
-                item_keys.append(key)
-                used_chars += entry_len
-                new_on_page += 1
-
-            if hit_cap:
-                break
-            if page > 0 and new_on_page == 0:
-                end_of_list = True
-                break
-            if page + 1 >= m_pages:
-                break
-
-            self.swipe(
-                direction=direction,
-                distance_ratio=distance_ratio,
-                duration_ms=duration_ms,
-                cancel_token=cancel_token,
-            )
-            swipes_done += 1
-            if eff_settle > 0.0:
-                cancellable_sleep(cancel_token, eff_settle)
-
-        # Attach live `#ref` ONLY to items still visible on the final snapshot (prevents stale off-screen taps)
-        if last_snap is not None:
-            live_refs: dict[tuple[str, str, str], int] = {}
-            for el in last_snap.elements:
-                if clickable_only and not (el.clickable or el.editable):
-                    continue
-                live_refs.setdefault((el.text, el.desc, el.res_id), el.ref)
-            for key, entry in zip(item_keys, items):
-                if key in live_refs:
-                    entry["ref"] = live_refs[key]
-
-        out_cl: dict[str, Any] = {
-            "ok": True,
-            "pages_scanned": pages_scanned,
-            "swipes": swipes_done,
-            "count": len(items),
-            "end_of_list": end_of_list,
-            "truncated": did_truncate,
-            "ui_epoch": last_snap.ui_epoch if last_snap is not None else self.ui_epoch,
-            "items": items,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
-        if last_snap is not None and last_snap.text_omitted:
-            out_cl["text_omitted"] = True
-            out_cl["degraded_from"] = last_snap.degraded_from
-            out_cl["degraded_reason"] = last_snap.degraded_reason
-        return out_cl
+        return _collect_list_impl(
+            self,
+            direction=direction,
+            max_pages=max_pages,
+            max_items=max_items,
+            max_chars=max_chars,
+            distance_ratio=distance_ratio,
+            duration_ms=duration_ms,
+            settle_sec=settle_sec,
+            clickable_only=clickable_only,
+            cancel_token=cancel_token,
+        )
 
     @staticmethod
     def _validate_plan_expect(expect: dict[str, Any], step_i: int) -> dict[str, Any]:
-        """Strictly validate a plan step's `expect` object upfront before touching the phone (C3)."""
-        allowed_keys = {"package", "text", "desc", "res_id", "ime_visible", "exact", "timeout_sec"}
-        unknown = set(expect.keys()) - allowed_keys
-        if unknown:
-            raise ValueError(f"Plan step #{step_i} expect has unknown keys: {sorted(unknown)}")
-        clean: dict[str, Any] = {}
-        for k in ("package", "text", "desc", "res_id"):
-            v = expect.get(k)
-            if v is not None:
-                if not isinstance(v, str) or not v.strip():
-                    raise ValueError(f"Plan step #{step_i} expect.{k} must be a non-empty string")
-                clean[k] = v.strip()
-        if "exact" in expect and expect["exact"] is not None:
-            if not isinstance(expect["exact"], bool):
-                raise ValueError(f"Plan step #{step_i} expect.exact must be a boolean")
-            clean["exact"] = expect["exact"]
-        else:
-            clean["exact"] = False
-        if "ime_visible" in expect and expect["ime_visible"] is not None:
-            if not isinstance(expect["ime_visible"], bool):
-                raise ValueError(f"Plan step #{step_i} expect.ime_visible must be a boolean")
-            clean["ime_visible"] = expect["ime_visible"]
-        if "timeout_sec" in expect and expect["timeout_sec"] is not None:
-            tv = expect["timeout_sec"]
-            if isinstance(tv, bool) or not isinstance(tv, (int, float)) or not math.isfinite(float(tv)):
-                raise ValueError(f"Plan step #{step_i} expect.timeout_sec must be a finite number")
-            tf = float(tv)
-            if not (0.0 <= tf <= 10.0):
-                raise ValueError(f"Plan step #{step_i} expect.timeout_sec must be in [0.0, 10.0], got {tf}")
-            clean["timeout_sec"] = tf
-        else:
-            clean["timeout_sec"] = 1.5
-        if not any(k in clean for k in ("package", "text", "desc", "res_id", "ime_visible")):
-            raise ValueError(f"Plan step #{step_i} expect must specify at least one condition")
-        return clean
+        return _validate_plan_expect_impl(expect, step_i)
 
     def _check_plan_expect(
         self,
@@ -2359,58 +2484,11 @@ class PhoneController:
         *,
         cancel_token: CancelLike | None,
     ) -> tuple[bool, dict[str, Any]]:
-        """Evaluate a pre-validated fail-fast step assertion (`package`, `text`, `desc`, `res_id`, `ime_visible`)."""
-        e_pkg = expect.get("package")
-        e_text = expect.get("text")
-        e_desc = expect.get("desc")
-        e_res_id = expect.get("res_id")
-        e_ime = expect.get("ime_visible")
-        e_exact = bool(expect.get("exact", False))
-        e_timeout = float(expect.get("timeout_sec", 1.5))
-
-        if e_pkg is not None or e_text is not None or e_desc is not None or e_res_id is not None:
-            wres = self.wait_for(
-                text=e_text,
-                desc=e_desc,
-                res_id=e_res_id,
-                package=e_pkg,
-                exact=e_exact,
-                timeout_sec=max(0.1, e_timeout),
-                poll_interval_sec=0.25,
-                cancel_token=cancel_token,
-            )
-            if not wres.get("found"):
-                return False, {"reason": "expect_wait_timeout", "expect": expect, "wait": wres}
-
-        if e_ime is not None:
-            deadline = time.monotonic() + e_timeout
-            while True:
-                st = self.state(cancel_token=cancel_token)
-                if st.ime_visible == e_ime:
-                    break
-                rem = deadline - time.monotonic()
-                if rem <= 0.0:
-                    return False, {"reason": "expect_ime_mismatch", "expected": e_ime, "actual": st.ime_visible}
-                cancellable_sleep(cancel_token, min(0.2, rem))
-
-        return True, {"ok": True}
+        return _check_plan_expect_impl(self, expect, cancel_token=cancel_token)
 
     @staticmethod
     def _matches_nonfinal_irreversible_text(text: str, desc: str, res_id: str) -> str | None:
-        """Check whether a non-final tap target matches irreversible/commit/confirm keywords or sensitive res_id."""
-        probe_text = f"{text} {desc}".replace(" · ", " ").lower()
-        probe_compact = probe_text.replace(" ", "")
-        for kw in _PLAN_IRREVERSIBLE_NONFINAL_KEYWORDS:
-            k = kw.lower()
-            if k in probe_text or (not k.isascii() and k in probe_compact):
-                return kw
-        gen = ActionGuard._matches_generic_confirm(probe_text)
-        if gen is not None:
-            return gen
-        rid_hit = matches_sensitive_res_id(res_id, include_commit_tokens=True)
-        if rid_hit is not None:
-            return f"res_id:{rid_hit}"
-        return None
+        return _matches_nonfinal_irreversible_text_impl(text, desc, res_id)
 
     def run_plan(
         self,
@@ -2421,587 +2499,13 @@ class PhoneController:
         max_steps: int = 5,
         cancel_token: CancelLike | None = None,
     ) -> dict[str, Any]:
-        """Execute a controlled speculative micro-plan (2-3 steps typical, hard cap 5) under 5 safety laws.
-
-        Laws enforced:
-        1) Hard cap `1 <= len(steps) <= max_steps <= 5`.
-        2) NO batch `confirm_token` (sensitive actions must be confirmed individually).
-        3) NO stale `#ref` in steps with `idx >= 1` (use text/desc/res_id locators after step 0).
-        4) Irreversibility fence: non-final steps cannot submit, press any submit key, use blind coordinate
-           taps or short swipes, or tap commit/send/delete/confirm targets (verified both upfront and at runtime).
-        5) Per-step fresh `ActionGuard` + atomic halt on `GuardBlockedError` or failed `expect` assertions.
-        """
-        cap = _require_int(max_steps, "max_steps", min_val=1)
-        if cap > 5:
-            raise ValueError(f"max_steps must be in 1..5, got {cap}")
-        if isinstance(steps, (str, bytes)) or not steps:
-            raise ValueError("steps must be a non-empty list of step objects")
-        step_list = list(steps)
-        if len(step_list) > cap:
-            raise ValueError(f"phone_plan hard cap is {cap} steps, got {len(step_list)}")
-        obs_mode, base_settle = self._validate_observe_after(observe_after, settle_sec)
-
-        allowed_ops = frozenset(
-            {
-                "tap",
-                "double_tap",
-                "swipe",
-                "input",
-                "key",
-                "wait",
-                "launch",
-                "open_deeplink",
-                "open_setting",
-                "open_search",
-                "sleep",
-            }
-        )
-
-        def _p_bool(d: dict[str, Any], key: str, default: bool, step_i: int) -> bool:
-            v = d.get(key)
-            if v is None:
-                return default
-            if not isinstance(v, bool):
-                raise ValueError(f"Plan step #{step_i} {key!r} must be a boolean, got {v!r}")
-            return v
-
-        def _p_int(d: dict[str, Any], key: str, default: int | None, step_i: int) -> int | None:
-            v = d.get(key)
-            if v is None:
-                return default
-            if isinstance(v, bool) or not isinstance(v, int):
-                raise ValueError(f"Plan step #{step_i} {key!r} must be an integer, got {v!r}")
-            return v
-
-        def _p_num(d: dict[str, Any], key: str, default: float | None, step_i: int) -> float | None:
-            v = d.get(key)
-            if v is None:
-                return default
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
-                raise ValueError(f"Plan step #{step_i} {key!r} must be a finite number, got {v!r}")
-            return float(v)
-
-        def _p_opt_str(d: dict[str, Any], key: str, step_i: int) -> str | None:
-            v = d.get(key)
-            if v is None:
-                return None
-            if not isinstance(v, str) or not v.strip():
-                raise ValueError(f"Plan step #{step_i} {key!r} must be a non-empty string, got {v!r}")
-            return v.strip()
-
-        def _p_req_str(d: dict[str, Any], key: str, step_i: int, *, allow_empty: bool = False) -> str:
-            if key not in d or not isinstance(d[key], str):
-                raise ValueError(f"Plan step #{step_i} requires string {key!r}")
-            if not allow_empty and not d[key].strip():
-                raise ValueError(f"Plan step #{step_i} {key!r} must not be empty")
-            return d[key] if allow_empty else d[key].strip()
-
-        # Upfront strict schema + Laws 1-4 validation BEFORE touching the phone (C3)
-        validated_expects: list[dict[str, Any] | None] = []
-        validated_settles: list[float] = []
-        for idx, step in enumerate(step_list):
-            if not isinstance(step, dict):
-                raise ValueError(f"Plan step #{idx} must be a dict, got {type(step).__name__}")
-            op = step.get("op")
-            if not isinstance(op, str) or op not in allowed_ops:
-                raise ValueError(f"Plan step #{idx} has unsupported op {op!r}; allowed: {sorted(allowed_ops)}")
-            # Law 2: Never allow confirm_token in speculative batches
-            if step.get("confirm_token"):
-                raise ValueError(
-                    f"Plan step #{idx} cannot specify confirm_token; sensitive actions must be confirmed individually"
-                )
-            st_settle = _p_num(step, "settle_sec", base_settle, idx)
-            assert st_settle is not None
-            if not (0.0 <= st_settle <= 5.0):
-                raise ValueError(f"Plan step #{idx} settle_sec must be in [0.0, 5.0]")
-            validated_settles.append(st_settle)
-
-            exp = step.get("expect")
-            if exp is not None:
-                if not isinstance(exp, dict):
-                    raise ValueError(f"Plan step #{idx} 'expect' must be an object")
-                validated_expects.append(self._validate_plan_expect(exp, idx))
-            else:
-                validated_expects.append(None)
-
-            step_ref = _p_int(step, "ref", None, idx)
-            _p_int(step, "expected_epoch", None, idx)
-            # Law 3: Never allow stale #ref in step index >= 1
-            if idx >= 1 and step_ref is not None:
-                raise ValueError(
-                    f"Plan step #{idx} cannot use #ref because earlier steps mutate the UI tree; use text/desc/res_id locator"
-                )
-
-            is_final = idx == len(step_list) - 1
-            if op in ("tap", "double_tap"):
-                tx = _p_num(step, "x", None, idx)
-                ty = _p_num(step, "y", None, idx)
-                t_text = _p_opt_str(step, "text", idx)
-                t_desc = _p_opt_str(step, "desc", idx)
-                t_rid = _p_opt_str(step, "res_id", idx)
-                _p_bool(step, "exact", False, idx)
-                t_norm = _p_bool(step, "normalized", False, idx)
-                if op == "tap":
-                    lp = _p_int(step, "long_press_ms", 0, idx)
-                    assert lp is not None
-                    self._require_non_neg_int(lp, "long_press_ms")
-                else:
-                    iv = _p_int(step, "interval_ms", 80, idx)
-                    assert iv is not None
-                    self._require_non_neg_int(iv, "interval_ms")
-                has_coords = tx is not None or ty is not None
-                has_loc = any(v is not None for v in (step_ref, t_text, t_desc, t_rid))
-                if has_coords and (tx is None or ty is None):
-                    raise ValueError(f"Plan step #{idx} {op} requires both x and y when specifying coordinates")
-                if not has_loc and not (tx is not None and ty is not None):
-                    raise ValueError(f"Plan step #{idx} {op} requires (x, y), ref, or text/desc/res_id")
-                if tx is not None and ty is not None:
-                    if t_norm:
-                        if not (0.0 <= tx <= 1.0 and 0.0 <= ty <= 1.0):
-                            raise ValueError(
-                                f"Plan step #{idx} {op} normalized coordinates must be in [0, 1], got ({tx}, {ty})"
-                            )
-                    elif tx < 0.0 or ty < 0.0:
-                        raise ValueError(
-                            f"Plan step #{idx} {op} pixel coordinates must be non-negative, got ({tx}, {ty})"
-                        )
-                if not is_final:
-                    if has_coords and not has_loc:
-                        raise ValueError(
-                            f"Non-final plan step #{idx} cannot use blind (x, y) coordinates (irreversibility fence)"
-                        )
-                    probe_t = t_text or ""
-                    probe_d = t_desc or ""
-                    probe_r = t_rid or ""
-                    if idx == 0 and step_ref is not None:
-                        with self._mu:
-                            el0 = self._ui_cache.find_by_ref(step_ref) if self._ui_cache is not None else None
-                        if el0 is not None:
-                            probe_t = f"{probe_t} {el0.text}".strip()
-                            probe_d = f"{probe_d} {el0.desc}".strip()
-                            probe_r = probe_r or el0.res_id
-                    hit_kw = self._matches_nonfinal_irreversible_text(probe_t, probe_d, probe_r)
-                    if hit_kw is not None:
-                        raise ValueError(
-                            f"Non-final plan step #{idx} targets irreversible/confirm keyword {hit_kw!r} (irreversibility fence)"
-                        )
-            elif op == "swipe":
-                s_dir = _p_opt_str(step, "direction", idx)
-                sx1 = _p_num(step, "x1", None, idx)
-                sy1 = _p_num(step, "y1", None, idx)
-                sx2 = _p_num(step, "x2", None, idx)
-                sy2 = _p_num(step, "y2", None, idx)
-                s_norm = _p_bool(step, "normalized", False, idx)
-                s_dist = _p_num(step, "distance_ratio", 0.55, idx)
-                s_dur = _p_int(step, "duration_ms", 280, idx)
-                assert s_dist is not None and s_dur is not None
-                self._require_non_neg_int(s_dur, "duration_ms")
-                if s_dir is not None:
-                    if s_dir not in ("up", "down", "left", "right"):
-                        raise ValueError(f"Plan step #{idx} swipe direction invalid: {s_dir!r}")
-                elif None not in (sx1, sy1, sx2, sy2):
-                    assert sx1 is not None and sy1 is not None and sx2 is not None and sy2 is not None
-                    if s_norm:
-                        if not all(0.0 <= c <= 1.0 for c in (sx1, sy1, sx2, sy2)):
-                            raise ValueError(
-                                f"Plan step #{idx} swipe normalized coordinates must be in [0, 1], got ({sx1}, {sy1}, {sx2}, {sy2})"
-                            )
-                    elif any(c < 0.0 for c in (sx1, sy1, sx2, sy2)):
-                        raise ValueError(
-                            f"Plan step #{idx} swipe pixel coordinates must be non-negative, got ({sx1}, {sy1}, {sx2}, {sy2})"
-                        )
-                    span = math.hypot(sx2 - sx1, sy2 - sy1)
-                    if not is_final and ((s_norm and span < 0.15) or (not s_norm and span < 80.0)):
-                        raise ValueError(
-                            f"Non-final plan step #{idx} short coordinate swipe blocked (irreversibility fence)"
-                        )
-                else:
-                    raise ValueError(f"Plan step #{idx} swipe requires direction or (x1, y1, x2, y2)")
-            elif op == "input":
-                _p_req_str(step, "text", idx, allow_empty=True)
-                in_loc_text = _p_opt_str(step, "locator_text", idx)
-                in_desc = _p_opt_str(step, "desc", idx)
-                in_rid = _p_opt_str(step, "res_id", idx)
-                in_strat = _p_opt_str(step, "strategy", idx) or "auto"
-                if in_strat not in ("auto", "clipboard", "adb_keyboard", "ascii"):
-                    raise ValueError(f"Plan step #{idx} input strategy invalid: {in_strat!r}")
-                _p_bool(step, "clear_first", False, idx)
-                is_sub = _p_bool(step, "submit", False, idx)
-                _p_bool(step, "clear_clipboard_after", False, idx)
-                _p_bool(step, "restore_clipboard", False, idx)
-                if not is_final:
-                    if is_sub:
-                        raise ValueError(f"Non-final plan step #{idx} cannot set submit=true (irreversibility fence)")
-                    if any(v is not None for v in (step_ref, in_loc_text, in_desc, in_rid)):
-                        probe_t = in_loc_text or ""
-                        probe_d = in_desc or ""
-                        probe_r = in_rid or ""
-                        if idx == 0 and step_ref is not None:
-                            with self._mu:
-                                el0 = self._ui_cache.find_by_ref(step_ref) if self._ui_cache is not None else None
-                            if el0 is not None:
-                                probe_t = f"{probe_t} {el0.text}".strip()
-                                probe_d = f"{probe_d} {el0.desc}".strip()
-                                probe_r = probe_r or el0.res_id
-                        hit_kw = self._matches_nonfinal_irreversible_text(probe_t, probe_d, probe_r)
-                        if hit_kw is not None:
-                            raise ValueError(
-                                f"Non-final plan step #{idx} input target matches irreversible/confirm keyword {hit_kw!r} (irreversibility fence)"
-                            )
-            elif op == "key":
-                raw_k = step.get("key")
-                if raw_k is None or isinstance(raw_k, bool):
-                    raise ValueError(f"Plan step #{idx} op='key' requires string/int 'key'")
-                kc = resolve_keycode(raw_k).lower()
-                _p_bool(step, "long_press", False, idx)
-                if not is_final and kc in SUBMIT_KEYS:
-                    raise ValueError(f"Non-final plan step #{idx} cannot press submit key {kc!r} (irreversibility fence)")
-            elif op == "wait":
-                w_t = _p_opt_str(step, "text", idx)
-                w_d = _p_opt_str(step, "desc", idx)
-                w_r = _p_opt_str(step, "res_id", idx)
-                w_p = _p_opt_str(step, "package", idx)
-                if not any(v is not None for v in (w_t, w_d, w_r, w_p)):
-                    raise ValueError(f"Plan step #{idx} wait requires text, desc, res_id, or package")
-                _p_bool(step, "exact", False, idx)
-                wt = _p_num(step, "timeout_sec", 5.0, idx)
-                wi = _p_num(step, "poll_interval_sec", 0.35, idx)
-                assert wt is not None and wi is not None
-                if not (0.0 < wt <= 300.0) or not (0.0 < wi <= 30.0):
-                    raise ValueError(f"Plan step #{idx} wait timeout_sec/poll_interval_sec out of range")
-            elif op == "launch":
-                _p_req_str(step, "app", idx)
-            elif op == "open_deeplink":
-                dl_app = _p_req_str(step, "app", idx)
-                dl_route = _p_req_str(step, "route", idx)
-                dl_params = step.get("params")
-                if dl_params is not None and not isinstance(dl_params, dict):
-                    raise ValueError(f"Plan step #{idx} open_deeplink 'params' must be an object")
-                build_safe_deeplink(dl_app, dl_route, dl_params)
-            elif op == "open_setting":
-                st_name = _p_req_str(step, "setting", idx)
-                st_pkg = _p_opt_str(step, "package", idx)
-                act_name = resolve_setting_action(st_name)
-                if act_name == "android.settings.APPLICATION_DETAILS_SETTINGS":
-                    validate_package_name(st_pkg)
-            elif op == "open_search":
-                pass
-            else:  # op == "sleep"
-                sec = _p_num(step, "seconds", 0.3, idx)
-                assert sec is not None
-                if not (0.0 <= sec <= 5.0):
-                    raise ValueError(f"Plan step #{idx} sleep seconds must be in [0.0, 5.0]")
-
-        t0 = time.perf_counter()
-        plan_before_state = self.state(cancel_token=cancel_token)
-        with self._mu:
-            plan_before_ui = self._ui_cache
-        step_results: list[dict[str, Any]] = []
-
-        for idx, step in enumerate(step_list):
-            if cancel_token is not None:
-                cancel_token.check()
-            op = str(step["op"])
-            step_settle = validated_settles[idx]
-            is_final = idx == len(step_list) - 1
-
-            try:
-                # Atomic runtime Law 4 irreversibility fence + ref-bound execution under self._mu (C3/R2-H2/R2B-C1/R2B-M4)
-                needs_rt_fence = not is_final and (
-                    op in ("tap", "double_tap")
-                    or (
-                        op == "input"
-                        and any(
-                            step.get(k) is not None
-                            for k in ("ref", "locator_text", "desc", "res_id")
-                        )
-                    )
-                )
-                if needs_rt_fence:
-                    loc_text = _p_opt_str(step, "locator_text", idx) if op == "input" else _p_opt_str(step, "text", idx)
-                    rt_hit: str | None = None
-                    with self._mu:
-                        s_ref = _p_int(step, "ref", None, idx)
-                        s_epoch = _p_int(step, "expected_epoch", None, idx)
-                        resolved_el = self._resolve_target_element(
-                            ref=s_ref,
-                            expected_epoch=s_epoch,
-                            text=loc_text,
-                            desc=_p_opt_str(step, "desc", idx),
-                            res_id=_p_opt_str(step, "res_id", idx),
-                            exact=(False if op == "input" else _p_bool(step, "exact", False, idx)),
-                            cancel_token=cancel_token,
-                        )
-                        guard_snap = self._ensure_ui_for_guard(
-                            cancel_token=cancel_token,
-                            preserve_cache=True,
-                        )
-                        if s_ref is not None:
-                            self._verify_live_ref_target(s_ref, resolved_el, guard_snap)
-                        rx, ry = resolved_el.center
-                        snap_for_cov = guard_snap or self._ui_cache
-                        cov_els = snap_for_cov.elements_at(rx, ry) if snap_for_cov is not None else []
-                        rt_candidates: list[UiElement] = [resolved_el]
-                        seen_cands: set[int] = {id(resolved_el)}
-                        for ce in cov_els:
-                            if id(ce) in seen_cands:
-                                continue
-                            if not ce.scrollable and (
-                                ce.clickable or ce.long_clickable or ce.editable or ce.checkable or ce.password
-                            ):
-                                seen_cands.add(id(ce))
-                                rt_candidates.append(ce)
-                        for cand in rt_candidates:
-                            if cand.password:
-                                rt_hit = "password"
-                                break
-                            rt_hit = self._matches_nonfinal_irreversible_text(cand.text, cand.desc, cand.res_id)
-                            if rt_hit is not None:
-                                break
-                        if rt_hit is None:
-                            bound_epoch = (
-                                s_epoch
-                                if s_epoch is not None
-                                else (self._ui_cache.ui_epoch if self._ui_cache is not None else None)
-                            )
-                            if op == "tap":
-                                lp = _p_int(step, "long_press_ms", 0, idx)
-                                assert lp is not None
-                                res = self.tap(
-                                    ref=resolved_el.ref,
-                                    expected_epoch=bound_epoch,
-                                    long_press_ms=lp,
-                                    cancel_token=cancel_token,
-                                )
-                            elif op == "double_tap":
-                                iv = _p_int(step, "interval_ms", 80, idx)
-                                assert iv is not None
-                                res = self.double_tap(
-                                    ref=resolved_el.ref,
-                                    expected_epoch=bound_epoch,
-                                    interval_ms=iv,
-                                    cancel_token=cancel_token,
-                                )
-                            else:  # op == "input"
-                                res = self.input_text(
-                                    _p_req_str(step, "text", idx, allow_empty=True),
-                                    ref=resolved_el.ref,
-                                    expected_epoch=bound_epoch,
-                                    strategy=_p_opt_str(step, "strategy", idx) or "auto",
-                                    clear_first=_p_bool(step, "clear_first", False, idx),
-                                    submit=_p_bool(step, "submit", False, idx),
-                                    clear_clipboard_after=_p_bool(step, "clear_clipboard_after", False, idx),
-                                    restore_clipboard=_p_bool(step, "restore_clipboard", False, idx),
-                                    cancel_token=cancel_token,
-                                )
-                    if rt_hit is not None:
-                        step_results.append(
-                            {
-                                "index": idx,
-                                "op": op,
-                                "ok": False,
-                                "error": "irreversibility_fence",
-                                "message": f"Non-final step #{idx} resolved to irreversible/confirm target ({rt_hit!r})",
-                            }
-                        )
-                        return self._finalize_plan_result(
-                            ok=False,
-                            total_steps=len(step_list),
-                            completed_steps=idx,
-                            failed_step_index=idx,
-                            error="irreversibility_fence",
-                            message=f"Non-final plan step #{idx} resolved to irreversible/confirm target ({rt_hit!r})",
-                            step_results=step_results,
-                            observe_after=obs_mode,
-                            before_state=plan_before_state,
-                            before_ui=plan_before_ui,
-                            started_at=t0,
-                            cancel_token=cancel_token,
-                        )
-                elif op == "tap":
-                    lp = _p_int(step, "long_press_ms", 0, idx)
-                    assert lp is not None
-                    res = self.tap(
-                        x=_p_num(step, "x", None, idx),
-                        y=_p_num(step, "y", None, idx),
-                        ref=_p_int(step, "ref", None, idx),
-                        expected_epoch=_p_int(step, "expected_epoch", None, idx),
-                        text=_p_opt_str(step, "text", idx),
-                        desc=_p_opt_str(step, "desc", idx),
-                        res_id=_p_opt_str(step, "res_id", idx),
-                        exact=_p_bool(step, "exact", False, idx),
-                        normalized=_p_bool(step, "normalized", False, idx),
-                        long_press_ms=lp,
-                        cancel_token=cancel_token,
-                    )
-                elif op == "double_tap":
-                    iv = _p_int(step, "interval_ms", 80, idx)
-                    assert iv is not None
-                    res = self.double_tap(
-                        x=_p_num(step, "x", None, idx),
-                        y=_p_num(step, "y", None, idx),
-                        ref=_p_int(step, "ref", None, idx),
-                        expected_epoch=_p_int(step, "expected_epoch", None, idx),
-                        text=_p_opt_str(step, "text", idx),
-                        desc=_p_opt_str(step, "desc", idx),
-                        res_id=_p_opt_str(step, "res_id", idx),
-                        exact=_p_bool(step, "exact", False, idx),
-                        normalized=_p_bool(step, "normalized", False, idx),
-                        interval_ms=iv,
-                        cancel_token=cancel_token,
-                    )
-                elif op == "swipe":
-                    dur = _p_int(step, "duration_ms", 280, idx)
-                    dist = _p_num(step, "distance_ratio", 0.55, idx)
-                    assert dur is not None and dist is not None
-                    res = self.swipe(
-                        direction=_p_opt_str(step, "direction", idx),
-                        x1=_p_num(step, "x1", None, idx),
-                        y1=_p_num(step, "y1", None, idx),
-                        x2=_p_num(step, "x2", None, idx),
-                        y2=_p_num(step, "y2", None, idx),
-                        normalized=_p_bool(step, "normalized", False, idx),
-                        distance_ratio=dist,
-                        duration_ms=dur,
-                        cancel_token=cancel_token,
-                    )
-                elif op == "input":
-                    res = self.input_text(
-                        _p_req_str(step, "text", idx, allow_empty=True),
-                        ref=_p_int(step, "ref", None, idx),
-                        expected_epoch=_p_int(step, "expected_epoch", None, idx),
-                        locator_text=_p_opt_str(step, "locator_text", idx),
-                        desc=_p_opt_str(step, "desc", idx),
-                        res_id=_p_opt_str(step, "res_id", idx),
-                        strategy=_p_opt_str(step, "strategy", idx) or "auto",
-                        clear_first=_p_bool(step, "clear_first", False, idx),
-                        submit=_p_bool(step, "submit", False, idx),
-                        clear_clipboard_after=_p_bool(step, "clear_clipboard_after", False, idx),
-                        restore_clipboard=_p_bool(step, "restore_clipboard", False, idx),
-                        cancel_token=cancel_token,
-                    )
-                elif op == "key":
-                    res = self.key(
-                        step["key"],
-                        long_press=_p_bool(step, "long_press", False, idx),
-                        cancel_token=cancel_token,
-                    )
-                elif op == "wait":
-                    wt = _p_num(step, "timeout_sec", 5.0, idx)
-                    wi = _p_num(step, "poll_interval_sec", 0.35, idx)
-                    assert wt is not None and wi is not None
-                    res = self.wait_for(
-                        text=_p_opt_str(step, "text", idx),
-                        desc=_p_opt_str(step, "desc", idx),
-                        res_id=_p_opt_str(step, "res_id", idx),
-                        package=_p_opt_str(step, "package", idx),
-                        exact=_p_bool(step, "exact", False, idx),
-                        timeout_sec=wt,
-                        poll_interval_sec=wi,
-                        cancel_token=cancel_token,
-                    )
-                    if not res.get("found"):
-                        step_results.append({"index": idx, "op": op, "ok": False, "result": res})
-                        return self._finalize_plan_result(
-                            ok=False,
-                            total_steps=len(step_list),
-                            completed_steps=idx,
-                            failed_step_index=idx,
-                            error="wait_timeout",
-                            message=f"Plan step #{idx} wait timed out",
-                            step_results=step_results,
-                            observe_after=obs_mode,
-                            before_state=plan_before_state,
-                            before_ui=plan_before_ui,
-                            started_at=t0,
-                            cancel_token=cancel_token,
-                        )
-                elif op == "launch":
-                    res = self.launch_app(_p_req_str(step, "app", idx), cancel_token=cancel_token)
-                elif op == "open_deeplink":
-                    res = self.open_deeplink(
-                        _p_req_str(step, "app", idx),
-                        _p_req_str(step, "route", idx),
-                        step.get("params"),
-                        cancel_token=cancel_token,
-                    )
-                elif op == "open_setting":
-                    res = self.open_setting(
-                        _p_req_str(step, "setting", idx),
-                        package=_p_opt_str(step, "package", idx),
-                        cancel_token=cancel_token,
-                    )
-                elif op == "open_search":
-                    res = self.open_global_search(cancel_token=cancel_token)
-                else:  # op == "sleep"
-                    sec = _p_num(step, "seconds", 0.3, idx)
-                    assert sec is not None
-                    cancellable_sleep(cancel_token, sec)
-                    res = {"ok": True, "action": "sleep", "seconds": sec}
-            except GuardBlockedError as exc:
-                conf = dict(exc.confirmation)
-                conf["completed_steps"] = idx
-                conf["failed_step_index"] = idx
-                conf["total_steps"] = len(step_list)
-                raise GuardBlockedError(str(exc), confirmation=conf) from exc
-            except TaskCancelledError:
-                raise
-            except (ElementNotFoundError, StaleElementError, AdbTransportError) as exc:
-                step_results.append({"index": idx, "op": op, "ok": False, "error": exc.code, "message": str(exc)})
-                return self._finalize_plan_result(
-                    ok=False,
-                    total_steps=len(step_list),
-                    completed_steps=idx,
-                    failed_step_index=idx,
-                    error=exc.code,
-                    message=str(exc),
-                    step_results=step_results,
-                    observe_after=obs_mode,
-                    before_state=plan_before_state,
-                    before_ui=plan_before_ui,
-                    started_at=t0,
-                    cancel_token=cancel_token,
-                )
-
-            step_results.append({"index": idx, "op": op, "ok": True, "result": res})
-
-            if not is_final and step_settle > 0.0 and op not in ("wait", "sleep"):
-                cancellable_sleep(cancel_token, step_settle)
-
-            exp_clean = validated_expects[idx]
-            if exp_clean is not None:
-                ok_exp, exp_detail = self._check_plan_expect(exp_clean, cancel_token=cancel_token)
-                if not ok_exp:
-                    step_results[-1]["expect_failed"] = exp_detail
-                    return self._finalize_plan_result(
-                        ok=False,
-                        total_steps=len(step_list),
-                        completed_steps=idx + 1,
-                        failed_step_index=idx,
-                        error="expect_failed",
-                        message=f"Plan step #{idx} post-assertion failed: {exp_detail.get('reason')}",
-                        step_results=step_results,
-                        observe_after=obs_mode,
-                        before_state=plan_before_state,
-                        before_ui=plan_before_ui,
-                        started_at=t0,
-                        cancel_token=cancel_token,
-                    )
-
-        if base_settle > 0.0 and obs_mode != "none":
-            cancellable_sleep(cancel_token, base_settle)
-        return self._finalize_plan_result(
-            ok=True,
-            total_steps=len(step_list),
-            completed_steps=len(step_list),
-            failed_step_index=None,
-            error=None,
-            message=None,
-            step_results=step_results,
-            observe_after=obs_mode,
-            before_state=plan_before_state,
-            before_ui=plan_before_ui,
-            started_at=t0,
+        """Execute a controlled speculative micro-plan (2-3 steps typical, hard cap 5) under 5 safety laws."""
+        return _run_plan_impl(
+            self,
+            steps,
+            settle_sec=settle_sec,
+            observe_after=observe_after,
+            max_steps=max_steps,
             cancel_token=cancel_token,
         )
 
@@ -3021,43 +2525,21 @@ class PhoneController:
         started_at: float,
         cancel_token: CancelLike | None,
     ) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "ok": ok,
-            "total_steps": total_steps,
-            "completed_steps": completed_steps,
-            "steps": step_results,
-            "elapsed_ms": round((time.perf_counter() - started_at) * 1000.0, 2),
-        }
-        if failed_step_index is not None:
-            out["failed_step_index"] = failed_step_index
-        if error is not None:
-            out["error"] = error
-        if message is not None:
-            out["message"] = message
-        if observe_after != "none":
-            try:
-                obs = self.observe(
-                    include_screenshot=False,
-                    ui_mode="auto",
-                    force_refresh=True,
-                    cancel_token=cancel_token,
-                )
-                out["state"] = obs.state.as_dict()
-                if obs.ui is not None:
-                    out["observation"] = compute_ui_diff(
-                        before_ui,
-                        obs.ui,
-                        before_state=before_state,
-                        after_state=obs.state,
-                        mode=observe_after,
-                        max_chars=self.config.ui.max_chars,
-                    )
-                    out["ui_epoch"] = obs.ui.ui_epoch
-            except TaskCancelledError:
-                raise
-            except AdbTransportError:
-                pass
-        return out
+        return _finalize_plan_result_impl(
+            self,
+            ok=ok,
+            total_steps=total_steps,
+            completed_steps=completed_steps,
+            failed_step_index=failed_step_index,
+            error=error,
+            message=message,
+            step_results=step_results,
+            observe_after=observe_after,
+            before_state=before_state,
+            before_ui=before_ui,
+            started_at=started_at,
+            cancel_token=cancel_token,
+        )
 
     def wait_for(
         self,
