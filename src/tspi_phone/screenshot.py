@@ -641,6 +641,7 @@ def capture_roi_screenshot(
     capabilities: PhoneCapabilities | None = None,
     include_base64: bool = False,
     runtime_dir: str | None = None,
+    screen_size: tuple[int, int] | None = None,
     som_elements: Any = None,
     cancel_token: CancelLike | None = None,
 ) -> tuple[ScreenshotResult, dict[str, Any]]:
@@ -669,12 +670,18 @@ def capture_roi_screenshot(
         config=native_cfg,
         capabilities=capabilities,
         fastcap_session=None,
+        screen_size=screen_size,
         cancel_token=cancel_token,
     )
     if im is None:
         raise AdbTransportError("Failed to decode native image for ROI crop")
 
     w, h = im.width, im.height
+    logical_w, logical_h = orig_w or w, orig_h or h
+    if screen_size is not None and screen_size[0] > 0 and screen_size[1] > 0:
+        logical_w, logical_h = screen_size[0], screen_size[1]
+        if w != h and logical_w != logical_h and (w > h) != (logical_w > logical_h):
+            logical_w, logical_h = logical_h, logical_w
     px1 = max(0, min(w - 2, int(round(x1 * w))))
     py1 = max(0, min(h - 2, int(round(y1 * h))))
     px2 = max(px1 + 2, min(w, int(round(x2 * w))))
@@ -689,13 +696,14 @@ def capture_roi_screenshot(
 
     # Translate intersecting SoM elements into crop-local coordinates if requested
     local_som: list[Any] | None = None
+    intersecting_orig: list[Any] = []
     if som_elements:
         from dataclasses import replace as _dc_replace
 
         cw = px2 - px1
         ch = py2 - py1
-        sx_nat = w / float(orig_w or w)
-        sy_nat = h / float(orig_h or h)
+        sx_nat = w / float(logical_w or w)
+        sy_nat = h / float(logical_h or h)
         local_som = []
         for el in som_elements:
             b = getattr(el, "bounds", None)
@@ -711,6 +719,7 @@ def capture_roi_screenshot(
             ib = min(py2, el_b) - py1
             if ir > il and ib > it:
                 local_som.append(_dc_replace(el, bounds=(il, it, ir, ib)))
+                intersecting_orig.append(el)
         orig_crop_w, orig_crop_h = cw, ch
     else:
         orig_crop_w, orig_crop_h = px2 - px1, py2 - py1
@@ -728,9 +737,11 @@ def capture_roi_screenshot(
         runtime_dir=runtime_dir,
         som_elements=local_som,
     )
-    roi_meta = {
+    roi_meta: dict[str, Any] = {
         "roi_normalized": [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)],
         "roi_pixels": [px1, py1, px2, py2],
         "full_screen": [w, h],
     }
+    if intersecting_orig:
+        roi_meta["elements"] = [el.compact_dict() for el in intersecting_orig]
     return res, roi_meta

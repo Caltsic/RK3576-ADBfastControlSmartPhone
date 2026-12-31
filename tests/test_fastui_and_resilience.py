@@ -463,7 +463,7 @@ def test_r2_fastcap_double_missing_precancelled_ensure_ready_and_doctor_warm_cle
                 return ShellResult(
                     "===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
                     "===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{1 u0 com.android.launcher/.Launcher}\n"
-                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.android.launcher/com.android.launcher.Launcher}\n",
+                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.android.launcher/com.android.launcher.Launcher}\n===END===\n",
                     "",
                     0,
                     2.0,

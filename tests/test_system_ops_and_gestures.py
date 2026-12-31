@@ -271,7 +271,7 @@ def test_controller_normalized_gestures_system_ops_and_fast_package_wait() -> No
                     f"===WM===\nPhysical size: 1000x2000\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
                     f"===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{{1 u0 {self.pkg}/.Main}}\n"
                     f"===WIN===\n  Window #1 Window{{1 u0 {self.pkg}/{self.pkg}.Main}}:\n    {fl}\n    isOnScreen=true\n"
-                    f"  mCurrentFocus=Window{{1 u0 {self.pkg}/{self.pkg}.Main}}\n",
+                    f"  mCurrentFocus=Window{{1 u0 {self.pkg}/{self.pkg}.Main}}\n===END===\n",
                     "",
                     0,
                     5.0,

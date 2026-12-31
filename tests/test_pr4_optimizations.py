@@ -96,6 +96,9 @@ def test_fastpath_spoken_normalization_short_video_and_anti_greedy(tmp_path: Pat
         def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
             return "3B157Q00CAX00000 device usb:1-1\n"
 
+        def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+            return b"<hierarchy rotation='0'></hierarchy>"
+
         def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
             self.cmds.append(shell_cmd)
             if "===WM===" in shell_cmd:
@@ -104,7 +107,7 @@ def test_fastpath_spoken_normalization_short_video_and_anti_greedy(tmp_path: Pat
                     f"===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
                     f"===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{{1 u0 com.ss.android.ugc.aweme/.Main}}\n"
                     f"===WIN===\n  Window #1 Window{{1 u0 com.ss.android.ugc.aweme/Main}}:\n    {fl}\n    isOnScreen=true\n"
-                    f"  mCurrentFocus=Window{{1 u0 com.ss.android.ugc.aweme/Main}}\n",
+                    f"  mCurrentFocus=Window{{1 u0 com.ss.android.ugc.aweme/Main}}\n===END===\n",
                     "",
                     0,
                     2.0,
@@ -209,7 +212,7 @@ def test_parallel_observe_concurrency_sibling_cancel_and_som_overlay(tmp_path: P
                 return ShellResult(
                     "===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
                     "===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{1 u0 com.demo/.Main}\n"
-                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.demo/Main}\n",
+                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.demo/Main}\n===END===\n",
                     "",
                     0,
                     10.0,
@@ -394,12 +397,15 @@ def test_transport_clean_eof_cancellation_cli_flags_and_launch_security_error(
         def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
             return "3B157Q00CAX00000 device usb:1-1\n"
 
+        def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+            return b"<hierarchy rotation='0'></hierarchy>"
+
         def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
             if "===WM===" in shell_cmd:
                 return ShellResult(
                     "===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
                     "===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{1 u0 com.android.launcher/.Launcher}\n"
-                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.android.launcher/Launcher}\n",
+                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.android.launcher/Launcher}\n===END===\n",
                     "",
                     0,
                     1.0,
@@ -654,7 +660,7 @@ def test_r2_fixes_exact_folded_match_interrupt_join_ascii_qmark_and_desc_rid(
                 return ShellResult(
                     "===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
                     "===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{1 u0 com.demo/.Main}\n"
-                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.demo/Main}\n",
+                    "===WIN===\n  mCurrentFocus=Window{1 u0 com.demo/Main}\n===END===\n",
                     "",
                     0,
                     1.0,

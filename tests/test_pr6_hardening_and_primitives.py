@@ -66,6 +66,7 @@ def _make_state_output(
         "    isOnScreen=true\n"
         f"  mCurrentFocus=Window{{1 u0 {wname}}}\n"
         f"  {ime}\n"
+        "===END===\n"
     )
 
 
@@ -914,3 +915,360 @@ def test_tier3_complex_benchmark_evaluators() -> None:
         (bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_plan", {"steps": []}, '{"ok":true}', 0.5, "DONE"),),
     )
     assert bh.evaluate_task("T14_skill_compile_speedup", t14_run, {"visible_texts": ["搜索", "泰山派微计划"]}).passed is True
+
+
+# ---------------------------------------------------------------------------
+# Reviewer 1 Adversarial Regressions (C1-C3, H1-H4, M1-M5, L1)
+# ---------------------------------------------------------------------------
+
+
+def test_c1_all_five_tier_b_bypass_vectors_blocked(tmp_path: Path) -> None:
+    checkout_xml = (
+        "<hierarchy rotation='0'>"
+        "<node bounds='[0,0][1264,2780]' class='android.widget.ScrollView' scrollable='true'>"
+        "<node text='收货地址' bounds='[40,120][500,220]' class='android.widget.Button' clickable='true' />"
+        "<node text='确定' bounds='[600,120][900,220]' class='android.widget.Button' clickable='true' />"
+        "<node resource-id='com.example.shop:id/btn_pay' bounds='[40,400][400,520]' class='android.widget.Button' clickable='true' />"
+        "<node text='立即支付' bounds='[100,2500][1100,2660]' class='android.widget.Button' clickable='true' />"
+        "</node></hierarchy>"
+    )
+    tr = _ScriptedTransport([checkout_xml])
+    with _make_ctrl(tr, tmp_path) as phone:
+        obs = phone.observe(include_screenshot=False)
+        assert obs.ui is not None
+
+        # Vector 1a: Blind coordinate tap landing inside full-screen ScrollView MUST block fail-closed
+        with pytest.raises(GuardBlockedError):
+            phone.tap(x=800, y=1500)
+
+        # Vector 1b: Unlabeled clickable widget with sensitive res_id ('btn_pay') MUST block
+        pay_btn = obs.ui.find_matches(res_id="btn_pay")[0]
+        with pytest.raises(GuardBlockedError):
+            phone.tap(ref=pay_btn.ref)
+
+        # Vector 2: Short/zero-distance coordinate swipe simulating tap MUST block; semantic direction scroll stays allowed
+        with pytest.raises(GuardBlockedError):
+            phone.swipe(x1=500, y1=2550, x2=500, y2=2550, duration_ms=60)
+        with pytest.raises(GuardBlockedError):
+            phone.swipe(x1=500, y1=2550, x2=530, y2=2540, duration_ms=60)
+        assert phone.swipe(direction="down")["ok"] is True
+
+        # Vector 3: Numeric & alternate submit keycodes MUST block on Tier-B commit screen
+        for submit_k in (66, "66", 23, "23", 160, "KEYCODE_NUMPAD_ENTER", "space", 62, 96):
+            with pytest.raises(GuardBlockedError, match="submit key"):
+                phone.key(submit_k)
+
+        # Vector 4: input_text(..., locator_text="确定", submit=False) taps '确定' -> MUST block
+        with pytest.raises(GuardBlockedError):
+            phone.input_text("", locator_text="确定", submit=False)
+
+        # Vector 5: confirm_token for input_text(submit=False) MUST NOT replay with submit=True
+        tr.flag_secure = True
+        with pytest.raises(GuardBlockedError) as g_in:
+            phone.input_text("1234", submit=False)
+        tok = g_in.value.confirmation["confirm_token"]
+        with pytest.raises(GuardBlockedError):
+            phone.input_text("1234", submit=True, confirm_token=tok)
+        assert phone.input_text("1234", submit=False, confirm_token=tok)["ok"] is True
+
+
+def test_c2_stale_ref_toctou_and_text_omitted_guard_refresh(tmp_path: Path) -> None:
+    addr_xml = (
+        "<hierarchy rotation='0'>"
+        "<node text='收货地址' bounds='[100,2400][1100,2600]' class='android.widget.Button' clickable='true' />"
+        "</hierarchy>"
+    )
+    pay_xml = (
+        "<hierarchy rotation='0'>"
+        "<node text='立即支付' bounds='[100,2400][1100,2600]' class='android.widget.Button' clickable='true' />"
+        "</hierarchy>"
+    )
+    tr = _ScriptedTransport([addr_xml, pay_xml])
+    with _make_ctrl(tr, tmp_path, guard_max_age=0.05) as phone:
+        obs = phone.observe(include_screenshot=False)
+        assert obs.ui is not None and obs.ui.elements[0].text == "收货地址"
+        # Live screen silently swaps (100,2400)-(1100,2600) to '立即支付' in the same Activity after cache ages
+        tr.page_idx = 1
+        time.sleep(0.08)
+        with pytest.raises(StaleElementError):
+            phone.tap(ref=1)
+
+
+def test_c3_plan_law4_numeric_keys_coords_runtime_irreversible_and_upfront(tmp_path: Path) -> None:
+    xml = (
+        "<hierarchy rotation='0'>"
+        "<node text='发送' resource-id='app:id/btn_x' bounds='[100,200][400,300]' class='android.widget.Button' clickable='true' />"
+        "<node text='搜索' resource-id='app:id/btn_search' bounds='[100,400][400,500]' class='android.widget.Button' clickable='true' />"
+        "</hierarchy>"
+    )
+    tr = _ScriptedTransport([xml])
+    with _make_ctrl(tr, tmp_path) as phone:
+        # Upfront Law 4 rejections: numeric submit keys, blind non-final coords, short non-final swipe
+        for bad_steps in (
+            [{"op": "key", "key": 66}, {"op": "sleep", "seconds": 0.0}],
+            [{"op": "key", "key": "KEYCODE_NUMPAD_ENTER"}, {"op": "sleep", "seconds": 0.0}],
+            [{"op": "tap", "x": 200, "y": 250}, {"op": "sleep", "seconds": 0.0}],
+            [{"op": "swipe", "x1": 200, "y1": 250, "x2": 210, "y2": 250}, {"op": "sleep", "seconds": 0.0}],
+            [{"op": "tap", "text": "搜索", "expect": {"exact": "false"}}],
+            [{"op": "tap", "text": "搜索"}, {"op": "sleep", "seconds": 99.0}],
+        ):
+            taps_before = sum(1 for c in tr.shell_cmds if c.startswith("input tap"))
+            with pytest.raises(ValueError):
+                phone.run_plan(bad_steps, settle_sec=0.0)
+            assert sum(1 for c in tr.shell_cmds if c.startswith("input tap")) == taps_before
+
+        # Runtime Law 4 irreversibility fence: res_id='btn_x' looks harmless statically, but resolves to '发送'!
+        taps_before = sum(1 for c in tr.shell_cmds if c.startswith("input tap"))
+        rt_res = phone.run_plan(
+            [{"op": "tap", "res_id": "btn_x"}, {"op": "sleep", "seconds": 0.0}],
+            settle_sec=0.0,
+        )
+        assert rt_res["ok"] is False
+        assert rt_res["error"] == "irreversibility_fence"
+        assert rt_res["completed_steps"] == 0
+        assert sum(1 for c in tr.shell_cmds if c.startswith("input tap")) == taps_before
+
+
+def test_h1_benchmark_complex_ground_truth_reset_and_roi_screenshot_count() -> None:
+    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_helium.py"
+    spec = importlib.util.spec_from_file_location("benchmark_helium_h1", script)
+    assert spec is not None and spec.loader is not None
+    bh = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules[spec.name] = bh
+    spec.loader.exec_module(bh)
+
+    # phone_observe_roi MUST count as a screenshot call
+    roi_run = bh.ParsedAgyRun(
+        "c-roi",
+        "SUCCESS",
+        "ok",
+        "",
+        2.0,
+        1,
+        10,
+        10,
+        0,
+        0,
+        20,
+        (bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_observe_roi", {"roi": [0, 0, 1, 0.5]}, "{}", 0.2, "DONE"),),
+    )
+    assert roi_run.screenshot_calls == 1
+
+    # Ground-truth & reset sets cover all T8-T14 properly
+    assert "T9_cross_app_synthesis" in bh._SYSINFO_GT_TASKS
+    for tid in ("T8_scroll_search_extract", "T9_cross_app_synthesis", "T10_popup_interrupt_recovery", "T11_sparse_ui_hybrid_grounding", "T12_deadend_loop_backtrack", "T14_skill_compile_speedup"):
+        assert tid in bh._UI_GT_TASKS
+    assert {"T10_popup_interrupt_recovery", "T14_skill_compile_speedup"}.issubset(bh._SEARCH_RESET_TASKS)
+    assert {"T8_scroll_search_extract", "T9_cross_app_synthesis", "T11_sparse_ui_hybrid_grounding", "T12_deadend_loop_backtrack", "T13_compound_macro_guard_abort"}.issubset(bh._SETTINGS_RESET_TASKS)
+
+    # T9 matches page-1 labels emitted in phone_collect_list even if final-page visible_texts moved on
+    t9_calls = (
+        bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_status", {"include_sysinfo": True}, '{"sysinfo":{"battery":{"level":88}}}', 0.2, "DONE"),
+        bh.ToolCallRecord(2, "call_mcp_tool", "tspi_phone", "phone_collect_list", {"max_pages": 2}, '{"items":[{"text":"WLAN"},{"text":"蓝牙"}]}', 0.5, "DONE"),
+    )
+    t9_run = bh.ParsedAgyRun("c9", "SUCCESS", "电量 88%，包含 WLAN 和 蓝牙。", "", 5.0, 1, 100, 20, 10, 0, 120, t9_calls)
+    assert bh.evaluate_task("T9_cross_app_synthesis", t9_run, {"battery_level": 88, "visible_texts": ["关于本机"]}).passed is True
+
+
+def test_h2_cross_node_concatenation_does_not_false_lock_tier_a(tmp_path: Path) -> None:
+    # Adjacent unrelated nodes '微信支付' + '密码与安全' MUST NOT concatenate into Tier-A '支付密码'
+    benign_settings = (
+        "<hierarchy rotation='0'>"
+        "<node text='钱包与支付' bounds='[40,200][900,300]' class='android.widget.TextView' clickable='true' />"
+        "<node text='密码与安全' bounds='[40,340][900,440]' class='android.widget.TextView' clickable='true' />"
+        "<node text='显示与亮度' bounds='[40,480][900,580]' class='android.widget.TextView' clickable='true' />"
+        "</hierarchy>"
+    )
+    tr = _ScriptedTransport([benign_settings])
+    with _make_ctrl(tr, tmp_path) as phone:
+        obs = phone.observe(include_screenshot=False)
+        assert obs.ui is not None
+        assert obs.ui.raw_critical_modal_hits == ()
+        # Scrolling and tapping unrelated '显示与亮度' remain unblocked
+        assert phone.swipe(direction="down")["ok"] is True
+        obs2 = phone.observe(include_screenshot=False)
+        assert obs2.ui is not None
+        disp = obs2.ui.find_matches(text="显示与亮度")[0]
+        assert phone.tap(ref=disp.ref)["ok"] is True
+
+    # Single-node spaced obfuscation '支 付 密 码' STILL triggers Tier-A full-screen lock
+    obf_xml = (
+        "<hierarchy rotation='0'>"
+        "<node text='请输入 支 付 密 码' bounds='[40,200][900,300]' class='android.widget.TextView' />"
+        "</hierarchy>"
+    )
+    tr_obf = _ScriptedTransport([obf_xml])
+    with _make_ctrl(tr_obf, tmp_path) as phone2:
+        with pytest.raises(GuardBlockedError):
+            phone2.swipe(direction="down")
+
+
+def test_h3_async_stdio_malformed_params_queue_stop_race_and_broken_pipe(tmp_path: Path) -> None:
+    tr = _ScriptedTransport()
+    cfg = PhoneConfig(serial="3B157Q00CAX00000", runtime_dir=str(tmp_path), ui=UiBudgetConfig(use_fastui=False))
+    sess = MCPPhoneSession(cfg, controller_factory=lambda c, g: PhoneController(c, transport=tr, guard=g))
+
+    # 1) Malformed params (list instead of dict) returns JSON-RPC -32602 without crashing
+    err_resp = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": []}, sess)
+    assert err_resp is not None and err_resp["error"]["code"] == -32602
+
+    # 2) Back-to-back phone_wait + phone_fastpath('stop') with 0ms delay cancels queued wait cleanly (no race!)
+    lines_in = [
+        json.dumps({"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": "phone_wait", "arguments": {"package": "com.never", "timeout_sec": 15.0}}}) + "\n",
+        json.dumps({"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": "phone_fastpath", "arguments": {"command": "stop"}}}) + "\n",
+    ]
+    out_buf = io.StringIO()
+    t0 = time.perf_counter()
+    rc = run_mcp_stdio(stdin=io.StringIO("".join(lines_in)), stdout=out_buf, session=sess)
+    assert rc == 0
+    assert (time.perf_counter() - t0) < 2.0
+    replies = {m["id"]: m for m in (json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip())}
+    assert json.loads(replies[202]["result"]["content"][0]["text"])["result"]["interrupted"] is True
+    assert replies[201]["result"]["isError"] is True
+    assert json.loads(replies[201]["result"]["content"][0]["text"])["error"] == "task_cancelled"
+
+    # 3) BrokenPipeError on stdout exits cleanly without uncaught exception
+    class _BrokenStdout:
+        def write(self, _s: str) -> int:
+            raise BrokenPipeError("broken pipe")
+
+        def flush(self) -> None:
+            pass
+
+    sess2 = MCPPhoneSession(cfg, controller_factory=lambda c, g: PhoneController(c, transport=tr, guard=g))
+    rc2 = run_mcp_stdio(
+        stdin=io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}) + "\n"),
+        stdout=_BrokenStdout(),
+        session=sess2,
+    )
+    assert rc2 == 0
+
+
+def test_h4_m1_m2_m3_m4_m5_l1_regressions(tmp_path: Path) -> None:
+    # H4: Degraded mode='auto' -> 'fast' preserves non-empty ui_hash & scroll_find fails fast on text_omitted
+    class _DegradeTr(_ScriptedTransport):
+        def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+            if "uiautomator" in shell_cmd:
+                return b"ERROR: could not get idle state."
+            return super().exec_bytes(serial, shell_cmd, **kwargs)
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            if "dumpsys activity top" in shell_cmd:
+                return ShellResult(
+                    "TASK 1\n  ACTIVITY com.demo/.Main 123\n    mResumed=true\n    View Hierarchy:\n"
+                    "      android.widget.Button{1 VFED..C.. ........ 10,20-210,120 #7f01 app:id/btn_go}\n",
+                    "",
+                    0,
+                    5.0,
+                )
+            return super().shell(serial, shell_cmd, **kwargs)
+
+    with _make_ctrl(_DegradeTr(), tmp_path) as phone_deg:
+        snap_deg = phone_deg.ui_tree(mode="auto", force_refresh=True)
+        assert snap_deg.degraded_from == "full" and snap_deg.text_omitted is True
+        assert bool(snap_deg.ui_hash)
+        sf_deg = phone_deg.scroll_find(text="设置", max_swipes=5, settle_sec=0.0)
+        assert sf_deg["found"] is False and sf_deg["swipes"] == 0 and sf_deg["text_omitted"] is True
+
+    # M1: compute_ui_diff mode='full' includes 'ui' when unchanged, and enabled False->True reports ui_updated
+    common = (
+        "<node text='标题' bounds='[40,60][400,120]' class='android.widget.TextView' />"
+        "<node text='说明1' bounds='[40,360][400,420]' class='android.widget.TextView' />"
+        "<node text='说明2' bounds='[40,460][400,520]' class='android.widget.TextView' />"
+    )
+    xml_dis = f"<hierarchy rotation='0'>{common}<node text='提交' bounds='[100,200][400,300]' class='android.widget.Button' clickable='true' enabled='false' /></hierarchy>"
+    xml_en = f"<hierarchy rotation='0'>{common}<node text='提交' bounds='[100,200][400,300]' class='android.widget.Button' clickable='true' enabled='true' /></hierarchy>"
+    s_dis = dump_ui_tree(_ScriptedTransport([xml_dis]), "3B157Q00CAX00000", mode="full", budget=UiBudgetConfig(use_fastui=False))
+    s_en = dump_ui_tree(_ScriptedTransport([xml_en]), "3B157Q00CAX00000", mode="full", budget=UiBudgetConfig(use_fastui=False))
+    diff_full_same = compute_ui_diff(s_dis, s_dis, mode="full")
+    assert "ui" in diff_full_same
+    diff_en = compute_ui_diff(s_dis, s_en, mode="diff")
+    assert diff_en["effect"] == "ui_updated"
+    assert len(diff_en["changed"]) == 1
+
+    # M2: Off-screen ScrollView child (bottom=8000) & landscape wide bottom CTA bar keep priority-1 protection
+    offscreen_rows = "".join(
+        f"<node text='行{i}' bounds='[40,{200 + i * 200}][2600,{320 + i * 200}]' class='android.widget.TextView' clickable='true' />"
+        for i in range(40)
+    )
+    land_xml = (
+        "<hierarchy rotation='1'>"
+        "<node bounds='[0,0][2780,1264]' class='android.widget.FrameLayout'>"
+        f"{offscreen_rows}"
+        "<node text='横屏底部栏' bounds='[40,1080][2740,1220]' class='android.widget.Button' clickable='true' />"
+        "</node></hierarchy>"
+    )
+    snap_land = dump_ui_tree(_ScriptedTransport([land_xml]), "3B157Q00CAX00000", mode="full", budget=UiBudgetConfig(use_fastui=False, max_nodes=8))
+    assert any(el.text == "横屏底部栏" for el in snap_land.elements)
+
+    # M3: observe_roi(annotate_som=True) returns ui_epoch and crop-intersecting elements
+    tr_roi = _ScriptedTransport(["<hierarchy rotation='0'><node text='标签X' bounds='[400,700][600,900]' class='android.widget.Button' clickable='true' /></hierarchy>"])
+    with _make_ctrl(tr_roi, tmp_path) as phone_roi:
+        roi_out = phone_roi.observe_roi([0.25, 0.25, 0.75, 0.75], annotate_som=True)
+        assert roi_out["ui_epoch"] >= 1
+        assert roi_out["roi"]["elements"][0]["text"] == "标签X"
+
+    # M4: collect_list enforces max_chars budget & exact-fit max_items reports truncated=False
+    two_items_xml = (
+        "<hierarchy rotation='0'>"
+        "<node text='甲' bounds='[40,100][300,180]' class='android.widget.TextView' />"
+        "<node text='乙' bounds='[40,200][300,280]' class='android.widget.TextView' />"
+        "</hierarchy>"
+    )
+    with _make_ctrl(_ScriptedTransport([two_items_xml]), tmp_path) as phone_cl:
+        cl_exact = phone_cl.collect_list(max_pages=1, max_items=2, settle_sec=0.0)
+        assert cl_exact["count"] == 2 and cl_exact["truncated"] is False
+
+    many_long_xml = "<hierarchy rotation='0'>" + "".join(
+        f"<node text='{'长文本' * 15}_{i}' bounds='[40,{100 + i * 50}][1000,{140 + i * 50}]' class='android.widget.TextView' />"
+        for i in range(15)
+    ) + "</hierarchy>"
+    with _make_ctrl(_ScriptedTransport([many_long_xml]), tmp_path) as phone_cl2:
+        cl_cap = phone_cl2.collect_list(max_pages=1, max_items=50, max_chars=350, settle_sec=0.0)
+        assert cl_cap["truncated"] is True
+        assert cl_cap["count"] < 15
+
+    # M5: _shell_via_exec_fallback fails closed on missing exit-code marker
+    tr_fb = AdbTransport(auto_start_server=False)
+    tr_fb.exec_bytes = lambda *a, **kw: b"partial output without marker"  # type: ignore[method-assign]
+    with pytest.raises(AdbTransportError, match="exit-code marker"):
+        tr_fb._shell_via_exec_fallback("3B157Q00CAX00000", "echo hi")
+
+    # L1: Rect(...) IME frame & sticky mInputShown=true; pre-prune extra_sensitive_keywords; empty MCP enum rejected
+    ime_rect = parse_ime_state_output("mInputShown=true\nmInputShown=false\nvisibleInsets=Rect(0, 1900 - 1264, 2780)\n")
+    assert ime_rect.ime_visible is True and ime_rect.ime_height_px == 880
+
+    tr_extra = _ScriptedTransport(
+        [
+            "<hierarchy rotation='0'>"
+            + "".join(f"<node text='普通{i}' bounds='[40,{100 + i * 60}][500,{140 + i * 60}]' class='android.widget.Button' clickable='true' />" for i in range(10))
+            + "<node text='机密导出' bounds='[40,2200][500,2300]' class='android.widget.Button' clickable='true' />"
+            + "</hierarchy>"
+        ]
+    )
+    cfg_extra = PhoneConfig(
+        serial="3B157Q00CAX00000",
+        runtime_dir=str(tmp_path),
+        ui=UiBudgetConfig(use_fastui=False, max_nodes=3),
+        guard=GuardConfig(extra_sensitive_keywords=("机密导出",)),
+    )
+    with PhoneController(cfg_extra, transport=tr_extra) as phone_ex:
+        # Even though '机密导出' was truncated past max_nodes=3, pre-prune raw_norm_texts catches it!
+        with pytest.raises(GuardBlockedError):
+            phone_ex.key("enter")
+
+    sess_l1 = MCPPhoneSession(
+        PhoneConfig(serial="3B157Q00CAX00000", runtime_dir=str(tmp_path), ui=UiBudgetConfig(use_fastui=False)),
+        controller_factory=lambda c, g: PhoneController(c, transport=_ScriptedTransport(), guard=g),
+    )
+    try:
+        r_empty = handle_jsonrpc_message(
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "phone_tap", "arguments": {"x": 10, "y": 10, "observe_after": ""}}},
+            sess_l1,
+        )
+        assert r_empty is not None and r_empty["result"]["isError"] is True
+        assert json.loads(r_empty["result"]["content"][0]["text"])["error"] == "invalid_argument"
+    finally:
+        sess_l1.close()

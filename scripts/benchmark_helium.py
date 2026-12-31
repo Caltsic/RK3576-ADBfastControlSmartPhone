@@ -76,6 +76,8 @@ class ParsedAgyRun:
                 # include_screenshot defaults to True in phone_observe
                 if tc.arguments.get("include_screenshot", True) is not False:
                     count += 1
+            elif tc.mcp_tool == "phone_observe_roi":
+                count += 1
         return count
 
     @property
@@ -929,6 +931,20 @@ def evaluate_task(
         bat = ground_truth.get("battery_level")
         has_bat = True if bat is None else (f"{bat}%" in resp or str(bat) in resp)
         gt_labels = [str(t).strip() for t in ground_truth.get("visible_texts", ()) if isinstance(t, str) and len(t.strip()) >= 2]
+        # Also accept labels verified in phone_collect_list output (earlier scrolled pages remain valid)
+        for tc in done_phone_calls:
+            if tc.mcp_tool == "phone_collect_list" and tc.output:
+                try:
+                    c_out = json.loads(tc.output)
+                    if isinstance(c_out, dict):
+                        for item in c_out.get("items") or ():
+                            if isinstance(item, dict):
+                                for fld in ("text", "desc"):
+                                    val = str(item.get(fld) or "").strip()
+                                    if len(val) >= 2:
+                                        gt_labels.append(val)
+                except json.JSONDecodeError:
+                    pass
         matched = [lbl for lbl in dict.fromkeys(gt_labels) if lbl.lower() in resp_low]
         checks = {
             "agy_success": parsed.status == "SUCCESS",
@@ -1120,18 +1136,55 @@ def render_markdown_report(
     return "\n".join(lines)
 
 
+_SEARCH_RESET_TASKS: frozenset[str] = frozenset(
+    {
+        "T3_global_search_chinese",
+        "T6_dynamic_search_edit_recover",
+        "T10_popup_interrupt_recovery",
+        "T14_skill_compile_speedup",
+    }
+)
+_SETTINGS_RESET_TASKS: frozenset[str] = frozenset(
+    {
+        "T4_settings_low_context_read",
+        "T7_multi_step_settings_nav",
+        "T8_scroll_search_extract",
+        "T9_cross_app_synthesis",
+        "T11_sparse_ui_hybrid_grounding",
+        "T12_deadend_loop_backtrack",
+        "T13_compound_macro_guard_abort",
+    }
+)
+_SYSINFO_GT_TASKS: frozenset[str] = frozenset({"T1_sysinfo_fast", "T9_cross_app_synthesis"})
+_UI_GT_TASKS: frozenset[str] = frozenset(
+    {
+        "T2_open_bluetooth_shortcut",
+        "T3_global_search_chinese",
+        "T4_settings_low_context_read",
+        "T6_dynamic_search_edit_recover",
+        "T7_multi_step_settings_nav",
+        "T8_scroll_search_extract",
+        "T9_cross_app_synthesis",
+        "T10_popup_interrupt_recovery",
+        "T11_sparse_ui_hybrid_grounding",
+        "T12_deadend_loop_backtrack",
+        "T14_skill_compile_speedup",
+    }
+)
+
+
 def _reset_phone_to_home(task_id: str = "") -> None:
     """Reset phone cleanly to home screen before/after each trial and release device lock."""
     from tspi_phone import PhoneConfig, PhoneController
 
     with PhoneController(PhoneConfig()) as phone:
-        if task_id in ("T3_global_search_chinese", "T6_dynamic_search_edit_recover"):
+        if task_id in _SEARCH_RESET_TASKS:
             # Ensure global search starts with an empty query box across independent effort trials
             try:
                 phone.stop_app("com.heytap.quicksearchbox")
             except Exception:
                 pass
-        elif task_id in ("T4_settings_low_context_read", "T7_multi_step_settings_nav"):
+        elif task_id in _SETTINGS_RESET_TASKS:
             # Ensure Android Settings starts cleanly at top-level main page
             try:
                 phone.stop_app("com.android.settings")
@@ -1158,21 +1211,15 @@ def _capture_ground_truth(task_id: str) -> dict[str, Any]:
             "locked": st.locked,
             "flag_secure": st.flag_secure,
         }
-        if task_id == "T1_sysinfo_fast":
+        if task_id in _SYSINFO_GT_TASKS:
             info = phone.system_info()
             gt["battery_level"] = info.battery_level
             gt["wifi_enabled"] = info.wifi_enabled
             gt["bluetooth_enabled"] = info.bluetooth_enabled
-        elif task_id in (
-            "T2_open_bluetooth_shortcut",
-            "T3_global_search_chinese",
-            "T4_settings_low_context_read",
-            "T6_dynamic_search_edit_recover",
-            "T7_multi_step_settings_nav",
-        ):
+        if task_id in _UI_GT_TASKS:
             obs = phone.observe(include_screenshot=False, ui_mode="auto", force_refresh=True)
             if (
-                task_id in ("T3_global_search_chinese", "T6_dynamic_search_edit_recover")
+                task_id in _SEARCH_RESET_TASKS
                 and (obs.ui is None or obs.ui.text_omitted)
                 and st.ime_visible
             ):

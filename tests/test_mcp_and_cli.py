@@ -52,7 +52,7 @@ class _FakeMcpTransport(AdbTransport):
                 f"===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
                 f"===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{{1 u0 com.android.settings/.Settings}}\n"
                 f"===WIN===\n  Window #1 Window{{1 u0 com.android.settings/com.android.settings.Settings}}:\n    {fl}\n    isOnScreen=true\n"
-                f"  mCurrentFocus=Window{{1 u0 com.android.settings/com.android.settings.Settings}}\n",
+                f"  mCurrentFocus=Window{{1 u0 com.android.settings/com.android.settings.Settings}}\n===END===\n",
                 "",
                 0,
                 5.0,

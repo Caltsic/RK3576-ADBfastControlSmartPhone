@@ -588,7 +588,9 @@ _IME_ACTION_MAP: dict[int, str] = {
 _IME_INT_RE = re.compile(r"\binputType=(0x[0-9a-fA-F]+|\d+)")
 _IME_OPT_RE = re.compile(r"\bimeOptions=(0x[0-9a-fA-F]+|\d+)")
 _IME_FOCUSED_RE = re.compile(r"mCurFocusedWindow=Window\{[0-9a-fA-F]+\s+u\d+\s+([^}\r\n]+)\}")
-_IME_FRAME_RE = re.compile(r"(?:mShownFrame|contentInsets|visibleInsets)=.*?\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+_IME_FRAME_RE = re.compile(
+    r"(?:mShownFrame|contentInsets|visibleInsets)=.*?(?:\[(\d+),(\d+)\]\[(\d+),(\d+)\]|Rect\(\s*(\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\s*\))"
+)
 
 
 def _is_password_input_type(input_type: int) -> bool:
@@ -643,8 +645,6 @@ def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeSt
         s = line.strip()
         if "mInputShown=true" in s or "isInputViewShown=true" in s:
             ime_visible = True
-        elif "mInputShown=false" in s:
-            ime_visible = False
         if not focused_window:
             fm = _IME_FOCUSED_RE.search(s)
             if fm:
@@ -670,7 +670,8 @@ def parse_ime_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> ImeSt
         if ime_height is None:
             fr = _IME_FRAME_RE.search(s)
             if fr:
-                top_y, bot_y = int(fr.group(2)), int(fr.group(4))
+                top_y = int(fr.group(2) if fr.group(2) is not None else fr.group(6))
+                bot_y = int(fr.group(4) if fr.group(4) is not None else fr.group(8))
                 if bot_y > top_y:
                     ime_height = bot_y - top_y
 
@@ -700,7 +701,7 @@ def query_ime_state(
     t0 = time.perf_counter()
     cmd = (
         "dumpsys input_method 2>/dev/null | "
-        "grep -E 'mInputShown=|isInputViewShown=|mCurFocusedWindow=|mServedView=|inputType=|imeOptions=|mShownFrame=' | "
+        "grep -E 'mInputShown=|isInputViewShown=|mCurFocusedWindow=|mServedView=|inputType=|imeOptions=|mShownFrame=|contentInsets=|visibleInsets=' | "
         "head -n 40"
     )
     res = transport.shell(serial, cmd, timeout_sec=8.0, cancel_token=cancel_token)

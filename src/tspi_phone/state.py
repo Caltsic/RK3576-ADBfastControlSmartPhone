@@ -258,7 +258,8 @@ def query_screen_state(
         "dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity=|mResumedActivity:|ResumedActivity:' | head -n 4;"
         "echo ===WIN===;"
         "dumpsys window displays 2>/dev/null | grep -E 'mCurrentFocus=|mFocusedApp=' | head -n 4;"
-        "dumpsys window windows 2>/dev/null | grep -E 'Window #[0-9]+ Window\\{|mCurrentFocus=|mFocusedApp=|^[[:space:]]*fl=|isOnScreen=|mViewVisibility=|mDreamingLockscreen|mShowingLockscreen'"
+        "dumpsys window windows 2>/dev/null | grep -E 'Window #[0-9]+ Window\\{|mCurrentFocus=|mFocusedApp=|^[[:space:]]*fl=|isOnScreen=|mViewVisibility=|mDreamingLockscreen|mShowingLockscreen';"
+        "rc=$?; [ $rc -le 1 ] && echo ===END==="
     )
     res = transport.shell(serial, cmd, timeout_sec=10.0, cancel_token=cancel_token)
     dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -267,7 +268,8 @@ def query_screen_state(
             f"ScreenState query failed (rc={res.exit_code}): {res.combined[:200]}",
             details={"stage": "screen_state", "exit_code": res.exit_code},
         )
-    missing = [tag for tag in _REQUIRED_STATE_SECTIONS if f"==={tag}===" not in res.stdout]
+    required = _REQUIRED_STATE_SECTIONS + ("END",)
+    missing = [tag for tag in required if f"==={tag}===" not in res.stdout]
     if missing:
         raise AdbTransportError(
             f"Incomplete ScreenState output (missing sections: {', '.join(missing)})",

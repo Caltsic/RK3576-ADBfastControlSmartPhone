@@ -295,6 +295,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction (default down)."},
                 "max_pages": {"type": "integer", "description": "Max pages to scan 1..10 (default 4)."},
                 "max_items": {"type": "integer", "description": "Max deduplicated items 1..100 (default 40)."},
+                "max_chars": {"type": "integer", "description": "Max JSON chars budget for collected items (default 4500)."},
                 "distance_ratio": {"type": "number", "description": "Swipe span ratio (default 0.60)."},
                 "duration_ms": {"type": "integer", "description": "Swipe duration ms (default 280)."},
                 "settle_sec": {"type": "number", "description": "Wait after each swipe in seconds (default 0.35)."},
@@ -367,6 +368,18 @@ def _opt_str(args: dict[str, Any], key: str, default: str | None = None) -> str 
     return val
 
 
+def _opt_nonempty_str(args: dict[str, Any], key: str, default: str) -> str:
+    """Optional string parameter that rejects empty/whitespace-only explicit strings instead of silently defaulting (L1)."""
+    val = args.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise ValueError(f"Argument {key!r} must be a string, got {type(val).__name__}")
+    if not val.strip():
+        raise ValueError(f"Argument {key!r} must not be empty")
+    return val.strip()
+
+
 def _opt_bool(args: dict[str, Any], key: str, default: bool) -> bool:
     val = args.get(key)
     if val is None:
@@ -435,6 +448,7 @@ class MCPPhoneSession:
         self.tasks = TaskController()
         self._factory = controller_factory or (lambda cfg, guard: PhoneController(cfg, guard=guard))
         self._mu = threading.RLock()
+        self._in_flight_cv = threading.Condition(self._mu)
         self._ctrl: PhoneController | None = None
         self._router: FastPathRouter | None = None
         self._timer: threading.Timer | None = None
@@ -514,6 +528,13 @@ class MCPPhoneSession:
         self.tasks.interrupt("mcp_shutdown")
         with self._mu:
             self._closed = True
+            # Wait boundedly for unlocked in-flight workers (status/wait/plan/scroll) before releasing DeviceLock (H3)
+            deadline = time.monotonic() + 3.0
+            while self._in_flight > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                self._in_flight_cv.wait(timeout=rem)
             self._close_ctrl_locked(remove_auto_temps=True)
 
     @staticmethod
@@ -597,6 +618,7 @@ class MCPPhoneSession:
                     self._in_flight = max(0, self._in_flight - 1)
                     if self._in_flight == 0:
                         self._set_task_ttl_safe(self._ctrl, False)
+                        self._in_flight_cv.notify_all()
                     self._arm_timer_locked()
 
         # Multi-step / waiting tools run WITHOUT holding MCPPhoneSession._mu so concurrent
@@ -635,6 +657,7 @@ class MCPPhoneSession:
                     self._in_flight = max(0, self._in_flight - 1)
                     if self._in_flight == 0:
                         self._set_task_ttl_safe(self._ctrl, False)
+                        self._in_flight_cv.notify_all()
                     self._arm_timer_locked()
 
         with self._mu:
@@ -651,6 +674,7 @@ class MCPPhoneSession:
                 self._in_flight = max(0, self._in_flight - 1)
                 if self._in_flight == 0:
                     self._set_task_ttl_safe(self._ctrl, False)
+                    self._in_flight_cv.notify_all()
                 self._arm_timer_locked()
 
     @staticmethod
@@ -677,7 +701,7 @@ class MCPPhoneSession:
             return {
                 "steps": steps,
                 "settle_sec": settle,
-                "observe_after": _opt_str(args, "observe_after", "diff") or "diff",
+                "observe_after": _opt_nonempty_str(args, "observe_after", "diff"),
             }
         if name == "phone_scroll_find":
             max_swipes = _opt_int(args, "max_swipes", 6)
@@ -690,25 +714,27 @@ class MCPPhoneSession:
                 "desc": _opt_str(args, "desc"),
                 "res_id": _opt_str(args, "res_id"),
                 "exact": _opt_bool(args, "exact", False),
-                "direction": _opt_str(args, "direction", "down") or "down",
+                "direction": _opt_nonempty_str(args, "direction", "down"),
                 "max_swipes": max_swipes,
                 "distance_ratio": dist,
                 "duration_ms": dur,
                 "settle_sec": settle,
                 "tap_on_found": _opt_bool(args, "tap_on_found", False),
-                "observe_after": _opt_str(args, "observe_after", "none") or "none",
+                "observe_after": _opt_nonempty_str(args, "observe_after", "none"),
             }
         # phone_collect_list
         max_pages = _opt_int(args, "max_pages", 4)
         max_items = _opt_int(args, "max_items", 40)
+        max_chars = _opt_int(args, "max_chars", None)
         dist = _opt_num(args, "distance_ratio", 0.60)
         dur = _opt_int(args, "duration_ms", 280)
         settle = _opt_num(args, "settle_sec", 0.35)
         assert max_pages is not None and max_items is not None and dist is not None and dur is not None and settle is not None
         return {
-            "direction": _opt_str(args, "direction", "down") or "down",
+            "direction": _opt_nonempty_str(args, "direction", "down"),
             "max_pages": max_pages,
             "max_items": max_items,
+            "max_chars": max_chars,
             "distance_ratio": dist,
             "duration_ms": dur,
             "settle_sec": settle,
@@ -726,7 +752,7 @@ class MCPPhoneSession:
     ) -> dict[str, Any]:
         if name == "phone_observe":
             include_ss = _opt_bool(args, "include_screenshot", True)
-            ui_mode = _opt_str(args, "ui_mode", "auto") or "auto"
+            ui_mode = _opt_nonempty_str(args, "ui_mode", "auto")
             out_path = _opt_str(args, "output_path", None)
             max_width = _opt_int(args, "max_width", DEFAULT_SCREENSHOT_MAX_WIDTH)
             return_image = _opt_bool(args, "return_image", True)
@@ -811,7 +837,7 @@ class MCPPhoneSession:
             expected_epoch = _opt_int(args, "expected_epoch", None)
             exact = _opt_bool(args, "exact", False)
             normalized = _opt_bool(args, "normalized", False)
-            observe_after = _opt_str(args, "observe_after", "none") or "none"
+            observe_after = _opt_nonempty_str(args, "observe_after", "none")
             settle_sec = _opt_num(args, "settle_sec", 0.25)
             assert settle_sec is not None
             confirm_token = _opt_str(args, "confirm_token", None)
@@ -858,7 +884,7 @@ class MCPPhoneSession:
             y1 = _opt_num(args, "y1", None)
             x2 = _opt_num(args, "x2", None)
             y2 = _opt_num(args, "y2", None)
-            observe_after = _opt_str(args, "observe_after", "none") or "none"
+            observe_after = _opt_nonempty_str(args, "observe_after", "none")
             settle_sec = _opt_num(args, "settle_sec", 0.25)
             assert settle_sec is not None
             confirm_token = _opt_str(args, "confirm_token", None)
@@ -901,7 +927,7 @@ class MCPPhoneSession:
 
         if name == "phone_input":
             text = _req_str(args, "text", allow_empty=True)
-            observe_after = _opt_str(args, "observe_after", "none") or "none"
+            observe_after = _opt_nonempty_str(args, "observe_after", "none")
             settle_sec = _opt_num(args, "settle_sec", 0.25)
             assert settle_sec is not None
             res = ctrl.input_text(
@@ -911,7 +937,7 @@ class MCPPhoneSession:
                 locator_text=_opt_str(args, "locator_text", None),
                 desc=_opt_str(args, "desc", None),
                 res_id=_opt_str(args, "res_id", None),
-                strategy=_opt_str(args, "strategy", "auto") or "auto",
+                strategy=_opt_nonempty_str(args, "strategy", "auto"),
                 clear_first=_opt_bool(args, "clear_first", False),
                 submit=_opt_bool(args, "submit", False),
                 clear_clipboard_after=_opt_bool(args, "clear_clipboard_after", False),
@@ -928,7 +954,7 @@ class MCPPhoneSession:
             has_combo = args.get("keys") is not None
             if has_single == has_combo:
                 raise ValueError("phone_key requires exactly one of 'key' (single) or 'keys' (combo list)")
-            observe_after = _opt_str(args, "observe_after", "none") or "none"
+            observe_after = _opt_nonempty_str(args, "observe_after", "none")
             settle_sec = _opt_num(args, "settle_sec", 0.25)
             assert settle_sec is not None
             confirm_token = _opt_str(args, "confirm_token", None)
@@ -984,7 +1010,7 @@ class MCPPhoneSession:
         if name == "phone_app":
             action = _req_str(args, "action").strip().lower()
             confirm_token = _opt_str(args, "confirm_token", None)
-            observe_after = _opt_str(args, "observe_after", "none") or "none"
+            observe_after = _opt_nonempty_str(args, "observe_after", "none")
             settle_sec = _opt_num(args, "settle_sec", 0.35)
             assert settle_sec is not None
             if action == "launch":
@@ -1060,7 +1086,7 @@ class MCPPhoneSession:
                     cancel_token=cancel_token,
                 )
             elif action == "statusbar":
-                panel = _opt_str(args, "panel", "notifications") or "notifications"
+                panel = _opt_nonempty_str(args, "panel", "notifications")
                 res = ctrl.statusbar(
                     panel,
                     observe_after=observe_after,
@@ -1093,17 +1119,27 @@ def handle_jsonrpc_message(
 ) -> dict[str, Any] | None:
     """Process a single JSON-RPC 2.0 MCP request; return None for notifications."""
     req_id = msg.get("id")
-    method = msg.get("method", "")
-    params = msg.get("params") or {}
-
-    if method == "notifications/initialized" or (req_id is None and method.startswith("notifications/")):
-        return None
+    method = msg.get("method")
 
     def _ok(result: Any) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
     def _err(code: int, message: str) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+    if not isinstance(method, str) or not method:
+        return _err(-32600, "Invalid Request: 'method' must be a non-empty string")
+
+    raw_params = msg.get("params")
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return _err(-32602, "Invalid params: 'params' must be a JSON object")
+
+    if method == "notifications/initialized" or (req_id is None and method.startswith("notifications/")):
+        return None
 
     if method == "initialize":
         return _ok(
@@ -1120,7 +1156,8 @@ def handle_jsonrpc_message(
         return _ok({"tools": TOOL_DEFINITIONS})
     if method == "tools/call":
         tool_name = params.get("name")
-        tool_args = params.get("arguments") or {}
+        raw_args = params.get("arguments")
+        tool_args = {} if raw_args is None else raw_args
         if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
             return _err(-32602, "tools/call requires string 'name' and object 'arguments'")
         result = session.handle_tool(tool_name, tool_args)
@@ -1132,6 +1169,19 @@ def handle_jsonrpc_message(
     return _err(-32601, f"Method not found: {method}")
 
 
+def _is_stdio_interrupt_msg(msg: dict[str, Any]) -> bool:
+    if msg.get("method") != "tools/call":
+        return False
+    params = msg.get("params")
+    if not isinstance(params, dict) or params.get("name") != "phone_fastpath":
+        return False
+    tool_args = params.get("arguments")
+    if not isinstance(tool_args, dict):
+        return False
+    raw_cmd = tool_args.get("command")
+    return isinstance(raw_cmd, str) and is_interrupt_command(raw_cmd)
+
+
 def _classify_stdio_dispatch(msg: dict[str, Any]) -> str:
     """Route JSON-RPC requests into 'inline' (lock-free), 'status' (read-only), or 'worker' (FIFO)."""
     method = msg.get("method", "")
@@ -1140,13 +1190,9 @@ def _classify_stdio_dispatch(msg: dict[str, Any]) -> str:
     params = msg.get("params")
     if not isinstance(params, dict):
         return "inline"
-    tool_name = params.get("name")
-    tool_args = params.get("arguments") or {}
-    if tool_name == "phone_fastpath" and isinstance(tool_args, dict):
-        raw_cmd = tool_args.get("command")
-        if isinstance(raw_cmd, str) and is_interrupt_command(raw_cmd):
-            return "inline"
-    if tool_name == "phone_status":
+    if _is_stdio_interrupt_msg(msg):
+        return "inline"
+    if params.get("name") == "phone_status":
         return "status"
     return "worker"
 
@@ -1158,52 +1204,108 @@ def run_mcp_stdio(
     stdin: Any = None,
     stdout: Any = None,
     session: MCPPhoneSession | None = None,
+    eof_drain_timeout_sec: float = 15.0,
 ) -> int:
-    """Run the async JSON-RPC 2.0 MCP stdio loop until EOF or termination signal (V6).
+    """Run the async JSON-RPC 2.0 MCP stdio loop until EOF or termination signal (V6/H3).
 
     The stdin reader thread stays non-blocking so lock-free `phone_fastpath('stop')` interrupts
-    preempt in-flight `phone_wait`/`phone_plan`/`phone_scroll_find`/`phone_observe` immediately,
-    while normal tool calls execute in strict FIFO order on a dedicated worker thread.
+    preempt both in-flight AND queued tasks immediately, while normal tool calls execute in
+    strict FIFO order on a dedicated worker thread.
     """
     in_stream = sys.stdin if stdin is None else stdin
     out_stream = sys.stdout if stdout is None else stdout
     sess = session or MCPPhoneSession(config, idle_timeout_sec=idle_timeout_sec)
     write_lock = threading.Lock()
-    tool_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+    state_lock = threading.Lock()
+    interrupt_gen = 0
+    queued_tools = 0
+    pipe_closed = False
+    tool_q: queue.Queue[tuple[int, dict[str, Any]] | None] = queue.Queue()
     status_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
 
-    def _emit_reply(reply: dict[str, Any] | None) -> None:
+    def _emit_reply(reply: dict[str, Any] | None) -> bool:
+        nonlocal pipe_closed
         if reply is None:
-            return
+            return True
         payload = json.dumps(reply, ensure_ascii=False) + "\n"
         with write_lock:
-            out_stream.write(payload)
-            out_stream.flush()
+            if pipe_closed:
+                return False
+            try:
+                out_stream.write(payload)
+                out_stream.flush()
+                return True
+            except (BrokenPipeError, OSError):
+                pipe_closed = True
+                sess.tasks.interrupt("stdout_closed")
+                return False
 
-    def _worker_loop(q: queue.Queue[dict[str, Any] | None]) -> None:
+    def _tool_worker_loop() -> None:
+        nonlocal queued_tools
         while True:
-            item = q.get()
+            item = tool_q.get()
             if item is None:
                 return
+            item_gen, msg = item
+            with state_lock:
+                queued_tools = max(0, queued_tools - 1)
+                cancelled_before_start = item_gen < interrupt_gen
+            if cancelled_before_start:
+                _emit_reply(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg.get("id"),
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": _compact_json(
+                                        {
+                                            "error": "task_cancelled",
+                                            "message": "Queued task cancelled by l0_fastpath_stop before start",
+                                        }
+                                    ),
+                                }
+                            ],
+                            "isError": True,
+                        },
+                    }
+                )
+                continue
             try:
-                _emit_reply(handle_jsonrpc_message(item, sess))
+                _emit_reply(handle_jsonrpc_message(msg, sess))
             except Exception as exc:
                 _emit_reply(
                     {
                         "jsonrpc": "2.0",
-                        "id": item.get("id"),
+                        "id": msg.get("id"),
                         "error": {"code": -32603, "message": f"Internal error: {exc}"},
                     }
                 )
 
-    tool_worker = threading.Thread(target=_worker_loop, args=(tool_q,), name="tspi-mcp-worker", daemon=True)
-    status_worker = threading.Thread(target=_worker_loop, args=(status_q,), name="tspi-mcp-status", daemon=True)
+    def _status_worker_loop() -> None:
+        while True:
+            msg = status_q.get()
+            if msg is None:
+                return
+            try:
+                _emit_reply(handle_jsonrpc_message(msg, sess))
+            except Exception as exc:
+                _emit_reply(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg.get("id"),
+                        "error": {"code": -32603, "message": f"Internal error: {exc}"},
+                    }
+                )
+
+    tool_worker = threading.Thread(target=_tool_worker_loop, name="tspi-mcp-worker", daemon=True)
+    status_worker = threading.Thread(target=_status_worker_loop, name="tspi-mcp-status", daemon=True)
     tool_worker.start()
     status_worker.start()
 
+    # Lock-free signal handler: never acquire session/task locks inside signal context (H3)
     def _on_signal(_sig: int, _frame: Any) -> None:
-        sess.tasks.interrupt("signal")
-        sess.close()
         raise SystemExit(0)
 
     if session is None:
@@ -1217,6 +1319,8 @@ def run_mcp_stdio(
 
     try:
         for raw_line in in_stream:
+            if pipe_closed:
+                break
             line = raw_line.strip()
             if not line:
                 continue
@@ -1226,23 +1330,72 @@ def run_mcp_stdio(
                 _emit_reply({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
                 continue
             if not isinstance(msg, dict):
+                _emit_reply({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
                 continue
             lane = _classify_stdio_dispatch(msg)
             if lane == "inline":
-                _emit_reply(handle_jsonrpc_message(msg, sess))
+                if _is_stdio_interrupt_msg(msg):
+                    with state_lock:
+                        interrupt_gen += 1
+                        had_queued = queued_tools > 0
+                    interrupted_active = sess.tasks.interrupt("l0_fastpath_stop")
+                    raw_cmd = str((msg.get("params") or {}).get("arguments", {}).get("command", "")).strip()
+                    _emit_reply(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg.get("id"),
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": _compact_json(
+                                            {
+                                                "matched": True,
+                                                "executed": True,
+                                                "intent": {"action": "interrupt", "raw": raw_cmd},
+                                                "result": {"interrupted": bool(interrupted_active or had_queued)},
+                                            }
+                                        ),
+                                    }
+                                ]
+                            },
+                        }
+                    )
+                else:
+                    try:
+                        _emit_reply(handle_jsonrpc_message(msg, sess))
+                    except Exception as exc:
+                        _emit_reply(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg.get("id"),
+                                "error": {"code": -32603, "message": f"Internal error: {exc}"},
+                            }
+                        )
             elif lane == "status":
                 status_q.put(msg)
             else:
-                tool_q.put(msg)
-        # Drain in-flight queued calls cleanly on normal stdin EOF before closing session
+                with state_lock:
+                    gen_stamp = interrupt_gen
+                    queued_tools += 1
+                tool_q.put((gen_stamp, msg))
+
+        # Bounded drain on normal stdin EOF (interrupting lingering long waits if client disconnected)
         tool_q.put(None)
         status_q.put(None)
-        tool_worker.join()
-        status_worker.join()
+        drain_sec = max(0.2, float(eof_drain_timeout_sec))
+        tool_worker.join(timeout=drain_sec)
+        status_worker.join(timeout=min(drain_sec, 3.0))
+        if tool_worker.is_alive():
+            sess.tasks.interrupt("stdin_eof")
+            tool_worker.join(timeout=3.0)
         return 0
     finally:
+        with state_lock:
+            interrupt_gen += 1
         tool_q.put(None)
         status_q.put(None)
-        sess.close()
+        sess.tasks.interrupt("mcp_shutdown")
         tool_worker.join(timeout=2.0)
         status_worker.join(timeout=2.0)
+        sess.close()

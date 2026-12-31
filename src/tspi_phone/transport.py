@@ -828,16 +828,25 @@ class AdbTransport:
         marker = "__TSPI_PHONE_RC__="
         wrapped = f"({shell_cmd}); printf '\\n{marker}%d\\n' $?"
         raw = self.exec_bytes(serial, wrapped, timeout_sec=timeout_sec, cancel_token=cancel_token)
+        if cancel_token is not None:
+            cancel_token.check()
         text = raw.decode("utf-8", errors="replace")
-        exit_code = 0
         idx = text.rfind(marker)
-        if idx != -1:
-            tail = text[idx + len(marker):].strip().splitlines()
-            if tail and tail[0].isdigit():
-                exit_code = int(tail[0])
-            text = text[:idx]
-            if text.endswith("\n"):
-                text = text[:-1]
+        if idx == -1:
+            raise AdbTransportError(
+                f"Premature EOF in ADB exec fallback before exit-code marker: {shell_cmd[:80]}",
+                details={"stage": "exec_fallback_premature_eof", "stdout_bytes": len(raw)},
+            )
+        tail = text[idx + len(marker):].strip().splitlines()
+        if not tail or not tail[0].isdigit():
+            raise AdbTransportError(
+                f"Malformed exit-code marker in ADB exec fallback: {shell_cmd[:80]}",
+                details={"stage": "exec_fallback_bad_rc"},
+            )
+        exit_code = int(tail[0])
+        text = text[:idx]
+        if text.endswith("\n"):
+            text = text[:-1]
         return ShellResult(
             stdout=text,
             stderr="",

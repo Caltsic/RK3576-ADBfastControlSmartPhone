@@ -223,6 +223,7 @@ class UiSnapshot:
     raw_critical_modal_hits: tuple[str, ...] = ()
     raw_commit_hits: tuple[str, ...] = ()
     raw_passive_hits: tuple[str, ...] = ()
+    raw_norm_texts: tuple[str, ...] = ()
 
     def find_by_ref(self, ref: int) -> UiElement | None:
         for el in self.elements:
@@ -530,9 +531,15 @@ def _normalize_kw_text(raw: str) -> str:
 
 
 def _scan_security_keywords(texts: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """Scan raw pre-prune texts for Tier-A critical modal, Tier-B commit, and Tier-B passive payment hits."""
-    joined_space = " ".join(_normalize_kw_text(t) for t in texts if t)
-    joined_compact = joined_space.replace(" ", "")
+    """Scan raw pre-prune texts per-node (newline-delimited) for Tier-A critical, Tier-B commit, and passive hits.
+
+    Joining distinct nodes with `\\n` before stripping intra-node spaces catches obfuscated
+    labels like `'支 付 密 码'` without falsely concatenating adjacent unrelated nodes like
+    `'微信支付'` + `'密码与安全'` into `'支付密码'` (H2).
+    """
+    norm_items = [_normalize_kw_text(t) for t in texts if t]
+    joined_space = "\n".join(norm_items)
+    joined_compact = "\n".join(t.replace(" ", "") for t in norm_items)
     crit: list[str] = []
     commit: list[str] = []
     passive: list[str] = []
@@ -633,7 +640,7 @@ def compute_ui_diff(
         return out
 
     same_hash = bool(before.ui_hash and after.ui_hash and before.ui_hash == after.ui_hash)
-    if same_hash and not navigated and not window_changed and not ime_toggled:
+    if mode != "full" and same_hash and not navigated and not window_changed and not ime_toggled:
         return {
             "effect": "unchanged",
             "ui_epoch": after.ui_epoch,
@@ -641,7 +648,7 @@ def compute_ui_diff(
             "count": len(after.elements),
             "sparse": after.is_sparse,
         }
-    if same_hash and ime_toggled and not navigated and not window_changed:
+    if mode != "full" and same_hash and ime_toggled and not navigated and not window_changed:
         return {
             "effect": "ime_toggled",
             "state_delta": state_delta,
@@ -655,21 +662,27 @@ def compute_ui_diff(
         return (el.cls, el.res_id, cx // 48, cy // 48)
 
     before_by_sig: dict[tuple[str, str, int, int], UiElement] = {}
-    before_exact: set[tuple[str, str, str, str, bool, bool]] = set()
+    before_exact: set[tuple[str, str, str, str, bool, bool, bool]] = set()
     for el in before.elements:
         before_by_sig.setdefault(_sig_key(el), el)
-        before_exact.add((el.cls, el.res_id, el.text, el.desc, el.checked, el.focused))
+        before_exact.add((el.cls, el.res_id, el.text, el.desc, el.checked, el.focused, el.enabled))
 
-    after_exact: set[tuple[str, str, str, str, bool, bool]] = set()
+    after_exact: set[tuple[str, str, str, str, bool, bool, bool]] = set()
     added: list[dict[str, Any]] = []
     changed: list[dict[str, Any]] = []
     for el in after.elements:
-        ek = (el.cls, el.res_id, el.text, el.desc, el.checked, el.focused)
+        ek = (el.cls, el.res_id, el.text, el.desc, el.checked, el.focused, el.enabled)
         after_exact.add(ek)
         if ek in before_exact:
             continue
         prev = before_by_sig.get(_sig_key(el))
-        if prev is not None and (prev.text != el.text or prev.desc != el.desc or prev.checked != el.checked or prev.focused != el.focused):
+        if prev is not None and (
+            prev.text != el.text
+            or prev.desc != el.desc
+            or prev.checked != el.checked
+            or prev.focused != el.focused
+            or prev.enabled != el.enabled
+        ):
             item = el.compact_dict()
             if prev.text and prev.text != el.text:
                 item["prev_text"] = prev.text
@@ -677,7 +690,7 @@ def compute_ui_diff(
         else:
             added.append(el.compact_dict())
 
-    removed_count = len(before_exact - after_exact)
+    removed_count = max(0, len(before_exact - after_exact) - len(changed))
     denom = max(1, len(before.elements), len(after.elements))
     change_ratio = round(min(1.0, (len(added) + len(changed) + removed_count) / float(denom)), 3)
 
@@ -703,10 +716,27 @@ def compute_ui_diff(
             out_full["state_delta"] = state_delta
         return out_full
 
-    # Enforce strict `max_chars` budget on compact diff payload
+    # Enforce strict `max_chars` budget using exact serialized envelope length (L1)
+    out_diff: dict[str, Any] = {
+        "effect": effect,
+        "change_ratio": change_ratio,
+        "ui_epoch": after.ui_epoch,
+        "ui_hash": after.ui_hash,
+        "count": len(after.elements),
+        "added": [],
+        "changed": [],
+        "removed_count": removed_count,
+    }
+    if state_delta:
+        out_diff["state_delta"] = state_delta
+    if after.is_sparse:
+        out_diff["sparse"] = True
+    if after.text_omitted:
+        out_diff["text_omitted"] = True
+
+    used = len(json.dumps(out_diff, ensure_ascii=False, separators=(",", ":"))) + 24
     kept_added: list[dict[str, Any]] = []
     kept_changed: list[dict[str, Any]] = []
-    used = 180
     diff_truncated = False
     for item in changed:
         clen = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1
@@ -723,24 +753,10 @@ def compute_ui_diff(
         kept_added.append(item)
         used += clen
 
-    out_diff: dict[str, Any] = {
-        "effect": effect,
-        "change_ratio": change_ratio,
-        "ui_epoch": after.ui_epoch,
-        "ui_hash": after.ui_hash,
-        "count": len(after.elements),
-        "added": kept_added,
-        "changed": kept_changed,
-        "removed_count": removed_count,
-    }
-    if state_delta:
-        out_diff["state_delta"] = state_delta
+    out_diff["added"] = kept_added
+    out_diff["changed"] = kept_changed
     if diff_truncated:
         out_diff["diff_truncated"] = True
-    if after.is_sparse:
-        out_diff["sparse"] = True
-    if after.text_omitted:
-        out_diff["text_omitted"] = True
     return out_diff
 
 
@@ -765,16 +781,31 @@ def _parse_uiautomator_xml_full(
     root_height = 0
     raw_has_password = False
     raw_texts: list[str] = []
-    # Pre-prune pass: compute viewport geometry AND capture ALL visible text/password flags BEFORE truncation (V2)
+
+    # Compute viewport geometry from top-level window root(s) so off-screen ScrollView children
+    # (e.g. bottom=8000) never distort `root_height` or `viewport_coverage` (M2).
+    for top in root:
+        if top.tag == "node":
+            tb = _node_bounds(top)
+            if tb is not None:
+                ta = (tb[2] - tb[0]) * (tb[3] - tb[1])
+                if ta > root_area:
+                    root_area = ta
+                if tb[3] > root_height:
+                    root_height = tb[3]
+
+    # Pre-prune pass: capture ALL visible text/password flags BEFORE truncation (V2)
+    fallback_area = 0
+    fallback_height = 0
     for nd in root.iter("node"):
         total_raw += 1
         nb = _node_bounds(nd)
         if nb is not None:
             area = (nb[2] - nb[0]) * (nb[3] - nb[1])
-            if area > root_area:
-                root_area = area
-            if nb[3] > root_height:
-                root_height = nb[3]
+            if area > fallback_area:
+                fallback_area = area
+            if nb[3] > fallback_height:
+                fallback_height = nb[3]
             if nd.attrib.get("password") == "true":
                 raw_has_password = True
             rt = " ".join(nd.attrib.get("text", "").split())
@@ -783,6 +814,10 @@ def _parse_uiautomator_xml_full(
             rd = " ".join(nd.attrib.get("content-desc", "").split())
             if rd and rd != rt:
                 raw_texts.append(rd)
+    if root_area == 0:
+        root_area = fallback_area
+    if root_height == 0:
+        root_height = fallback_height
 
     candidates: list[tuple[int, UiElement]] = []
     seen_keys: set[tuple[str, str, tuple[int, int, int, int]]] = set()
@@ -829,14 +864,19 @@ def _parse_uiautomator_xml_full(
         # 3 = non-interactive labeled text
         # 4 = other interactive unlabeled
         cy = (bounds[1] + bounds[3]) // 2
+        el_h = bounds[3] - bounds[1]
+        el_area = (bounds[2] - bounds[0]) * el_h
         in_protected_zone = root_height >= 400 and (cy >= int(root_height * 0.82) or cy <= int(root_height * 0.14))
+        not_backdrop = (root_height == 0 or el_h < int(root_height * 0.35)) and (
+            root_area == 0 or el_area < int(root_area * 0.45)
+        )
         label_low = _normalize_kw_text(f"{text} {desc}")
         is_security_action = has_label and any(
             kw.lower() in label_low for kw in (CRITICAL_MODAL_KEYWORDS + COMMIT_UI_KEYWORDS)
         )
         if editable or password or focused or is_security_action:
             prio = 0
-        elif interactive and in_protected_zone and (bounds[2] - bounds[0]) < (root_height or 10_000):
+        elif interactive and in_protected_zone and not_backdrop:
             prio = 1
         elif interactive and has_label:
             prio = 2
@@ -912,7 +952,8 @@ def _parse_uiautomator_xml_full(
             _walk(top)
 
     elements, total_raw_out, truncated = _finalize_ui_candidates(candidates, total_raw, cfg)
-    crit_hits, commit_hits, passive_hits = _scan_security_keywords(raw_texts + folded_texts)
+    all_raw = raw_texts + folded_texts
+    crit_hits, commit_hits, passive_hits = _scan_security_keywords(all_raw)
     vp_cov, content_cnt = _compute_viewport_metrics(elements, root_area, root_height)
     meta = {
         "ui_hash": compute_ui_hash(elements),
@@ -922,6 +963,7 @@ def _parse_uiautomator_xml_full(
         "raw_critical_modal_hits": crit_hits,
         "raw_commit_hits": commit_hits,
         "raw_passive_hits": passive_hits,
+        "raw_norm_texts": tuple(_normalize_kw_text(t) for t in all_raw if t),
     }
     return elements, total_raw_out, truncated, meta
 
