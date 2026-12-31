@@ -82,6 +82,9 @@ def test_fastpath_router_matches_and_respects_guard() -> None:
         def host_query(self, service: str, *, timeout_sec: float | None = None) -> str:
             return "3B157Q00CAX00000 device usb:1-1 model:RMX5090\n"
 
+        def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+            return b"<hierarchy rotation='0'></hierarchy>"
+
         def shell(self, serial: str, shell_cmd: str, **kwargs):  # type: ignore[override]
             self.cmds.append(shell_cmd)
             if "===WM===" in shell_cmd:
@@ -90,7 +93,7 @@ def test_fastpath_router_matches_and_respects_guard() -> None:
                     f"===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
                     f"===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{{1 u0 com.android.launcher/.Launcher}}\n"
                     f"===WIN===\n  Window #1 Window{{1 u0 com.android.launcher/com.android.launcher.Launcher}}:\n    {fl}\n    isOnScreen=true\n"
-                    f"  mCurrentFocus=Window{{1 u0 com.android.launcher/com.android.launcher.Launcher}}\n",
+                    f"  mCurrentFocus=Window{{1 u0 com.android.launcher/com.android.launcher.Launcher}}\n===END===\n",
                     "",
                     0,
                     5.0,

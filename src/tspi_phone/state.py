@@ -7,7 +7,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from .exceptions import AdbTransportError
 from .transport import AdbTransport, CancelLike
+
+_REQUIRED_STATE_SECTIONS: tuple[str, ...] = ("WM", "POWER", "POLICY", "DISPLAY", "ACT", "WIN")
 
 _WM_SIZE_RE = re.compile(r"(?:Override|Physical) size:\s*(\d+)x(\d+)")
 _WAKE_RE = re.compile(r"mWakefulness=(\w+)")
@@ -143,7 +146,8 @@ def parse_screen_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> Sc
     # Parse window blocks for mCurrentFocus, mFocusedApp, FLAG_SECURE on visible windows, and IME
     cur_win: str | None = None
     cur_flags_secure = False
-    cur_visible = False
+    cur_has_vis = False
+    cur_visible = True
     cur_on_screen = False
     secure_windows: list[str] = []
     ime_visible = False
@@ -152,7 +156,10 @@ def parse_screen_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> Sc
         nonlocal ime_visible
         if not cur_win:
             return
-        active = cur_on_screen or cur_visible
+        # Window MUST be on-screen AND (if mViewVisibility is reported) VISIBLE (0x0).
+        # Prevents off-screen background secure windows (`isOnScreen=false, mViewVisibility=0x0`)
+        # from falsely poisoning global FLAG_SECURE.
+        active = cur_on_screen and (cur_visible if cur_has_vis else True)
         if active and cur_win == "InputMethod":
             ime_visible = True
         if active and cur_flags_secure and not _is_overlay_window(cur_win):
@@ -174,7 +181,8 @@ def parse_screen_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> Sc
             _flush_window()
             cur_win = wm.group(1).strip()
             cur_flags_secure = False
-            cur_visible = False
+            cur_has_vis = False
+            cur_visible = True
             cur_on_screen = False
             continue
 
@@ -184,8 +192,11 @@ def parse_screen_state_output(raw_output: str, *, elapsed_ms: float = 0.0) -> Sc
                 cur_flags_secure = True
             if "isOnScreen=true" in s:
                 cur_on_screen = True
-            if "mViewVisibility=0x0" in s:
-                cur_visible = True
+            elif "isOnScreen=false" in s:
+                cur_on_screen = False
+            if "mViewVisibility=" in s:
+                cur_has_vis = True
+                cur_visible = "mViewVisibility=0x0" in s
     _flush_window()
 
     package = _extract_package_from_component(activity)
@@ -247,8 +258,20 @@ def query_screen_state(
         "dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity=|mResumedActivity:|ResumedActivity:' | head -n 4;"
         "echo ===WIN===;"
         "dumpsys window displays 2>/dev/null | grep -E 'mCurrentFocus=|mFocusedApp=' | head -n 4;"
-        "dumpsys window windows 2>/dev/null | grep -E 'Window #[0-9]+ Window\\{|mCurrentFocus=|mFocusedApp=|^[[:space:]]*fl=|isOnScreen=|mViewVisibility=|mDreamingLockscreen|mShowingLockscreen'"
+        "dumpsys window windows 2>/dev/null | grep -E 'Window #[0-9]+ Window\\{|mCurrentFocus=|mFocusedApp=|^[[:space:]]*fl=|isOnScreen=|mViewVisibility=|mDreamingLockscreen|mShowingLockscreen' && echo ===END==="
     )
     res = transport.shell(serial, cmd, timeout_sec=10.0, cancel_token=cancel_token)
     dt_ms = (time.perf_counter() - t0) * 1000.0
+    if not res.ok:
+        raise AdbTransportError(
+            f"ScreenState query failed (rc={res.exit_code}): {res.combined[:200]}",
+            details={"stage": "screen_state", "exit_code": res.exit_code},
+        )
+    required = _REQUIRED_STATE_SECTIONS + ("END",)
+    missing = [tag for tag in required if f"==={tag}===" not in res.stdout]
+    if missing:
+        raise AdbTransportError(
+            f"Incomplete ScreenState output (missing sections: {', '.join(missing)})",
+            details={"stage": "screen_state_incomplete", "missing_sections": missing},
+        )
     return parse_screen_state_output(res.stdout, elapsed_ms=dt_ms)

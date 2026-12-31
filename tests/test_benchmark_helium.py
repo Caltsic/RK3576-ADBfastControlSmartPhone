@@ -316,7 +316,8 @@ def test_tier2_dynamic_task_evaluators_and_presets() -> None:
     bh = _load_bench_module()
     assert bh._parse_task_arg("core") == list(bh.CORE_TASK_IDS)
     assert bh._parse_task_arg("dynamic") == list(bh.DYNAMIC_TASK_IDS)
-    assert len(bh._parse_task_arg("all")) == 7
+    assert bh._parse_task_arg("complex") == list(bh.COMPLEX_TASK_IDS)
+    assert len(bh._parse_task_arg("all")) == 14
 
     # T6: draft -> replace with final; fails if draft still lingers or wrong order
     t6_calls = (

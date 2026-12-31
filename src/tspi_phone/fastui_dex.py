@@ -909,6 +909,8 @@ class FastUiSession:
         self._daemon_idle_sec = max(0.05, float(daemon_idle_sec))
         self._remote_path: str | None = None
         self._failed: bool = False
+        self._failed_until: float = 0.0
+        self._transient_cooldown_sec: float = 20.0
         self._daemon_unsupported: bool = False
         self._op_lock = threading.Lock()
         self._daemon: ShellV2Stream | None = None
@@ -924,7 +926,20 @@ class FastUiSession:
 
     @property
     def failed(self) -> bool:
-        return self._failed
+        return self._failed or (self._failed_until > time.monotonic())
+
+    def set_daemon_idle_sec(self, idle_sec: float) -> None:
+        """Dynamically adjust burst-daemon idle TTL (e.g. longer during active tasks, shorter after)."""
+        val = max(0.05, min(60.0, float(idle_sec)))
+        with self._op_lock:
+            self._daemon_idle_sec = val
+            if self._daemon is not None and not self._daemon.closed and not self._daemon.eof and self._idle_timer is not None:
+                self._schedule_idle_timer_locked()
+
+    def reset_failure(self) -> None:
+        """Clear transient cooldown so fastui can be retried cleanly."""
+        with self._op_lock:
+            self._failed_until = 0.0
 
     @property
     def daemon_active(self) -> bool:
@@ -1024,26 +1039,30 @@ class FastUiSession:
         with self._op_lock:
             self._stop_daemon_locked(graceful=graceful)
 
-    def _mark_failed_locked(self) -> None:
-        self._failed = True
+    def _mark_failed_locked(self, *, permanent: bool = True, cooldown_sec: float | None = None) -> None:
+        if permanent:
+            self._failed = True
+        else:
+            cd = self._transient_cooldown_sec if cooldown_sec is None else max(0.01, float(cooldown_sec))
+            self._failed_until = time.monotonic() + cd
         self._cleanup_locked()
 
-    def mark_failed(self) -> None:
-        """Disable `fastui` for the rest of this session, stop daemon, and remove remote DEX."""
+    def mark_failed(self, *, permanent: bool = True, cooldown_sec: float | None = None) -> None:
+        """Disable `fastui` permanently (linkage/API incompatibility) or for a transient cooldown."""
         with self._op_lock:
-            self._mark_failed_locked()
+            self._mark_failed_locked(permanent=permanent, cooldown_sec=cooldown_sec)
 
     def _ensure_ready_locked(self, *, cancel_token: CancelLike | None = None) -> str | None:
         if self._remote_path is not None:
             return self._remote_path
-        if self._failed:
+        if self._failed or (self._failed_until > time.monotonic()):
             return None
         if cancel_token is not None:
             cancel_token.check()
         try:
             local_dex = ensure_local_fastui_dex(self._cache_dir)
         except OSError:
-            self._failed = True
+            self._failed_until = time.monotonic() + self._transient_cooldown_sec
             return None
 
         remote = f"/data/local/tmp/tspi_fastui_{os.getpid()}_{secrets.token_hex(4)}.dex"
@@ -1053,7 +1072,7 @@ class FastUiSession:
             res = self._transport.shell(self._serial, f"chmod 444 {remote}", timeout_sec=5.0, cancel_token=cancel_token)
             if not res.ok:
                 self._remove_remote_best_effort(remote)
-                self._failed = True
+                self._failed_until = time.monotonic() + self._transient_cooldown_sec
                 return None
             self._remote_path = remote
             return remote
@@ -1062,7 +1081,7 @@ class FastUiSession:
             raise
         except Exception:
             self._remove_remote_best_effort(remote)
-            self._failed = True
+            self._failed_until = time.monotonic() + self._transient_cooldown_sec
             return None
 
     def ensure_ready(self, *, cancel_token: CancelLike | None = None) -> str | None:

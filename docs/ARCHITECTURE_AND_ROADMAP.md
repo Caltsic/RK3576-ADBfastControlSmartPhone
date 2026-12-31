@@ -1,0 +1,119 @@
+# Architecture & Multi-Phase Evolution Roadmap (`tspi-phone` v2)
+
+> **Scope**: Formal unified engineering architecture & phased execution roadmap for **LCSC TaishanPi 3M (RK3576, 4 GB LPDDR4X / 3.8 GB usable RAM, 4×A72 + 4×A53, Dual-Core 6-TOPS NPU, MPP/RGA2-Pro, Debian 12 arm64 non-root `lckfb`)** controlling physical Android smartphones over USB ADB (verified baseline: `realme RMX5090`, Android 16 / SDK 36, ColorOS V16.1.0, `1264×2780`).
+>
+> This document synthesizes the codebase audit of PR #1–#5 (`main @ 2e5be74`), hardware lessons from the sibling `imx415-cam` project, Android 15/16 system internals, and 2024–2026 Mobile GUI Agent breakthroughs into a single actionable engineering specification.
+
+---
+
+## 1. Strategic Reality: Amdahl's Law Inversion on Complex Tasks
+
+PR #1–#5 optimized single-step hardware primitives dramatically (`TspiFastUi --daemon` warm tree `83–127 ms`, parallel `observe()` `341–370 ms`, UI-only `188 ms`, `fastcap` `301–416 ms`, zero-APK Chinese paste `295 ms`, `< 2 ms` barge-in preemption).
+
+However, scaling from 1–4 step linear benchmarks (`T1–T7`) to **10–30 step real-world cross-app workflows** (dynamic ads/popups, WeChat Mini-Programs/WebViews, multi-screen comparisons, mid-flight voice changes, and payment/send boundaries) reveals three compounding limits:
+
+1. **Latency Wall (Amdahl Inversion)**: Even after eliminating cold `agy --no-server` scaffolding (`11.28 s / 60.6%`) with a persistent direct-API runtime, **90%+ of wall-clock time** in naive step-by-step ReAct (`Act → Observe → Act → Observe`) is consumed by serial LLM round-trips rather than ADB I/O. Speeding up ADB alone by 70% cuts total wall time by only `~7%`.
+2. **Reliability Wall ($P \approx p^N$)**: At `94%` per-step accuracy, a 20–25 step task collapses to `~21%–29%` end-to-end (and drops further under popups, sparse WebViews, stale `#ref`s, and silent no-op taps).
+3. **Context Explosion ($O(N^2)$)**: Accumulating raw UI dumps and screenshots across 20+ turns bloats input context to `150k–300k+` tokens, degrading reasoning accuracy and latency.
+
+**Qualitative Leap Principle**: High speed AND high reliability on complex tasks require four multiplicative levers working together:
+1. **Turn Compression** — fuse `Act + Settle + UI Diff`, execute bounded assertion-guarded micro-plans (`phone_plan`), offload local scroll-search & multi-page list collection (`phone_scroll_find` / `phone_collect_list`), and use 1-hop safe Deep-Links / Android 16 `AppFunctions`.
+2. **Compounding Reliability** — fix baseline safety/correctness gaps (`V1–V6`), enforce Two-Tier Action-Scoped `ActionGuard` + `ui_epoch` fencing, move to multi-window Z-order & event-driven `TspiCtrl`, and add state-graph loop detection & backtracking.
+3. **Hardware-Aware RK3576 Co-Design** — stay strictly inside the `3.8 GB` RAM ceiling (`< 240 MB` optional NPU sidecar for `YOLO-UI` + selective `PP-OCRv4` + dual-scope visual `ActionGuard`; **never** load 2B–4B VLMs on 3.8 GB RAM).
+4. **Tiered Execution & Skill Compilation** — persistent direct-API runtime with KV prefix caching, rolling working memory (`Notetaker`), anti-split-brain Stage-2 Live Voice steering, and local declarative parameterized skills (`Tier L1`).
+
+---
+
+## 2. Five-Layer Hybrid Architecture (`L0 → L1 → L1.5 → L2 → L3`)
+
+```mermaid
+flowchart TD
+    U["User Text / Stage-2 Full-Duplex Voice"] --> RT["Persistent Python Runtime + TaskBlackboard (Epoch Fence)"]
+    RT -->|"Barge-in / Steer (<2 ms)"| TC["TaskController + CancellationToken + TaskSteerQueue"]
+    RT --> L0{"L0: FastPathRouter + SafeDeepLinkRegistry + Android 16 AppFunctions (<250 ms, 0 Token)"}
+    L0 -->|"Hit"| PC["PhoneController + Two-Tier Action-Scoped ActionGuard"]
+    L0 -->|"Miss"| L1{"L1: Declarative Parameterized Skills & App UTG (Anti-Obfuscation Multi-Anchor)"}
+    L1 -->|"High Confidence (S>=0.85 + Text-Drift Veto)"| REPLAY["Local Skill Executor (Per-Step Guard + Human Dwell)"]
+    REPLAY -->|"Every step guard-checked"| PC
+    REPLAY -->|"Splash Ad / Sparse UI"| L15["L1.5: Optional RK3576 NPU Sidecar (<=170 MB: YOLO-UI + Selective PP-OCRv4 + Visual Guard)"]
+    L15 -->|"Safe 4-Condition Skip / Virtual #ocr_ref"| REPLAY
+    REPLAY -->|"Mismatch / Irreversible Verb"| L2["L2: Cloud Gemini 4 Helium (low/medium) + KV Prefix Cache + Act-and-Diff / phone_plan"]
+    L1 -->|"Cold Task"| L2
+    L2 -->|"Action / 2-3 Step Micro-Plan / scroll_find / collect_list"| PC
+    PC -->|"TspiCtrl Multi-Window + Events + Toast + Diff"| LOOP{"Loop / Stagnation / Sparse / Ambiguity?"}
+    LOOP -->|"Sparse UI / Visual Guard"| L15
+    LOOP -->|"Stuck / Dense Icons / Cross-App Synthesis"| L3["L3: Escalation (Helium high + SoM + phone_observe_roi + Graph Backtrack + ask_user)"]
+    L3 --> PC
+    PC -->|"GuardBlockedError / CAPTCHA"| HITL["Voice/UI Risk Brief + Single-Use confirm_token / Human Takeover"]
+    HITL -->|"Explicit Approval + Window Fingerprint Re-Check"| PC
+```
+
+---
+
+## 3. Baseline Audit (`V1–V6`) & Hardware Constraints
+
+### 3.1 Baseline Defects Targeted in PR #6
+
+| ID | Severity | Location | Defect | Resolution (PR #6) |
+| :-: | :---: | :--- | :--- | :--- |
+| **V1** | Critical | `controller.py` (`_fresh_cached_ui_for_guard`) | Stale (`>5s`) or invalidated UI cache returns `None`, skipping password/sensitive-keyword checks on coordinate tap/swipe/enter/input. | Auto-refresh UI snapshot when cache is missing or `> guard_ui_max_age_sec` (`3.0s`); configurable via `GuardConfig`. |
+| **V2** | Critical | `ui_tree.py` + `guard.py` | `max_nodes=60` truncates bottom payment/submit buttons before guard scan; conversely, full-screen passive keyword scan deadlocks safe scroll/edit on checkout screens. | **Pre-Prune Full-Tree Security Scan** paired with **Two-Tier Action-Scoped `ActionGuard`** (Tier-A full-screen lock + Tier-B commit/generic-confirm/blind-tap fail-closed gate). |
+| **V3** | Critical | `guard.py` (`SENSITIVE_PACKAGES`) | Missing `com.eg.android.AlipayGphone` and AOSP/Google/OEM `permissioncontroller` packages when already in foreground. | Add Alipay, AOSP/Google/OEM permission controllers & security centers to `SENSITIVE_PACKAGES`. |
+| **V4** | Critical | `transport.py` (`shell`) + `state.py` | Premature TCP EOF before `ID_EXIT` silently returned `exit_code=0` with partial stdout; `cur_on_screen or cur_visible` caused off-screen background secure windows to false-trigger `flag_secure`. | Require `ID_EXIT` in `AdbTransport.shell()` (fail-closed on premature EOF while preserving `TaskCancelledError`); require all 6 section sentinels in `query_screen_state()`; fix active window visibility check (`cur_on_screen and visible`). |
+| **V5** | Critical | `ui_tree.py` (`is_sparse`, budget) + `controller.py` (`_resolve_target_element`) | 3 native navbar labels fooled `is_sparse=False` on Mini-Programs/WebViews; bottom action bars truncated; stale `ref` silently re-dumped a new tree and clicked the wrong widget. | Viewport-coverage `is_sparse`, zone-protected node budget (top/bottom action zones + clickable icons), and monotonic **`ui_epoch` fencing** raising `StaleElementError` on stale/missing snapshot. |
+| **V6** | High | `mcp_server.py` + `fastui_dex.py` + `config.py` | Synchronous `for line in sys.stdin` blocked lock-free MCP interrupts during `phone_wait`/observe; 20s idle timeout cleared caches before 60s `confirm_token` TTL; transient `fastui` error permanently set `_failed=True`. | Asynchronous `stdin` dispatcher with lock-free interrupt preemption + thread-safe stdout serialization; hold idle close while `guard.has_pending_tokens()`; cooldown-based `fastui` retry & task-aware TTL. |
+
+### 3.2 RK3576 Hardware & Safety Non-Negotiables
+
+1. **RAM Ceiling (`3.8 GB` usable)**: Reserve `> 2.0 GB` headroom for Debian 12 + ADB + persistent Python runtime. Optional NPU sidecar stays `<= 170–240 MB` (`YOLO-UI` INT8 + selective `PP-OCRv4` INT8/FP16 + optional L0.5 intent router) with 60 s idle unload. **Reject** local 2B–4B VLMs on 4 GB boards.
+2. **RK3576 Media Pitfalls (Verified in `imx415-cam`)**:
+   - **Never use `mppjpegenc`** on RK3576 Debian 12 (emits corrupt solid-gray entropy streams); encode JPEG via Pillow / `libjpeg-turbo` / on-phone Skia or `gi` `videoconvert ! jpegenc`.
+   - **Isolate C-level `fd 1` (`stdout`)** when invoking `librga` / `librknnrt` (native banners corrupt CLI `--json` and MCP stdio).
+   - **Keep video streaming physically decoupled** from the exclusive `UiAutomation` control daemon (`TspiCtrl`), staged as an optional Tier-B `extras/rkmpp` plugin.
+3. **Core Decoupling & Zero Residue (`AGENTS.md`)**: `src/tspi_phone/` depends strictly on Python stdlib + optional Pillow + system `adb` (and optional `gcc` for `fastcap`). Upper-layer agent runtime (`tspi_agent/`) and NPU sidecar (`tspi-reflex-daemon`) plug in solely through clean SDK/protocol interfaces.
+
+---
+
+## 4. Phased Engineering Roadmap (PR #6 – PR #9)
+
+All PRs branch from `main`, run full unit tests + non-root `lckfb` RK3576 real-device verification (`RMX5090`), and undergo mandatory fresh dual-thread Gemini 4 Neon adversarial audits before Reviewer 1 squash-merges.
+
+### Phase 1 — PR #6: Core Security Hardening, `Act-and-Diff` & High-Leverage Primitives (Active)
+- **Scope (`src/tspi_phone/`, zero new external dependencies)**:
+  - Fix all 6 baseline defects (`V1–V6`): Pre-Prune Security Scan + Two-Tier Action-Scoped `ActionGuard`, complete `SENSITIVE_PACKAGES`, `shell,v2` EOF fail-closed, strict `ScreenState` 6-section validation & active-window fix, viewport-coverage `is_sparse` + zone-protected budget + `ui_epoch` (`StaleElementError`), async MCP `stdin` interrupt dispatch + `confirm_token` idle hold + `fastui` cooldown/task-aware TTL.
+  - Add atomic **`observe_after: "none" | "diff" | "full"`** (`Act-and-Diff`) with structured `effect` (`navigated | modal_appeared | ime_toggled | ui_updated | unchanged`) and compact delta elements.
+  - Add **4 high-leverage MCP/SDK primitives**:
+    - `phone_plan` (controlled 2–3 step speculative micro-plan, hard max 5, per-step fresh `ActionGuard`, no batch `confirm_token`, irreversibility fence, dynamic semantic locators for steps `1..k`, fail-fast assertions);
+    - `phone_scroll_find` (local RK3576 scroll-until-found with `ui_hash` end-of-list stagnation detection and optional tap);
+    - `phone_collect_list` (local multi-page scroll + deduplicated card aggregation in 1 LLM turn);
+    - `phone_observe_roi` (native full-resolution normalized ROI crop & 2–4× zoom within `<= 96 KiB` JPEG budget + optional local SoM).
+  - Add **`SafeDeepLinkRegistry`** (`phone_app(action="open_deeplink")` with strict allowlist templates, `quote(safe="")`, and `-p <exact_pkg>`), zero-screenshot **`dumpsys input_method` IME sensor** (`phone_status(include_ime=True)`), and Android 16 **`cmd app_function` discovery** (`phone_app(action="app_functions")`).
+  - Expand `scripts/benchmark_helium.py` with **Tier-3 complex benchmark tasks (`T8–T14`)**.
+- **Expected Impact**: **3.1–3.8× cold-task speedup**, **-84% to -90% context tokens**, and closure of all 6 baseline safety/correctness gaps.
+
+### Phase 2 — PR #7: Unified Burst Control Daemon (`TspiCtrl`) & Shared Board Daemon
+- **Wave 1 (Pure-Python `TspiFastUi v2`, `<= 4.5 KiB`)**: Add `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`, multi-window `getWindows()` + Z-order occlusion tagging, `InputManagerGlobal.getInstance().injectInputEvent` (`< 5 ms` touch/key/multi-touch), and self-verified `ACTION_SET_TEXT` hybrid Chinese input.
+- **Wave 2 (Auditable `agent_java/TspiCtrl.java` + reproducible `d8` build, keeping pure-Python fallback)**:
+  - Direct ADB Server `127.0.0.1:5037` → `localabstract:tspi_ctrl_<nonce>` binary multiplexed RPC (zero `adb forward` port leaks) + `shell,v2` stdin EOF poison-pill (`< 350 ms` self-exit on host crash/unplug);
+  - Extract 8 public SDK `AccessibilityNodeInfo` attributes (`getHintText`, `isShowingHintText`, `getStateDescription`, `getError`, `getCollectionInfo`, `getRangeInfo`, `getActionList`, `getDrawingOrder`);
+  - Event-driven `OnAccessibilityEventListener` with **Noisy-Node Damper + Structural Skeleton Quiescence** + 5 s Toast/Snackbar ring buffer;
+  - In-process `UiAutomation.takeScreenshot()` → on-phone Skia resize & JPEG (`~40–100 ms`), backed by NEON + single-header C JPEG `fastcap v2` fallback;
+  - Reuse `imx415-cam` `daemon.py`/`lock.py` pattern for shared non-root Unix-socket `tspi-phone-daemon` and TOCTOU pre-click window-fingerprint locking.
+- **Expected Impact**: Action+settle+diff drops to `60–180 ms`, eliminating blind sleeps, multi-window blindness, and missed Toasts (`4.4–4.6×` cumulative cold speedup).
+
+### Phase 3 — PR #8: Decoupled Stage-2 Persistent Agent Runtime (`tspi_agent/`), Self-Healing & L1 Skill Compiler
+- **Independent upper-layer package (`src/tspi_agent/`, strictly decoupled from `src/tspi_phone/`)**:
+  - Persistent direct Gemini 4 Helium & Live API loop (eliminating `11.28 s` CLI scaffolding), byte-stable Tier-0 KV Prefix Cache (`75%–90%` cache hit), HiSA rolling perception window + structured `Notetaker` scratchpad (`O(N)` tokens).
+  - 4-level state-graph loop & stagnation breaker + `NavGraph` checkpoint backtracking + dynamic effort escalation (`low → medium → high + ROI zoom`) + `ask_user` clarification for ambiguity/CAPTCHA.
+  - Anti-split-brain Stage-2 Live Voice contract (`NON_BLOCKING` frontend with zero write tools, `do_not_claim_done` until authoritative `state_commit=true`, `session_epoch` fencing, and `TaskBlackboard` / `TaskSteerQueue` in-place mid-flight slot patching).
+  - Local declarative L1 parameterized skill compiler (`~/.local/share/tspi_phone/memory/`, zero phone residue) with anti-obfuscation multi-anchor scoring (`S >= 0.85`, `ΔS >= 0.15`), semantic text-drift veto, irreversible commit verb veto, human-like dwell/jitter, App UTG, and per-package Tips.
+- **Expected Impact**: Hot recurring workflows reach **9–23× speedup (`4–22 s`)** and **-96% to -99% tokens**, with HITL complex task reliability reaching **72%–96%** depending on horizon and noise.
+
+### Phase 4 — PR #9: Optional RK3576 6-TOPS NPU Vision Sidecar (`tspi-reflex-daemon`) & Physical Synergy
+- **Independent optional process (`<= 170–240 MB` active, `< 25 MB` idle after 60 s unload, `fd 1` isolated)**:
+  - `ScreenDeltaGuard` (`dHash` 1–3 ms, detects Canvas updates & black `FLAG_SECURE` frames);
+  - `YOLO-UI` INT8 (`11–18 ms`) + selective `ch_PP-OCRv4` INT8/FP16 (triggered only on `is_sparse=True` Mini-Programs/WebViews/Canvas) fusing virtual `#ocr_ref` / `#v_ref` targets;
+  - **Dual-Scope Visual `ActionGuard`** (full-screen text detect + selective recognition of target + top/center dialog headline + bottom checkout bar, closing Canvas/image payment bypasses);
+  - Strict **4-condition cold-launch splash-ad skip** (normal modal `×` stays hint-only `v#close_*`, never auto-clicked without LLM) + optional L0.5 semantic intent router (`~8 ms`);
+  - Optional decoupled `imx415-cam` zero-idle-power physical-to-digital workflows (receipts/labels/QR codes/out-of-band USB-debugging recovery; never optical capture of `FLAG_SECURE` screens);
+  - Optional Tier-B `extras/rkmpp` (`scrcpy-server v3.x` → `h264_rkmpp` + `RGA2-Pro`) for continuous high-FPS visual tasks.

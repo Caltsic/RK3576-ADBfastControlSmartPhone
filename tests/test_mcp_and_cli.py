@@ -52,7 +52,7 @@ class _FakeMcpTransport(AdbTransport):
                 f"===WM===\nPhysical size: 1264x2780\n===POWER===\nmWakefulness=Awake\n===POLICY===\nshowing=false\n"
                 f"===DISPLAY===\nmCurrentOrientation=0\n===ACT===\nResumedActivity: ActivityRecord{{1 u0 com.android.settings/.Settings}}\n"
                 f"===WIN===\n  Window #1 Window{{1 u0 com.android.settings/com.android.settings.Settings}}:\n    {fl}\n    isOnScreen=true\n"
-                f"  mCurrentFocus=Window{{1 u0 com.android.settings/com.android.settings.Settings}}\n",
+                f"  mCurrentFocus=Window{{1 u0 com.android.settings/com.android.settings.Settings}}\n===END===\n",
                 "",
                 0,
                 5.0,
@@ -88,7 +88,7 @@ def test_mcp_initialize_observe_and_guard_confirm_roundtrip(tmp_path: Path, monk
 
         tools = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, session)
         assert tools is not None
-        assert len(tools["result"]["tools"]) == len(TOOL_DEFINITIONS) == 11
+        assert len(tools["result"]["tools"]) == len(TOOL_DEFINITIONS) == 15
 
         # Status with include_sysinfo=true returns battery/wifi/bt/volume
         st_sys = handle_jsonrpc_message(

@@ -126,11 +126,11 @@ def resolve_keycode(key: str | int) -> str:
     raw = key.strip()
     if not raw:
         raise ValueError("Key must not be empty")
-    if raw.isdigit():
+    if raw.isascii() and raw.isdigit():
         val = int(raw)
         if not (0 <= val <= 1024):
             raise ValueError(f"Numeric keycode out of range: {val}")
-        return raw
+        return str(val)
     low = raw.lower()
     if low in KEY_ALIASES:
         return KEY_ALIASES[low]

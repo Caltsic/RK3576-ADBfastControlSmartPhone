@@ -756,12 +756,13 @@ class AdbTransport:
         out_chunks: list[bytes] = []
         err_chunks: list[bytes] = []
         exit_code = 0
+        got_exit = False
         try:
             while True:
                 try:
                     hdr = _recv_exact(sock, 5)
                 except AdbTransportError:
-                    # Clean EOF between frames
+                    # Premature EOF between frames (validated below after cancel check)
                     break
                 pkt_id = hdr[0]
                 pkt_len = struct.unpack("<I", hdr[1:5])[0]
@@ -771,6 +772,7 @@ class AdbTransport:
                 elif pkt_id == _SHELL_V2_STDERR:
                     err_chunks.append(payload)
                 elif pkt_id == _SHELL_V2_EXIT:
+                    got_exit = True
                     if payload:
                         exit_code = payload[0]
                     break
@@ -798,6 +800,14 @@ class AdbTransport:
 
         if cancel_token is not None:
             cancel_token.check()
+        if not got_exit:
+            raise AdbTransportError(
+                f"Unexpected EOF from ADB shell,v2 stream before ID_EXIT: {shell_cmd[:80]}",
+                details={
+                    "stage": "shell_v2_premature_eof",
+                    "stdout_bytes": sum(len(c) for c in out_chunks),
+                },
+            )
         dt_ms = (time.perf_counter() - t0) * 1000.0
         return ShellResult(
             stdout=b"".join(out_chunks).decode("utf-8", errors="replace"),
@@ -818,16 +828,25 @@ class AdbTransport:
         marker = "__TSPI_PHONE_RC__="
         wrapped = f"({shell_cmd}); printf '\\n{marker}%d\\n' $?"
         raw = self.exec_bytes(serial, wrapped, timeout_sec=timeout_sec, cancel_token=cancel_token)
+        if cancel_token is not None:
+            cancel_token.check()
         text = raw.decode("utf-8", errors="replace")
-        exit_code = 0
         idx = text.rfind(marker)
-        if idx != -1:
-            tail = text[idx + len(marker):].strip().splitlines()
-            if tail and tail[0].isdigit():
-                exit_code = int(tail[0])
-            text = text[:idx]
-            if text.endswith("\n"):
-                text = text[:-1]
+        if idx == -1:
+            raise AdbTransportError(
+                f"Premature EOF in ADB exec fallback before exit-code marker: {shell_cmd[:80]}",
+                details={"stage": "exec_fallback_premature_eof", "stdout_bytes": len(raw)},
+            )
+        tail = text[idx + len(marker):].strip().splitlines()
+        if not tail or not tail[0].isdigit():
+            raise AdbTransportError(
+                f"Malformed exit-code marker in ADB exec fallback: {shell_cmd[:80]}",
+                details={"stage": "exec_fallback_bad_rc"},
+            )
+        exit_code = int(tail[0])
+        text = text[:idx]
+        if text.endswith("\n"):
+            text = text[:-1]
         return ShellResult(
             stdout=text,
             stderr="",

@@ -54,6 +54,7 @@
 - **Stage-2 实机剖析结论**：`T1` 18.61 s 中 `tspi_phone` 真机操控仅 **`0.61 s (3.3%)`**，冷 CLI 启停与懒加载 Schema 占 `11.28 s (60.6%)`，配合常驻进程 + 直连 API 与 `< 2 ms` 实机打断抢占可压缩至 `~7.3 s`（L0 快通道 `~0.6 s`）；
 - 完整实测数据、分任务拆解与可复现脚本见 [docs/BENCHMARK_HELIUM.md](docs/BENCHMARK_HELIUM.md) 与 [scripts/benchmark_helium.py](scripts/benchmark_helium.py)。
 - 阶段一当前进展、真实发现、架构取舍与后续打磨路线见 [docs/DEVELOPMENT_STATUS.md](docs/DEVELOPMENT_STATUS.md)。
+- 面向复杂长程任务的五层架构设计与四阶段演进路线（PR #6–#9）见 [docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md)。
 
 ---
 
@@ -146,7 +147,7 @@ with PhoneController(PhoneConfig()) as phone:
   args = ["mcp"]
   ```
 
-提供 11 个精简低上下文 MCP 工具：`phone_status`（含可选电量/网络/音量）、`phone_observe`、`phone_tap`（单击/双击/长按）、`phone_swipe`（滑动/滚动/拖拽，支持归一化坐标）、`phone_input`、`phone_key`（单键/组合键）、`phone_clipboard`、`phone_app`（应用启停列表/URL/设置直达/全局搜索/通知栏）、`phone_wait`、`phone_fastpath`、`phone_doctor`。详见 [docs/mcp_instructions.md](docs/mcp_instructions.md)。
+提供 15 个精简低上下文 MCP 工具：`phone_status`（含可选电量/网络/音量与零截图 IME 焦点检测）、`phone_observe`（含 `ui_epoch`/`ui_hash`/`sparse`）、`phone_observe_roi`（原生分辨率局部 ROI 裁剪放大）、`phone_tap`（单击/双击/长按 + `observe_after='diff'`）、`phone_swipe`（滑动/滚动/拖拽 + `observe_after='diff'`）、`phone_input`、`phone_key`（单键/组合键）、`phone_clipboard`、`phone_app`（应用启停列表/白名单 Deep-Link/Android 16 AppFunctions/URL/设置直达/全局搜索/通知栏）、`phone_plan`（受控 2–5 步微计划 + 5 条安全铁律）、`phone_scroll_find`（板端本地滚动查找）、`phone_collect_list`（板端分页聚合去重）、`phone_wait`、`phone_fastpath`（异步无锁急停）、`phone_doctor`。详见 [docs/mcp_instructions.md](docs/mcp_instructions.md) 与 [docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md)。
 
 ---
 
