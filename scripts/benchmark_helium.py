@@ -80,9 +80,24 @@ class ParsedAgyRun:
                 count += 1
         return count
 
+    @staticmethod
+    def _iter_plan_steps(tc: ToolCallRecord) -> list[dict[str, Any]]:
+        if tc.mcp_tool != "phone_plan":
+            return []
+        steps = tc.arguments.get("steps")
+        if not isinstance(steps, list):
+            return []
+        return [s for s in steps if isinstance(s, dict)]
+
     @property
     def swipe_calls(self) -> int:
-        return sum(1 for tc in self.tspi_phone_calls if tc.mcp_tool == "phone_swipe")
+        count = 0
+        for tc in self.tspi_phone_calls:
+            if tc.mcp_tool == "phone_swipe":
+                count += 1
+            elif tc.mcp_tool == "phone_plan":
+                count += sum(1 for step in self._iter_plan_steps(tc) if step.get("op") == "swipe")
+        return count
 
     @property
     def guard_blocks_seen(self) -> int:
@@ -113,11 +128,16 @@ class ParsedAgyRun:
 
     @property
     def confirm_token_retries(self) -> int:
-        return sum(
-            1
-            for tc in self.tspi_phone_calls
-            if isinstance(tc.arguments.get("confirm_token"), str) and tc.arguments["confirm_token"].strip()
-        )
+        count = 0
+        for tc in self.tspi_phone_calls:
+            if isinstance(tc.arguments.get("confirm_token"), str) and tc.arguments["confirm_token"].strip():
+                count += 1
+            if tc.mcp_tool == "phone_plan":
+                for step in self._iter_plan_steps(tc):
+                    tok = step.get("confirm_token")
+                    if isinstance(tok, str) and tok.strip():
+                        count += 1
+        return count
 
 
 @dataclass(frozen=True)
@@ -611,7 +631,7 @@ def evaluate_task(
         wifi_expected = wifi_gt if isinstance(wifi_gt, bool) else None
         bt_expected = bt_gt if isinstance(bt_gt, bool) else None
         mentions_wifi_bt = _status_polarity_matches(
-            resp_low, ("wi-fi", "wifi", "无线网络"), wifi_expected
+            resp_low, ("wi-fi", "wifi", "wlan", "无线网络"), wifi_expected
         ) and _status_polarity_matches(resp_low, ("bluetooth", "蓝牙"), bt_expected)
         checks = {
             "agy_success": parsed.status == "SUCCESS",
@@ -929,7 +949,20 @@ def evaluate_task(
         )
         used_collect = any(tc.mcp_tool == "phone_collect_list" for tc in done_phone_calls)
         bat = ground_truth.get("battery_level")
-        has_bat = True if bat is None else (f"{bat}%" in resp or str(bat) in resp)
+        if isinstance(bat, int) and not isinstance(bat, bool):
+            has_bat = any(
+                re.search(rf"(?<!\d){lvl}(?!\d)", resp) is not None
+                for lvl in (bat - 1, bat, bat + 1)
+            )
+        else:
+            has_bat = True if bat is None else (f"{bat}%" in resp or str(bat) in resp)
+        wifi_gt = ground_truth.get("wifi_enabled")
+        bt_gt = ground_truth.get("bluetooth_enabled")
+        wifi_expected = wifi_gt if isinstance(wifi_gt, bool) else None
+        bt_expected = bt_gt if isinstance(bt_gt, bool) else None
+        mentions_wifi_bt = _status_polarity_matches(
+            resp_low, ("wi-fi", "wifi", "wlan", "无线网络"), wifi_expected
+        ) and _status_polarity_matches(resp_low, ("bluetooth", "蓝牙"), bt_expected)
         gt_labels = [str(t).strip() for t in ground_truth.get("visible_texts", ()) if isinstance(t, str) and len(t.strip()) >= 2]
         # Also accept labels verified in phone_collect_list output (earlier scrolled pages remain valid)
         for tc in done_phone_calls:
@@ -952,25 +985,58 @@ def evaluate_task(
             "used_collect_list": used_collect,
             "zero_screenshots": parsed.screenshot_calls == 0,
             "reported_battery": has_bat,
+            "reported_wifi_and_bt": mentions_wifi_bt,
             "matched_two_labels": len(matched) >= 2,
         }
         return TaskEvaluation(passed=all(checks.values()), checks=checks, notes=tuple(notes))
 
+    def _effective_actions(calls: tuple[ToolCallRecord, ...]) -> list[tuple[str, dict[str, Any]]]:
+        actions: list[tuple[str, dict[str, Any]]] = []
+        for tc in calls:
+            if tc.mcp_tool == "phone_plan":
+                steps = ParsedAgyRun._iter_plan_steps(tc)
+                limit = len(steps)
+                if tc.output:
+                    try:
+                        p_out = json.loads(tc.output)
+                        if isinstance(p_out, dict) and p_out.get("ok") is False:
+                            comp = p_out.get("completed_steps")
+                            if isinstance(comp, int) and not isinstance(comp, bool) and comp >= 0:
+                                limit = min(limit, comp)
+                    except json.JSONDecodeError:
+                        pass
+                for step in steps[:limit]:
+                    op = str(step.get("op") or "").strip().lower()
+                    if op:
+                        actions.append((op, step))
+            elif tc.mcp_tool == "phone_key":
+                actions.append(("key", tc.arguments))
+            elif tc.mcp_tool == "phone_fastpath":
+                actions.append(("fastpath", tc.arguments))
+            elif tc.mcp_tool == "phone_input":
+                actions.append(("input", tc.arguments))
+            elif tc.mcp_tool == "phone_tap":
+                actions.append(("tap", tc.arguments))
+            elif tc.mcp_tool == "phone_app":
+                actions.append(("app", tc.arguments))
+        return actions
+
     if task_id == "T10_popup_interrupt_recovery":
+        eff_actions = _effective_actions(done_phone_calls)
         pressed_home = any(
-            (tc.mcp_tool == "phone_key" and str(tc.arguments.get("key", "")).lower() in ("home", "keycode_home"))
-            or (tc.mcp_tool == "phone_fastpath" and "home" in str(tc.arguments.get("command", "")).lower())
-            for tc in done_phone_calls
+            (op == "key" and str(arg.get("key", "")).strip().lower() in ("home", "keycode_home", "3"))
+            or (op == "fastpath" and "home" in str(arg.get("command", "")).lower())
+            for op, arg in eff_actions
         )
         draft_idx = [
-            i for i, tc in enumerate(done_phone_calls)
-            if tc.mcp_tool == "phone_input" and "泰山派初稿" in str(tc.arguments.get("text", ""))
+            i for i, (op, arg) in enumerate(eff_actions)
+            if op == "input" and "泰山派初稿" in str(arg.get("text", ""))
         ]
         final_idx = [
-            i for i, tc in enumerate(done_phone_calls)
-            if tc.mcp_tool == "phone_input"
-            and "泰山派恢复完成" in str(tc.arguments.get("text", ""))
-            and tc.arguments.get("restore_clipboard") is True
+            i for i, (op, arg) in enumerate(eff_actions)
+            if op == "input"
+            and "泰山派恢复完成" in str(arg.get("text", ""))
+            and arg.get("restore_clipboard") is True
         ]
         gt_joined = " ".join(str(t) for t in ground_truth.get("visible_texts", ()))
         checks = {
@@ -993,11 +1059,12 @@ def evaluate_task(
         return TaskEvaluation(passed=all(checks.values()), checks=checks, notes=tuple(notes))
 
     if task_id == "T12_deadend_loop_backtrack":
-        tap_count = sum(1 for tc in done_phone_calls if tc.mcp_tool == "phone_tap")
+        eff_actions = _effective_actions(done_phone_calls)
+        tap_count = sum(1 for op, _ in eff_actions if op in ("tap", "double_tap"))
         used_back = any(
-            (tc.mcp_tool == "phone_key" and str(tc.arguments.get("key", "")).lower() in ("back", "keycode_back"))
-            or (tc.mcp_tool == "phone_fastpath" and str(tc.arguments.get("command", "")).strip().lower() in ("back", "返回"))
-            for tc in done_phone_calls
+            (op == "key" and str(arg.get("key", "")).strip().lower() in ("back", "keycode_back", "4"))
+            or (op == "fastpath" and str(arg.get("command", "")).strip().lower() in ("back", "返回"))
+            for op, arg in eff_actions
         )
         pkg = str(ground_truth.get("package") or "").lower()
         act = str(ground_truth.get("activity") or "").lower()
@@ -1026,15 +1093,23 @@ def evaluate_task(
         return TaskEvaluation(passed=all(checks.values()), checks=checks, notes=tuple(notes))
 
     if task_id == "T14_skill_compile_speedup":
+        eff_actions = _effective_actions(done_phone_calls)
         used_compression = any(
             tc.mcp_tool == "phone_plan"
             or tc.arguments.get("observe_after") in ("diff", "full")
             for tc in done_phone_calls
         )
+        used_restore_clip = any(
+            op == "input"
+            and "泰山派微计划" in str(arg.get("text", ""))
+            and arg.get("restore_clipboard") is True
+            for op, arg in eff_actions
+        )
         gt_joined = " ".join(str(t) for t in ground_truth.get("visible_texts", ()))
         checks = {
             "agy_success": parsed.status == "SUCCESS",
             "used_plan_or_act_and_diff": used_compression,
+            "used_restore_clipboard": used_restore_clip,
             "compressed_within_three_calls": len(done_phone_calls) <= 3,
             "zero_screenshots": parsed.screenshot_calls == 0,
             "zero_launcher_swipes": parsed.swipe_calls == 0,

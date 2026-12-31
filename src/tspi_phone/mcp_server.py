@@ -25,7 +25,7 @@ from .controller import PhoneController
 from .exceptions import GuardBlockedError, PhoneError
 from .fastpath import FastPathRouter, is_interrupt_command
 from .guard import ActionGuard
-from .tasks import TaskController
+from .tasks import CancellationToken, TaskController
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {
@@ -258,7 +258,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "items": {"type": "object"},
                     "minItems": 1,
                     "maxItems": 5,
-                    "description": "Ordered list of 1..5 step objects with 'op' (tap|double_tap|swipe|input|key|wait|launch|open_deeplink|open_setting|sleep) and optional 'expect'.",
+                    "description": "Ordered list of 1..5 step objects with 'op' (tap|double_tap|swipe|input|key|wait|launch|open_deeplink|open_setting|open_search|sleep) and optional 'expect'.",
                 },
                 "settle_sec": {"type": "number", "description": "Default inter-step settle wait in seconds (default 0.25)."},
                 "observe_after": {"type": "string", "enum": ["none", "diff", "full"], "description": "Post-plan perception mode (default diff)."},
@@ -459,6 +459,7 @@ class MCPPhoneSession:
         self._last_activity: float = 0.0
         self._in_flight: int = 0
         self._closed = False
+        self._shutdown_tok = CancellationToken(name="mcp_shutdown")
 
     def _cancel_timer_locked(self) -> None:
         self._timer_gen += 1
@@ -500,11 +501,15 @@ class MCPPhoneSession:
                 return
             self._close_ctrl_locked(remove_auto_temps=False)
 
-    @staticmethod
-    def _set_task_ttl_safe(ctrl: PhoneController | None, active: bool) -> None:
+    def _set_task_ttl_safe(self, ctrl: PhoneController | None, active: bool) -> None:
         if ctrl is not None and hasattr(ctrl, "set_active_task_ttl"):
             try:
-                ctrl.set_active_task_ttl(active)
+                ctrl.set_active_task_ttl(active, max_idle_sec=self.idle_timeout_sec)
+            except TypeError:
+                try:
+                    ctrl.set_active_task_ttl(active)
+                except Exception:
+                    pass
             except Exception:
                 pass
 
@@ -551,6 +556,7 @@ class MCPPhoneSession:
         return bool(interrupted_active or had_pending)
 
     def close(self) -> None:
+        self._shutdown_tok.cancel("mcp_shutdown")
         self.tasks.interrupt("mcp_shutdown")
         with self._mu:
             self._closed = True
@@ -617,18 +623,22 @@ class MCPPhoneSession:
             except ValueError as exc:
                 return self._mcp_exception(exc)
 
+            tok = self._shutdown_tok
             with self._mu:
+                if self._closed or tok.is_cancelled:
+                    return self._mcp_error("task_cancelled", "MCPPhoneSession is closed")
                 self._cancel_timer_locked()
                 try:
-                    ctrl, _ = self._ensure_ctrl_locked()
+                    ctrl, _ = self._ensure_ctrl_locked(cancel_token=tok)
                 except Exception as exc:
                     self._arm_timer_locked()
                     return self._mcp_exception(exc)
                 self._in_flight += 1
 
             try:
-                st = ctrl.state()
-                caps = ctrl.capabilities()
+                tok.check()
+                st = ctrl.state(cancel_token=tok)
+                caps = ctrl.capabilities(cancel_token=tok)
                 out: dict[str, Any] = {
                     "serial": ctrl.serial,
                     "model": caps.model,
@@ -639,9 +649,9 @@ class MCPPhoneSession:
                     "idle_timeout_sec": self.idle_timeout_sec,
                 }
                 if include_sys:
-                    out["sysinfo"] = ctrl.system_info().as_dict()
+                    out["sysinfo"] = ctrl.system_info(cancel_token=tok).as_dict()
                 if include_ime:
-                    out["ime"] = ctrl.ime_state().as_dict()
+                    out["ime"] = ctrl.ime_state(cancel_token=tok).as_dict()
                 return {"content": [{"type": "text", "text": _compact_json(out)}]}
             except Exception as exc:
                 return self._mcp_exception(exc)
@@ -649,7 +659,6 @@ class MCPPhoneSession:
                 with self._mu:
                     self._in_flight = max(0, self._in_flight - 1)
                     if self._in_flight == 0:
-                        self._set_task_ttl_safe(self._ctrl, False)
                         self._in_flight_cv.notify_all()
                     self._arm_timer_locked()
 
@@ -689,7 +698,6 @@ class MCPPhoneSession:
                     if in_flight_counted:
                         self._in_flight = max(0, self._in_flight - 1)
                     if self._in_flight == 0:
-                        self._set_task_ttl_safe(self._ctrl, False)
                         self._in_flight_cv.notify_all()
                     self._arm_timer_locked()
 
@@ -709,7 +717,6 @@ class MCPPhoneSession:
             finally:
                 self._in_flight = max(0, self._in_flight - 1)
                 if self._in_flight == 0:
-                    self._set_task_ttl_safe(self._ctrl, False)
                     self._in_flight_cv.notify_all()
                 self._arm_timer_locked()
 

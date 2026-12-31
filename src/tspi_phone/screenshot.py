@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import math
 import os
 import platform
@@ -643,6 +644,7 @@ def capture_roi_screenshot(
     runtime_dir: str | None = None,
     screen_size: tuple[int, int] | None = None,
     som_elements: Any = None,
+    max_elements_chars: int = 2000,
     cancel_token: CancelLike | None = None,
 ) -> tuple[ScreenshotResult, dict[str, Any]]:
     """Capture a native-resolution ROI crop (2-4x sharper than 540px full preview) within inline byte cap.
@@ -743,5 +745,18 @@ def capture_roi_screenshot(
         "full_screen": [w, h],
     }
     if intersecting_orig:
-        roi_meta["elements"] = [el.compact_dict() for el in intersecting_orig]
+        kept_els: list[dict[str, Any]] = []
+        used_c = 2
+        el_trunc = False
+        for el in intersecting_orig:
+            cd = el.compact_dict()
+            clen = len(json.dumps(cd, ensure_ascii=False, separators=(",", ":"))) + 1
+            if used_c + clen > max_elements_chars and kept_els:
+                el_trunc = True
+                break
+            kept_els.append(cd)
+            used_c += clen
+        roi_meta["elements"] = kept_els
+        if el_trunc:
+            roi_meta["elements_truncated"] = True
     return res, roi_meta

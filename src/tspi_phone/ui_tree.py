@@ -231,13 +231,26 @@ class UiSnapshot:
                 return el
         return None
 
-    def element_at(self, x: int, y: int) -> UiElement | None:
-        """Return the smallest-area element covering (x, y) (preferring labeled/clickable)."""
+    def elements_at(self, x: int, y: int) -> list[UiElement]:
+        """Return all elements covering `(x, y)` ordered strictly by smallest area first (R2B-C1).
+
+        Never allows a larger labeled container to shadow a smaller unlabeled interactive widget.
+        """
         hits = [el for el in self.elements if el.contains(x, y)]
         if not hits:
-            return None
-        hits.sort(key=lambda e: (0 if (e.text or e.desc) else 1, e.area))
-        return hits[0]
+            return []
+        hits.sort(
+            key=lambda e: (
+                e.area,
+                0 if (e.clickable or e.editable or e.long_clickable or e.checkable) else 1,
+            )
+        )
+        return hits
+
+    def element_at(self, x: int, y: int) -> UiElement | None:
+        """Return the innermost (smallest-area) element covering `(x, y)`."""
+        hits = self.elements_at(x, y)
+        return hits[0] if hits else None
 
     def find_matches(
         self,
@@ -527,17 +540,25 @@ def _collect_foldable_child_labels(
 
 
 def _normalize_kw_text(raw: str) -> str:
-    return raw.replace(_FOLD_SEP, " ").lower()
+    """Normalize folded labels with newline boundaries so distinct folded siblings never concatenate (R2B-M2)."""
+    return raw.replace(_FOLD_SEP, "\n").lower()
 
 
 def _scan_security_keywords(texts: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Scan raw pre-prune texts per-node (newline-delimited) for Tier-A critical, Tier-B commit, and passive hits.
 
-    Joining distinct nodes with `\\n` before stripping intra-node spaces catches obfuscated
-    labels like `'支 付 密 码'` without falsely concatenating adjacent unrelated nodes like
-    `'微信支付'` + `'密码与安全'` into `'支付密码'` (H2).
+    Joining distinct nodes and folded sibling segments with `\\n` before stripping intra-node spaces
+    catches obfuscated labels like `'支 付 密 码'` without falsely concatenating adjacent or folded
+    unrelated nodes like `'钱包与支付'` + `'密码与安全'` into `'支付密码'` (H2/R2B-M2).
     """
-    norm_items = [_normalize_kw_text(t) for t in texts if t]
+    norm_items: list[str] = []
+    for t in texts:
+        if not t:
+            continue
+        for seg in _normalize_kw_text(t).split("\n"):
+            seg = seg.strip()
+            if seg:
+                norm_items.append(seg)
     joined_space = "\n".join(norm_items)
     joined_compact = "\n".join(t.replace(" ", "") for t in norm_items)
     crit: list[str] = []
@@ -640,7 +661,7 @@ def compute_ui_diff(
         return out
 
     same_hash = bool(before.ui_hash and after.ui_hash and before.ui_hash == after.ui_hash)
-    if mode != "full" and same_hash and not navigated and not window_changed and not ime_toggled:
+    if mode != "full" and same_hash and not state_delta:
         return {
             "effect": "unchanged",
             "ui_epoch": after.ui_epoch,
@@ -648,7 +669,7 @@ def compute_ui_diff(
             "count": len(after.elements),
             "sparse": after.is_sparse,
         }
-    if mode != "full" and same_hash and ime_toggled and not navigated and not window_changed:
+    if mode != "full" and same_hash and ime_toggled and not navigated and not window_changed and "flag_secure" not in state_delta:
         return {
             "effect": "ime_toggled",
             "state_delta": state_delta,
@@ -661,18 +682,30 @@ def compute_ui_diff(
         cx, cy = el.center
         return (el.cls, el.res_id, cx // 48, cy // 48)
 
-    before_by_sig: dict[tuple[str, str, int, int], UiElement] = {}
-    before_exact: set[tuple[str, str, str, str, bool, bool, bool]] = set()
-    for el in before.elements:
-        before_by_sig.setdefault(_sig_key(el), el)
-        before_exact.add((el.cls, el.res_id, el.text, el.desc, el.checked, el.focused, el.enabled))
+    def _qbounds(el: UiElement) -> tuple[int, int, int, int]:
+        l, t, r, b = el.bounds
+        return (l // 32, t // 32, r // 32, b // 32)
 
-    after_exact: set[tuple[str, str, str, str, bool, bool, bool]] = set()
+    before_by_sig: dict[tuple[str, str, int, int], UiElement] = {}
+    before_exact: set[tuple[str, str, str, str, bool, bool, bool, tuple[int, int, int, int]]] = set()
+    before_ref_map: dict[tuple[str, str, str, str, tuple[int, int, int, int]], int] = {}
+    for el in before.elements:
+        qb = _qbounds(el)
+        before_by_sig.setdefault(_sig_key(el), el)
+        before_exact.add((el.cls, el.res_id, el.text, el.desc, el.checked, el.focused, el.enabled, qb))
+        before_ref_map.setdefault((el.cls, el.res_id, el.text, el.desc, qb), el.ref)
+
+    after_exact: set[tuple[str, str, str, str, bool, bool, bool, tuple[int, int, int, int]]] = set()
     added: list[dict[str, Any]] = []
     changed: list[dict[str, Any]] = []
+    refs_shifted = False
     for el in after.elements:
-        ek = (el.cls, el.res_id, el.text, el.desc, el.checked, el.focused, el.enabled)
+        qb = _qbounds(el)
+        ek = (el.cls, el.res_id, el.text, el.desc, el.checked, el.focused, el.enabled, qb)
         after_exact.add(ek)
+        prev_ref = before_ref_map.get((el.cls, el.res_id, el.text, el.desc, qb))
+        if prev_ref is not None and prev_ref != el.ref:
+            refs_shifted = True
         if ek in before_exact:
             continue
         prev = before_by_sig.get(_sig_key(el))
@@ -682,6 +715,7 @@ def compute_ui_diff(
             or prev.checked != el.checked
             or prev.focused != el.focused
             or prev.enabled != el.enabled
+            or _qbounds(prev) != qb
         ):
             item = el.compact_dict()
             if prev.text and prev.text != el.text:
@@ -698,13 +732,16 @@ def compute_ui_diff(
         effect = "navigated"
     elif window_changed:
         effect = "modal_appeared"
-    elif not added and not changed and removed_count == 0:
-        effect = "ime_toggled" if ime_toggled else "unchanged"
+    elif not added and not changed and removed_count == 0 and not refs_shifted:
+        if "flag_secure" in state_delta:
+            effect = "ui_updated"
+        else:
+            effect = "ime_toggled" if ime_toggled else "unchanged"
     else:
         effect = "ui_updated"
 
-    # Full UI dump on navigation, major screen replacement (>45% change), or explicit `mode="full"`
-    if mode == "full" or navigated or change_ratio > 0.45:
+    # Full UI dump on navigation, major screen replacement (>45% change), #ref shift, or explicit `mode="full"` (R2B-M1)
+    if mode == "full" or navigated or refs_shifted or change_ratio > 0.45:
         out_full: dict[str, Any] = {
             "effect": effect,
             "change_ratio": change_ratio,
@@ -712,6 +749,8 @@ def compute_ui_diff(
             "ui_hash": after.ui_hash,
             "ui": after.to_compact_dict(max_chars=max_chars),
         }
+        if refs_shifted:
+            out_full["refs_shifted"] = True
         if state_delta:
             out_full["state_delta"] = state_delta
         return out_full

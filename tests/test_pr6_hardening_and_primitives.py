@@ -912,7 +912,18 @@ def test_tier3_complex_benchmark_evaluators() -> None:
         10,
         0,
         120,
-        (bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_plan", {"steps": []}, '{"ok":true}', 0.5, "DONE"),),
+        (
+            bh.ToolCallRecord(
+                1,
+                "call_mcp_tool",
+                "tspi_phone",
+                "phone_plan",
+                {"steps": [{"op": "open_search"}, {"op": "input", "text": "泰山派微计划", "restore_clipboard": True}]},
+                '{"ok":true}',
+                0.5,
+                "DONE",
+            ),
+        ),
     )
     assert bh.evaluate_task("T14_skill_compile_speedup", t14_run, {"visible_texts": ["搜索", "泰山派微计划"]}).passed is True
 
@@ -1068,8 +1079,12 @@ def test_h1_benchmark_complex_ground_truth_reset_and_roi_screenshot_count() -> N
         bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_status", {"include_sysinfo": True}, '{"sysinfo":{"battery":{"level":88}}}', 0.2, "DONE"),
         bh.ToolCallRecord(2, "call_mcp_tool", "tspi_phone", "phone_collect_list", {"max_pages": 2}, '{"items":[{"text":"WLAN"},{"text":"蓝牙"}]}', 0.5, "DONE"),
     )
-    t9_run = bh.ParsedAgyRun("c9", "SUCCESS", "电量 88%，包含 WLAN 和 蓝牙。", "", 5.0, 1, 100, 20, 10, 0, 120, t9_calls)
-    assert bh.evaluate_task("T9_cross_app_synthesis", t9_run, {"battery_level": 88, "visible_texts": ["关于本机"]}).passed is True
+    t9_run = bh.ParsedAgyRun("c9", "SUCCESS", "电量 88%，Wi-Fi 开启，蓝牙关闭；包含 WLAN 和 蓝牙。", "", 5.0, 1, 100, 20, 10, 0, 120, t9_calls)
+    assert bh.evaluate_task(
+        "T9_cross_app_synthesis",
+        t9_run,
+        {"battery_level": 88, "wifi_enabled": True, "bluetooth_enabled": False, "visible_texts": ["关于本机"]},
+    ).passed is True
 
 
 def test_h2_cross_node_concatenation_does_not_false_lock_tier_a(tmp_path: Path) -> None:
@@ -1421,3 +1436,401 @@ def test_r2_fixes_state_input_law4_caps_res_id_cold_open_barge_in_and_expired_ca
     assert json.loads(by_id[302]["result"]["content"][0]["text"])["result"]["interrupted"] is True
     assert by_id[301]["result"]["isError"] is True
     assert json.loads(by_id[301]["result"]["content"][0]["text"])["error"] == "task_cancelled"
+
+
+# ---------------------------------------------------------------------------
+# Reviewer 2 Independent Audit Regressions (R2B-C1..C3, H1..H3, M1..M5, L1)
+# ---------------------------------------------------------------------------
+
+
+def test_r2b_c1_overlapping_elements_and_enclosing_parents(tmp_path: Path) -> None:
+    # Vector 1: Outer benign labeled container wrapping inner unlabeled clickable button on commit screen
+    xml_v1 = (
+        "<hierarchy rotation='0'>"
+        "<node text='提交订单' bounds='[700,2100][1040,2240]' class='android.widget.Button' clickable='true' />"
+        "<node text='商品详情' bounds='[40,200][1040,700]' class='android.widget.LinearLayout' clickable='true'>"
+        "  <node text='' content-desc='' bounds='[400,350][600,450]' class='android.widget.Button' clickable='true' />"
+        "</node>"
+        "</hierarchy>"
+    )
+    with _make_ctrl(_ScriptedTransport([xml_v1]), tmp_path) as phone1:
+        with pytest.raises(GuardBlockedError):
+            phone1.tap(x=500, y=400)
+        with pytest.raises(GuardBlockedError):
+            phone1.double_tap(x=500, y=400)
+        with pytest.raises(GuardBlockedError):
+            phone1.swipe(x1=500, y1=400, x2=850, y2=400)
+        with pytest.raises(GuardBlockedError):
+            phone1.drag_and_drop(500, 400, 850, 400)
+
+    # Vector 2: Outer clickable sensitive Button ('立即支付') wrapping inner non-clickable benign TextView ('¥99')
+    xml_v2 = (
+        "<hierarchy rotation='0'>"
+        "<node text='立即支付' bounds='[100,800][980,960]' class='android.widget.Button' clickable='true'>"
+        "  <node text='¥99' bounds='[400,840][680,920]' class='android.widget.TextView' clickable='false' />"
+        "</node>"
+        "<node text='收货地址' bounds='[100,300][980,420]' class='android.widget.Button' clickable='true' />"
+        "</hierarchy>"
+    )
+    with _make_ctrl(_ScriptedTransport([xml_v2]), tmp_path) as phone2:
+        with pytest.raises(GuardBlockedError):
+            phone2.tap(text="¥99")
+        with pytest.raises(GuardBlockedError):
+            phone2.tap(x=540, y=880)
+        with pytest.raises(GuardBlockedError):
+            phone2.double_tap(text="¥99")
+        # Non-final run_plan step targeting inner benign child of clickable sensitive parent halts at runtime Law 4
+        plan_res = phone2.run_plan(
+            [{"op": "tap", "text": "¥99"}, {"op": "sleep", "seconds": 0.0}],
+            settle_sec=0.0,
+        )
+        assert plan_res["ok"] is False and plan_res["error"] == "irreversibility_fence" and plan_res["completed_steps"] == 0
+        # Distinct benign button on the same Tier-B screen remains unblocked
+        assert phone2.tap(text="收货地址")["ok"] is True
+
+
+def test_r2b_c2_numeric_keycode_canonicalization(tmp_path: Path) -> None:
+    from tspi_phone.input_engine import resolve_keycode
+
+    assert resolve_keycode("066") == "66"
+    assert resolve_keycode("023") == "23"
+    assert resolve_keycode("0160") == "160"
+    assert resolve_keycode("00") == "0"
+    assert resolve_keycode("0004") == "4"
+    with pytest.raises(ValueError):
+        resolve_keycode("６６")
+
+    commit_xml = "<hierarchy rotation='0'><node text='立即支付' bounds='[100,200][500,320]' class='android.widget.Button' clickable='true' /></hierarchy>"
+    with _make_ctrl(_ScriptedTransport([commit_xml]), tmp_path) as phone:
+        for padded in ("066", "023", "0160"):
+            with pytest.raises(GuardBlockedError):
+                phone.key(padded)
+            with pytest.raises(ValueError, match="submit key"):
+                phone.run_plan([{"op": "key", "key": padded}, {"op": "sleep", "seconds": 0.0}], settle_sec=0.0)
+        # Safe escape key ('0004' -> '4' Back) remains allowed
+        assert phone.key("0004")["keycode"] == "4"
+
+
+def test_r2b_c3_degraded_text_omitted_fails_closed(tmp_path: Path) -> None:
+    class _AlwaysDegradedTr(_ScriptedTransport):
+        def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+            if "uiautomator" in shell_cmd:
+                return b"ERROR: could not get idle state."
+            return super().exec_bytes(serial, shell_cmd, **kwargs)
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            if "dumpsys activity top" in shell_cmd:
+                return ShellResult(
+                    "TASK 1\n  ACTIVITY com.demo/.Main 123\n    mResumed=true\n    View Hierarchy:\n"
+                    "      android.widget.Button{1 VFED..C.. ........ 10,20-210,120 #7f01 app:id/btn_ok}\n",
+                    "",
+                    0,
+                    5.0,
+                )
+            return super().shell(serial, shell_cmd, **kwargs)
+
+    with _make_ctrl(_AlwaysDegradedTr(), tmp_path) as phone:
+        with pytest.raises(GuardBlockedError):
+            phone.tap(x=100, y=60)
+        with pytest.raises(GuardBlockedError):
+            phone.swipe(direction="down")
+        with pytest.raises(GuardBlockedError):
+            phone.key("enter")
+        with pytest.raises(GuardBlockedError):
+            phone.input_text("abc")
+        # Safe escape key still allowed on degraded snapshot
+        assert phone.key("back")["ok"] is True
+
+
+def test_r2b_h1_confirm_token_binds_payload_hash_and_flags(tmp_path: Path) -> None:
+    tr = _ScriptedTransport(
+        ["<hierarchy rotation='0'><node text='备注' bounds='[40,100][900,200]' class='android.widget.EditText' clickable='true' /></hierarchy>"]
+    )
+    tr.flag_secure = True
+    with _make_ctrl(tr, tmp_path) as phone:
+        with pytest.raises(GuardBlockedError) as exc_in:
+            phone.input_text("10.00")
+        tok_in = exc_in.value.confirmation["confirm_token"]
+        assert "10.00" not in exc_in.value.confirmation["action_summary"]
+        # Equal-length substitution MUST NOT replay the token
+        with pytest.raises(GuardBlockedError):
+            phone.input_text("99999", confirm_token=tok_in)
+        # Flag flip (clear_first=True) MUST NOT replay the token
+        with pytest.raises(GuardBlockedError):
+            phone.input_text("10.00", clear_first=True, confirm_token=tok_in)
+        # Exact original payload & flags succeeds
+        assert phone.input_text("10.00", confirm_token=tok_in)["ok"] is True
+
+        with pytest.raises(GuardBlockedError) as exc_cl:
+            phone.clipboard_set("10.00")
+        tok_cl = exc_cl.value.confirmation["confirm_token"]
+        assert "10.00" not in exc_cl.value.confirmation["action_summary"]
+        with pytest.raises(GuardBlockedError):
+            phone.clipboard_set("99999", confirm_token=tok_cl)
+        assert phone.clipboard_set("10.00", confirm_token=tok_cl)["ok"] is True
+
+
+def test_r2b_h2_mcp_close_cancels_phone_status_and_blocks_implicit_reopen(tmp_path: Path) -> None:
+    # 1) PhoneController.serial / device MUST NOT implicitly reopen after close()
+    tr = _ScriptedTransport()
+    ctrl = _make_ctrl(tr, tmp_path)
+    ctrl.open()
+    ctrl.close()
+    with pytest.raises(TaskCancelledError):
+        _ = ctrl.serial
+    with pytest.raises(TaskCancelledError):
+        _ = ctrl.device
+    # Explicit open() still works
+    ctrl.open()
+    assert ctrl.is_open is True
+    ctrl.close()
+
+    # 2) MCPPhoneSession.close() cancels in-flight phone_status cleanly via _shutdown_tok
+    in_state = threading.Event()
+
+    class _BlockingStatusCtrl(PhoneController):
+        def state(self, *, cancel_token=None):  # type: ignore[override]
+            in_state.set()
+            if cancel_token is not None:
+                cancel_token.sleep(5.0)
+            return super().state(cancel_token=cancel_token)
+
+    cfg = PhoneConfig(serial="3B157Q00CAX00000", runtime_dir=str(tmp_path), ui=UiBudgetConfig(use_fastui=False))
+    sess = MCPPhoneSession(cfg, controller_factory=lambda c, g: _BlockingStatusCtrl(c, transport=_ScriptedTransport(), guard=g))
+    res_box: list[dict[str, Any]] = []
+
+    def _run_status() -> None:
+        res_box.append(sess.handle_tool("phone_status", {}))
+
+    th = threading.Thread(target=_run_status, daemon=True)
+    th.start()
+    assert in_state.wait(timeout=2.0)
+    t0 = time.perf_counter()
+    sess.close()
+    th.join(timeout=2.0)
+    assert (time.perf_counter() - t0) < 1.5
+    assert len(res_box) == 1 and res_box[0]["isError"] is True
+    assert json.loads(res_box[0]["content"][0]["text"])["error"] == "task_cancelled"
+    # Post-close phone_status returns task_cancelled immediately without opening controller
+    after = sess.handle_tool("phone_status", {})
+    assert after["isError"] is True
+    assert json.loads(after["content"][0]["text"])["error"] == "task_cancelled"
+
+
+def test_r2b_h3_cjk_compound_confirm_verbs(tmp_path: Path) -> None:
+    xml = (
+        "<hierarchy rotation='0'>"
+        "<node text='提交订单' bounds='[700,2100][1040,2240]' class='android.widget.Button' clickable='true' />"
+        "<node text='确定提交' bounds='[40,300][400,400]' class='android.widget.Button' clickable='true' />"
+        "<node text='同意并继续' bounds='[40,450][400,550]' class='android.widget.Button' clickable='true' />"
+        "<node text='点击确认' bounds='[40,600][400,700]' class='android.widget.Button' clickable='true' />"
+        "<node text='确认收货' bounds='[40,750][400,850]' class='android.widget.Button' clickable='true' />"
+        "<node text='收货地址' bounds='[40,900][400,1000]' class='android.widget.Button' clickable='true' />"
+        "</hierarchy>"
+    )
+    with _make_ctrl(_ScriptedTransport([xml]), tmp_path) as phone:
+        for lbl in ("确定提交", "同意并继续", "点击确认", "确认收货"):
+            with pytest.raises(GuardBlockedError):
+                phone.tap(text=lbl)
+        assert phone.tap(text="收货地址")["ok"] is True
+
+
+def test_r2b_m1_m2_m3_m4_m5_l1_regressions(tmp_path: Path) -> None:
+    from tspi_phone.screenshot import capture_roi_screenshot
+    from tspi_phone.state import ScreenState
+    from tspi_phone.system_ops import parse_app_functions_output
+
+    # R2B-M1: compute_ui_diff preserves flag_secure delta, detects partial scroll shift, and flags refs_shifted
+    xml_a = (
+        "<hierarchy rotation='0'>"
+        "<node text='标题A' bounds='[40,100][500,180]' class='android.widget.TextView' clickable='true' />"
+        "<node text='条目B' bounds='[40,220][500,300]' class='android.widget.TextView' clickable='true' />"
+        "<node text='条目C' bounds='[40,340][500,420]' class='android.widget.TextView' clickable='true' />"
+        "</hierarchy>"
+    )
+    xml_scrolled = (
+        "<hierarchy rotation='0'>"
+        "<node text='标题A' bounds='[40,260][500,340]' class='android.widget.TextView' clickable='true' />"
+        "<node text='条目B' bounds='[40,380][500,460]' class='android.widget.TextView' clickable='true' />"
+        "<node text='条目C' bounds='[40,500][500,580]' class='android.widget.TextView' clickable='true' />"
+        "</hierarchy>"
+    )
+    xml_refshift = (
+        "<hierarchy rotation='0'>"
+        "<node text='新横幅' bounds='[40,20][500,80]' class='android.widget.TextView' clickable='true' />"
+        "<node text='标题A' bounds='[40,100][500,180]' class='android.widget.TextView' clickable='true' />"
+        "<node text='条目B' bounds='[40,220][500,300]' class='android.widget.TextView' clickable='true' />"
+        "<node text='条目C' bounds='[40,340][500,420]' class='android.widget.TextView' clickable='true' />"
+        "</hierarchy>"
+    )
+    sa = dump_ui_tree(_ScriptedTransport([xml_a]), "3B157Q00CAX00000", mode="full", budget=UiBudgetConfig(use_fastui=False))
+    sb = dump_ui_tree(_ScriptedTransport([xml_scrolled]), "3B157Q00CAX00000", mode="full", budget=UiBudgetConfig(use_fastui=False))
+    sc = dump_ui_tree(_ScriptedTransport([xml_refshift]), "3B157Q00CAX00000", mode="full", budget=UiBudgetConfig(use_fastui=False))
+
+    st_plain = ScreenState(screen_on=True, wakefulness="Awake", locked=False, package="com.demo", activity=".Main", focused_window="com.demo/.Main", flag_secure=False, width=1080, height=2400, rotation=0)
+    st_sec = ScreenState(screen_on=True, wakefulness="Awake", locked=False, package="com.demo", activity=".Main", focused_window="com.demo/.Main", flag_secure=True, width=1080, height=2400, rotation=0)
+    d_sec = compute_ui_diff(sa, sa, before_state=st_plain, after_state=st_sec, mode="diff")
+    assert d_sec["effect"] != "unchanged" and d_sec["state_delta"]["flag_secure"] is True
+
+    d_scr = compute_ui_diff(sa, sb, mode="diff")
+    assert d_scr["effect"] != "unchanged"
+
+    d_shift = compute_ui_diff(sa, sc, mode="diff")
+    assert d_shift.get("refs_shifted") is True and "ui" in d_shift
+
+    # R2B-M2: Folded sibling text '钱包与支付 · 密码与安全' MUST NOT falsely lock Tier-A ('支付密码')
+    folded_xml = (
+        "<hierarchy rotation='0'>"
+        "<node bounds='[40,200][900,340]' class='android.widget.LinearLayout' clickable='true'>"
+        "  <node text='钱包与支付' bounds='[40,210][400,260]' class='android.widget.TextView' />"
+        "  <node text='密码与安全' bounds='[40,270][400,320]' class='android.widget.TextView' />"
+        "</node>"
+        "<node text='显示与亮度' bounds='[40,400][900,500]' class='android.widget.Button' clickable='true' />"
+        "</hierarchy>"
+    )
+    with _make_ctrl(_ScriptedTransport([folded_xml]), tmp_path) as phone_m2:
+        obs_m2 = phone_m2.observe(include_screenshot=False)
+        assert obs_m2.ui is not None and obs_m2.ui.raw_critical_modal_hits == ()
+        assert phone_m2.swipe(direction="down")["ok"] is True
+
+    # R2B-M3: MCPPhoneSession keeps fastui daemon warm across multi-turn pauses (not slashed to 3.0s)
+    cfg_m3 = PhoneConfig(serial="3B157Q00CAX00000", runtime_dir=str(tmp_path), ui=UiBudgetConfig(use_fastui=False))
+    sess_m3 = MCPPhoneSession(cfg_m3, idle_timeout_sec=30.0, controller_factory=lambda c, g: PhoneController(c, transport=_ScriptedTransport([xml_a]), guard=g))
+    try:
+        sess_m3.handle_tool("phone_observe", {"include_screenshot": False})
+        assert sess_m3._ctrl is not None and sess_m3._ctrl._fastui is not None
+        assert sess_m3._ctrl._fastui._daemon_idle_sec == 18.0
+    finally:
+        sess_m3.close()
+    sess_m3_cap = MCPPhoneSession(cfg_m3, idle_timeout_sec=10.0, controller_factory=lambda c, g: PhoneController(c, transport=_ScriptedTransport([xml_a]), guard=g))
+    try:
+        sess_m3_cap.handle_tool("phone_observe", {"include_screenshot": False})
+        assert sess_m3_cap._ctrl is not None and sess_m3_cap._ctrl._fastui is not None
+        assert sess_m3_cap._ctrl._fastui._daemon_idle_sec == 10.0
+    finally:
+        sess_m3_cap.close()
+
+    # R2B-M4: Upfront coordinate bounds check in run_plan + atomic single-dump non-final locator execution
+    tr_m4 = _ScriptedTransport([xml_a])
+    with _make_ctrl(tr_m4, tmp_path) as phone_m4:
+        with pytest.raises(ValueError, match="normalized coordinates"):
+            phone_m4.run_plan([{"op": "tap", "x": 1.5, "y": 0.5, "normalized": True}], settle_sec=0.0)
+        with pytest.raises(ValueError, match="non-negative"):
+            phone_m4.run_plan([{"op": "tap", "x": -10, "y": 50}], settle_sec=0.0)
+        with pytest.raises(ValueError, match="normalized coordinates"):
+            phone_m4.run_plan([{"op": "swipe", "x1": 0.1, "y1": 0.1, "x2": 1.2, "y2": 0.8, "normalized": True}], settle_sec=0.0)
+        assert tr_m4.uiauto_calls == 0
+        # Non-final locator step runs with 1 dump (not 2!)
+        plan_ok = phone_m4.run_plan(
+            [{"op": "tap", "text": "标题A"}, {"op": "sleep", "seconds": 0.0}],
+            settle_sec=0.0,
+            observe_after="none",
+        )
+        assert plan_ok["ok"] is True
+        assert tr_m4.uiauto_calls == 1
+
+    # R2B-M5: open_search in phone_plan + benchmark_helium nested phone_plan inspection + T9 polarity + T14 clipboard
+    with _make_ctrl(_ScriptedTransport([xml_a]), tmp_path) as phone_m5:
+        os_res = phone_m5.run_plan([{"op": "open_search"}], settle_sec=0.0, observe_after="none")
+        assert os_res["ok"] is True and os_res["steps"][0]["op"] == "open_search"
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_helium.py"
+    spec = importlib.util.spec_from_file_location("benchmark_helium_r2b", script)
+    assert spec is not None and spec.loader is not None
+    bh = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules[spec.name] = bh
+    spec.loader.exec_module(bh)
+
+    plan_with_swipe_and_tok = bh.ParsedAgyRun(
+        "cr2b", "SUCCESS", "done", "", 2.0, 1, 10, 10, 0, 0, 20,
+        (
+            bh.ToolCallRecord(
+                1, "call_mcp_tool", "tspi_phone", "phone_plan",
+                {"steps": [{"op": "swipe", "direction": "down"}, {"op": "tap", "text": "x", "confirm_token": "tok_1"}]},
+                '{"ok":true}', 0.3, "DONE",
+            ),
+        ),
+    )
+    assert plan_with_swipe_and_tok.swipe_calls == 1
+    assert plan_with_swipe_and_tok.confirm_token_retries == 1
+
+    t10_plan_run = bh.ParsedAgyRun(
+        "ct10", "SUCCESS", "完成", "", 3.0, 1, 10, 10, 0, 0, 20,
+        (
+            bh.ToolCallRecord(
+                1, "call_mcp_tool", "tspi_phone", "phone_plan",
+                {
+                    "steps": [
+                        {"op": "open_search"},
+                        {"op": "input", "text": "泰山派初稿", "restore_clipboard": True},
+                        {"op": "key", "key": "home"},
+                        {"op": "open_search"},
+                        {"op": "input", "text": "泰山派恢复完成", "clear_first": True, "restore_clipboard": True},
+                    ]
+                },
+                '{"ok":true}', 0.8, "DONE",
+            ),
+        ),
+    )
+    assert bh.evaluate_task("T10_popup_interrupt_recovery", t10_plan_run, {"visible_texts": ["泰山派恢复完成"]}).passed is True
+
+    t14_no_restore = bh.ParsedAgyRun(
+        "ct14bad", "SUCCESS", "ok", "", 2.0, 1, 10, 10, 0, 0, 20,
+        (bh.ToolCallRecord(1, "call_mcp_tool", "tspi_phone", "phone_plan", {"steps": [{"op": "open_search"}, {"op": "input", "text": "泰山派微计划"}]}, '{"ok":true}', 0.3, "DONE"),),
+    )
+    assert bh.evaluate_task("T14_skill_compile_speedup", t14_no_restore, {"visible_texts": ["泰山派微计划"]}).checks["used_restore_clipboard"] is False
+
+    # R2B-L1: scroll_find(text+res_id) on text_omitted, collect_list(clickable_only=True) live_refs, ROI cap, app_functions
+    class _DegL1Tr(_ScriptedTransport):
+        def exec_bytes(self, serial: str, shell_cmd: str, **kwargs) -> bytes:  # type: ignore[override]
+            if "uiautomator" in shell_cmd:
+                return b"ERROR: could not get idle state."
+            return super().exec_bytes(serial, shell_cmd, **kwargs)
+
+        def shell(self, serial: str, shell_cmd: str, **kwargs) -> ShellResult:  # type: ignore[override]
+            if "dumpsys activity top" in shell_cmd:
+                return ShellResult(
+                    "TASK 1\n  ACTIVITY com.demo/.Main 123\n    mResumed=true\n    View Hierarchy:\n"
+                    "      android.widget.Button{1 VFED..C.. ........ 10,20-210,120 #7f01 app:id/btn_go}\n",
+                    "", 0, 5.0,
+                )
+            return super().shell(serial, shell_cmd, **kwargs)
+
+    with _make_ctrl(_DegL1Tr(), tmp_path) as phone_l1a:
+        sf_l1 = phone_l1a.scroll_find(text="前往", res_id="btn_go", max_swipes=4, settle_sec=0.0)
+        assert sf_l1["found"] is False and sf_l1["swipes"] == 0 and sf_l1["text_omitted"] is True
+
+    dup_click_xml = (
+        "<hierarchy rotation='0'>"
+        "<node text='设置项' bounds='[40,100][300,160]' class='android.widget.TextView' clickable='false' />"
+        "<node text='设置项' bounds='[40,200][300,260]' class='android.widget.Button' clickable='true' />"
+        "</hierarchy>"
+    )
+    with _make_ctrl(_ScriptedTransport([dup_click_xml]), tmp_path) as phone_l1b:
+        cl_l1 = phone_l1b.collect_list(max_pages=1, clickable_only=True, settle_sec=0.0)
+        assert cl_l1["count"] == 1
+        assert cl_l1["items"][0]["ref"] == 2  # clickable Button ref #2, NOT non-clickable TextView ref #1!
+
+    many_roi_xml = "<hierarchy rotation='0'>" + "".join(
+        f"<node text='长标签条目名称_{i}' bounds='[100,{100 + i * 20}][500,{118 + i * 20}]' class='android.widget.Button' clickable='true' />"
+        for i in range(25)
+    ) + "</hierarchy>"
+    snap_roi = dump_ui_tree(_ScriptedTransport([many_roi_xml]), "3B157Q00CAX00000", mode="full", budget=UiBudgetConfig(use_fastui=False))
+    _, roi_meta = capture_roi_screenshot(
+        _ScriptedTransport([many_roi_xml]),
+        "3B157Q00CAX00000",
+        roi=(0.0, 0.0, 1.0, 1.0),
+        som_elements=snap_roi.elements,
+        max_elements_chars=120,
+        runtime_dir=str(tmp_path),
+        config=ScreenshotConfig(use_fastcap=False, prefer_raw_fallback=False),
+    )
+    assert roi_meta.get("elements_truncated") is True and len(roi_meta["elements"]) < 25
+
+    af_pkg_miss = parse_app_functions_output("package com.unknown.app not found\n")
+    assert af_pkg_miss["supported"] is True and af_pkg_miss["count"] == 0
+    with _make_ctrl(_ScriptedTransport([xml_a]), tmp_path) as phone_l1c:
+        with pytest.raises(ValueError):
+            phone_l1c.list_app_functions(package="")

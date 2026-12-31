@@ -10,7 +10,7 @@ import threading
 import time
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import unquote, urlsplit
 
 from .config import GuardConfig
@@ -95,6 +95,7 @@ SENSITIVE_ACTIVITY_TOKENS: tuple[str, ...] = (
 
 # Sensitive UI keyword tiers are sourced from `ui_tree` so pre-prune scans and ActionGuard stay in sync.
 _GENERIC_CONFIRM_EXACT: frozenset[str] = frozenset(k.lower() for k in GENERIC_CONFIRM_KEYWORDS)
+_GENERIC_CONFIRM_CJK_VERBS: tuple[str, ...] = ("确定", "确认", "下一步", "继续", "同意", "允许", "提交", "发送")
 # Canonical submit/activation keys (shared with `run_plan` Law 4; includes numeric Android keycodes)
 SUBMIT_KEYS: frozenset[str] = frozenset(
     {
@@ -333,8 +334,8 @@ class ActionGuard:
                 del self._pending_tokens[tok]
 
     @staticmethod
-    def _fingerprint(action_kind: str, action_target: str, state: ScreenState) -> str:
-        raw = f"{action_kind}|{action_target}|{state.package}|{state.activity}|{state.focused_window}"
+    def _fingerprint(action_kind: str, action_target: str, state: ScreenState, *, binding_extra: str = "") -> str:
+        raw = f"{action_kind}|{action_target}|{state.package}|{state.activity}|{state.focused_window}|{binding_extra}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
     def _issue_token(self, fingerprint: str) -> tuple[str, float]:
@@ -369,16 +370,23 @@ class ActionGuard:
 
     @staticmethod
     def _matches_generic_confirm(label: str) -> str | None:
-        cleaned = " ".join(label.replace(" · ", " ").strip().lower().split())
-        if not cleaned:
+        raw = label.replace(" · ", "\n").strip().lower()
+        if not raw:
             return None
-        if cleaned in _GENERIC_CONFIRM_EXACT:
-            return cleaned
-        # Match standalone ASCII tokens (e.g. "ok", "confirm") or short Chinese confirm labels (<=6 chars)
-        tokens = re.findall(r"[a-z]+|[\u4e00-\u9fff]+", cleaned)
-        for tok in tokens:
-            if tok in _GENERIC_CONFIRM_EXACT:
-                return tok
+        for seg in raw.split("\n"):
+            cleaned = " ".join(seg.split())
+            if not cleaned:
+                continue
+            if cleaned in _GENERIC_CONFIRM_EXACT:
+                return cleaned
+            # Match whole-word ASCII confirm tokens AND short compound Chinese confirm labels (<=6 chars, R2B-H3)
+            for tok in re.findall(r"[a-z]+|[\u4e00-\u9fff]+", cleaned):
+                if tok in _GENERIC_CONFIRM_EXACT:
+                    return tok
+                if not tok.isascii() and len(tok) <= 6:
+                    for verb in _GENERIC_CONFIRM_CJK_VERBS:
+                        if verb in tok:
+                            return verb
         return None
 
     def assess_risk(
@@ -388,23 +396,24 @@ class ActionGuard:
         action_target: str,
         state: ScreenState,
         target_element: UiElement | None = None,
+        covering_elements: Sequence[UiElement] | None = None,
         ui_snapshot: UiSnapshot | None = None,
         submit: bool = False,
         swipe_span_px: float | None = None,
     ) -> tuple[str, list[str]]:
-        """Inspect screen state, window flags, and pre-prune UI tiers for payment/sensitive risks.
+        """Inspect screen state, window flags, covering target hierarchy, and pre-prune UI tiers.
 
-        Enforces Two-Tier Action-Scoped policy (V2 + C1 + H2):
+        Enforces Two-Tier Action-Scoped policy (V2 + C1 + R2B-C1/C3/H3/M2):
         - Tier-A (full-screen hard lock): FLAG_SECURE, sensitive packages/activities, password fields,
-          or CRITICAL_MODAL_KEYWORDS anywhere on screen (pre-prune or visible) block ALL non-escape mutations.
+          CRITICAL_MODAL_KEYWORDS anywhere on screen (pre-prune or visible), or degraded `text_omitted=True`
+          snapshots block ALL non-escape mutations.
         - Tier-B (action-scoped + fail-closed commit gate):
-          * Targeting COMMIT_UI_KEYWORDS, PASSIVE_PAYMENT_KEYWORDS, extra_sensitive_keywords, or sensitive res_id blocks.
-          * When screen carries commit keywords (pre-prune or visible): opaque/unlabeled/scrollable targets,
-            generic confirm buttons ("确定"/"确认"/etc.), coordinate swipes that are short (<80px) or start on
-            opaque/sensitive/confirm widgets, `input_text` with `submit=True` or tapping an opaque/confirm target,
-            any `SUBMIT_KEYS` (including numeric keycodes 66/23/160/62/96), and `key_combo` all block fail-closed —
-            while semantic direction scrolls (`dir:up|down|left|right`), resolved non-sensitive taps, and focused
-            non-submit order-note typing remain unblocked.
+          * Scans both innermost target and enclosing interactive/clickable parents covering `(px, py)` so
+            outer labeled bars cannot shadow unlabeled inner buttons and benign child text cannot mask
+            clickable sensitive parents.
+          * On commit screens, blocks opaque/unlabeled/scrollable innermost targets, generic/compound
+            confirm buttons, sensitive `res_id`s, short/opaque coordinate swipes, `input_text` with
+            `submit=True` or focus taps on opaque/confirm targets, all `SUBMIT_KEYS`, and `key_combo`.
         """
         if not self.config.enabled:
             return "none", []
@@ -456,7 +465,6 @@ class ActionGuard:
                             _escalate("critical", f"{action_kind} targets sensitive component ({tok}): {target_clean}")
                             break
             elif action_kind == "open_deeplink":
-                # action_target format: "<package>|<uri>"
                 dl_pkg, _, dl_uri = target_clean.partition("|")
                 dl_pkg_low = dl_pkg.strip().lower()
                 dl_uri_low = dl_uri.strip().lower()
@@ -493,33 +501,61 @@ class ActionGuard:
                 if base_action not in SAFE_SETTING_ACTIONS:
                     _escalate("high", f"open_setting targets sensitive/unlisted setting: {target_clean}")
 
-        # 3. Password fields & Two-Tier UI keywords (Pre-Prune + Action-Scoped, V2/C1/H2)
+        # 3. Password fields & Two-Tier UI keywords (Pre-Prune + Action-Scoped + Covering Elements)
         if self.config.block_sensitive_keywords:
             extra_kws = tuple(k.lower() for k in self.config.extra_sensitive_keywords)
             crit_kws = tuple(k.lower() for k in CRITICAL_MODAL_KEYWORDS)
             commit_kws = tuple(k.lower() for k in COMMIT_UI_KEYWORDS) + extra_kws
             all_target_kws = crit_kws + commit_kws + tuple(k.lower() for k in PASSIVE_PAYMENT_KEYWORDS)
 
-            if target_element is not None:
-                if target_element.password:
+            # Build deduplicated target scan list: innermost covering hit + explicit target + enclosing interactive parents (R2B-C1)
+            cov_list = list(covering_elements) if covering_elements else []
+            innermost: UiElement | None = cov_list[0] if cov_list else target_element
+            targets_to_scan: list[UiElement] = []
+            seen_ids: set[int] = set()
+            for cand in ([innermost, target_element] + cov_list):
+                if cand is None or id(cand) in seen_ids:
+                    continue
+                if cand is innermost or cand is target_element or (
+                    not cand.scrollable and (cand.clickable or cand.long_clickable or cand.editable or cand.checkable or cand.password)
+                ):
+                    seen_ids.add(id(cand))
+                    targets_to_scan.append(cand)
+
+            for el in targets_to_scan:
+                if el.password:
                     _escalate("critical", "target UI element is a password input field")
-                target_text = f"{target_element.text} {target_element.desc}".replace(" · ", " ").lower()
-                target_compact = target_text.replace(" ", "")
+                    break
+                segs = [s.strip() for s in f"{el.text}\n{el.desc}".replace(" · ", "\n").lower().split("\n") if s.strip()]
+                target_text = "\n".join(segs)
+                target_compact = "\n".join(s.replace(" ", "") for s in segs)
                 for kw in all_target_kws:
                     if kw in target_text or (not kw.isascii() and kw in target_compact):
                         _escalate("critical", f"target element matches sensitive keyword {kw!r}")
                         break
-                hard_rid = matches_sensitive_res_id(target_element.res_id, include_commit_tokens=False)
+                hard_rid = matches_sensitive_res_id(el.res_id, include_commit_tokens=False)
                 if hard_rid is not None:
                     _escalate("critical", f"target element resource-id matches sensitive token {hard_rid!r}")
+                    break
 
             if ui_snapshot is not None:
+                # Fail closed when UI text/password inspection is blind due to degraded dumpsys fallback (R2B-C3)
+                if ui_snapshot.text_omitted:
+                    _escalate("high", "UI text/password inspection unavailable (degraded text_omitted snapshot)")
+
                 # Tier-A: Password field anywhere (pre-prune or visible) -> full-screen lock
                 if ui_snapshot.has_password_field():
                     _escalate("high", "password input field visible on screen")
 
-                # Join distinct nodes with '\n' so intra-node spacing is normalized WITHOUT cross-node merging (H2)
-                vis_items = [t.replace(" · ", " ").lower() for t in ui_snapshot.visible_texts() if t]
+                # Join distinct nodes and folded sibling segments with '\n' so unrelated siblings never merge (H2/R2B-M2)
+                vis_items: list[str] = []
+                for t in ui_snapshot.visible_texts():
+                    if not t:
+                        continue
+                    for seg in t.replace(" · ", "\n").lower().split("\n"):
+                        seg = seg.strip()
+                        if seg:
+                            vis_items.append(seg)
                 all_text = "\n".join(vis_items)
                 all_compact = "\n".join(t.replace(" ", "") for t in vis_items)
 
@@ -536,8 +572,14 @@ class ActionGuard:
                 # Tier-B: Commit/payment presence (pre-prune or visible, incl. pre-prune extra_sensitive_keywords)
                 commit_hit: str | None = ui_snapshot.raw_commit_hits[0] if ui_snapshot.raw_commit_hits else None
                 if commit_hit is None and extra_kws and ui_snapshot.raw_norm_texts:
-                    raw_text_nl = "\n".join(ui_snapshot.raw_norm_texts)
-                    raw_compact_nl = "\n".join(t.replace(" ", "") for t in ui_snapshot.raw_norm_texts)
+                    raw_segs = [
+                        s.strip()
+                        for t in ui_snapshot.raw_norm_texts
+                        for s in t.split("\n")
+                        if s.strip()
+                    ]
+                    raw_text_nl = "\n".join(raw_segs)
+                    raw_compact_nl = "\n".join(s.replace(" ", "") for s in raw_segs)
                     for kw in extra_kws:
                         if kw in raw_text_nl or (not kw.isascii() and kw in raw_compact_nl):
                             commit_hit = kw
@@ -549,32 +591,32 @@ class ActionGuard:
                             break
 
                 if commit_hit is not None:
-                    def _check_commit_target(el: UiElement | None, kind: str) -> None:
-                        if _is_opaque_target(el):
+                    def _check_commit_target(kind: str) -> None:
+                        if _is_opaque_target(innermost):
                             _escalate(
                                 "critical",
                                 f"opaque/unlabeled/container {kind} target blocked fail-closed on commit screen ({commit_hit!r})",
                             )
                             return
-                        assert el is not None
-                        gen = self._matches_generic_confirm(f"{el.text} {el.desc}")
-                        if gen is not None:
-                            _escalate(
-                                "critical",
-                                f"generic confirm action ({gen!r}) blocked on commit screen ({commit_hit!r})",
-                            )
-                        rid_tok = matches_sensitive_res_id(el.res_id, include_commit_tokens=True)
-                        if rid_tok is not None:
-                            _escalate(
-                                "critical",
-                                f"sensitive resource-id ({rid_tok!r}) blocked on commit screen ({commit_hit!r})",
-                            )
+                        for el in targets_to_scan:
+                            gen = self._matches_generic_confirm(f"{el.text}\n{el.desc}")
+                            if gen is not None:
+                                _escalate(
+                                    "critical",
+                                    f"generic confirm action ({gen!r}) blocked on commit screen ({commit_hit!r})",
+                                )
+                                return
+                            rid_tok = matches_sensitive_res_id(el.res_id, include_commit_tokens=True)
+                            if rid_tok is not None:
+                                _escalate(
+                                    "critical",
+                                    f"sensitive resource-id ({rid_tok!r}) blocked on commit screen ({commit_hit!r})",
+                                )
+                                return
 
                     if action_kind in ("tap", "double_tap", "long_press", "drag_and_drop"):
-                        _check_commit_target(target_element, action_kind)
+                        _check_commit_target(action_kind)
                     elif action_kind == "swipe":
-                        # Semantic direction scrolls ('dir:up|down|left|right') remain allowed;
-                        # coordinate swipes must not simulate taps (<80px) or start on opaque/confirm widgets (C1).
                         if not action_target.startswith("dir:"):
                             if swipe_span_px is None or swipe_span_px < 80.0:
                                 _escalate(
@@ -582,7 +624,7 @@ class ActionGuard:
                                     f"short-distance coordinate swipe ({swipe_span_px}) blocked fail-closed on commit screen ({commit_hit!r})",
                                 )
                             else:
-                                _check_commit_target(target_element, "coordinate_swipe")
+                                _check_commit_target("coordinate_swipe")
                     elif action_kind == "key" and action_target.strip().lower() in SUBMIT_KEYS:
                         _escalate("critical", f"submit key {action_target!r} blocked on commit screen ({commit_hit!r})")
                     elif action_kind == "key_combo":
@@ -591,8 +633,7 @@ class ActionGuard:
                         if submit:
                             _escalate("critical", f"input_text(submit=True) blocked on commit screen ({commit_hit!r})")
                         if target_element is not None:
-                            # input_text with ref/locator taps target_element.center first -> apply Tier-B target gate
-                            _check_commit_target(target_element, "input_text_focus")
+                            _check_commit_target("input_text_focus")
 
         return risk, reasons
 
@@ -603,9 +644,11 @@ class ActionGuard:
         action_target: str,
         state: ScreenState,
         target_element: UiElement | None = None,
+        covering_elements: Sequence[UiElement] | None = None,
         ui_snapshot: UiSnapshot | None = None,
         submit: bool = False,
         swipe_span_px: float | None = None,
+        binding_extra: str = "",
         confirm_token: str | None = None,
     ) -> GuardDecision:
         """Evaluate guard policy; raise `GuardBlockedError` with single-use `confirm_token` if blocked."""
@@ -614,6 +657,7 @@ class ActionGuard:
             action_target=action_target,
             state=state,
             target_element=target_element,
+            covering_elements=covering_elements,
             ui_snapshot=ui_snapshot,
             submit=submit,
             swipe_span_px=swipe_span_px,
@@ -636,7 +680,7 @@ class ActionGuard:
                 screen_context=screen_ctx,
             )
 
-        fp = self._fingerprint(action_kind, action_target, state)
+        fp = self._fingerprint(action_kind, action_target, state, binding_extra=binding_extra)
 
         # Check explicit single-use confirmation token first
         if confirm_token and self._consume_token(confirm_token, fp):

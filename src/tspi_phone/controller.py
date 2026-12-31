@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import math
 import os
@@ -180,6 +181,7 @@ class PhoneController:
         self._ui_epoch: int = 0
         self._auto_temp_files: list[Path] = []
         self._is_open = False
+        self._closed_by_close = False
         self._atexit_registered = False
 
     @property
@@ -187,11 +189,16 @@ class PhoneController:
         with self._mu:
             return self._ui_epoch
 
-    def set_active_task_ttl(self, active: bool) -> None:
-        """Adjust `fastui` burst-daemon TTL for active multi-step tasks vs quick post-task release (V6)."""
+    def set_active_task_ttl(self, active: bool, *, max_idle_sec: float | None = None) -> None:
+        """Adjust `fastui` burst-daemon TTL for active multi-step tasks vs quick post-task release (V6/R2B-M3)."""
         with self._mu:
             if self._fastui is not None:
-                ttl = DEFAULT_FASTUI_DAEMON_ACTIVE_IDLE_SEC if active else DEFAULT_FASTUI_DAEMON_POST_TASK_IDLE_SEC
+                if active:
+                    ttl = max(float(self.config.ui.fastui_daemon_idle_sec), DEFAULT_FASTUI_DAEMON_ACTIVE_IDLE_SEC)
+                    if max_idle_sec is not None:
+                        ttl = min(ttl, max(1.0, float(max_idle_sec)))
+                else:
+                    ttl = DEFAULT_FASTUI_DAEMON_POST_TASK_IDLE_SEC
                 self._fastui.set_daemon_idle_sec(ttl)
 
     @property
@@ -203,6 +210,11 @@ class PhoneController:
     def serial(self) -> str:
         with self._mu:
             if self._device is None:
+                if self._closed_by_close:
+                    raise TaskCancelledError(
+                        "PhoneController session has been closed",
+                        details={"reason": "controller_closed"},
+                    )
                 self.open()
             assert self._device is not None
             return self._device.serial
@@ -211,6 +223,11 @@ class PhoneController:
     def device(self) -> DeviceInfo:
         with self._mu:
             if self._device is None:
+                if self._closed_by_close:
+                    raise TaskCancelledError(
+                        "PhoneController session has been closed",
+                        details={"reason": "controller_closed"},
+                    )
                 self.open()
             assert self._device is not None
             return self._device
@@ -245,6 +262,7 @@ class PhoneController:
             self._ui_cache = None
             self._ui_cache_request_mode = None
             self._is_open = True
+            self._closed_by_close = False
             if not self._atexit_registered:
                 atexit.register(self._atexit_cleanup)
                 self._atexit_registered = True
@@ -268,6 +286,7 @@ class PhoneController:
             self._device = None
             self._caps = None
             self._is_open = False
+            self._closed_by_close = True
             self._ui_cache = None
             self._ui_cache_request_mode = None
             temps = list(self._auto_temp_files) if remove_auto_temps else []
@@ -316,6 +335,8 @@ class PhoneController:
                 pass
 
     def capabilities(self, *, force_refresh: bool = False, cancel_token: CancelLike | None = None) -> PhoneCapabilities:
+        if cancel_token is not None:
+            cancel_token.check()
         with self._mu:
             serial = self.serial
             if self._caps is None or force_refresh:
@@ -323,6 +344,8 @@ class PhoneController:
             return self._caps
 
     def state(self, *, cancel_token: CancelLike | None = None) -> ScreenState:
+        if cancel_token is not None:
+            cancel_token.check()
         with self._mu:
             return query_screen_state(self.transport, self.serial, cancel_token=cancel_token)
 
@@ -861,8 +884,8 @@ class PhoneController:
         normalized: bool,
         state: ScreenState,
         cancel_token: CancelLike | None,
-    ) -> tuple[int, int, str, UiElement | None, UiSnapshot | None]:
-        """Resolve tap/double_tap target coordinates, guard label, matched element, and fresh guard snapshot."""
+    ) -> tuple[int, int, str, UiElement | None, UiSnapshot | None, list[UiElement]]:
+        """Resolve tap/double_tap target coordinates, guard label, matched element, snapshot, and covering stack."""
         if ref is not None or text is not None or desc is not None or res_id is not None:
             target_el = self._resolve_target_element(
                 ref=ref,
@@ -877,12 +900,14 @@ class PhoneController:
             if ref is not None:
                 self._verify_live_ref_target(ref, target_el, guard_ui)
             px, py = target_el.center
-            return px, py, f"ref:{target_el.ref}:{target_el.label}", target_el, guard_ui
+            covering_els = guard_ui.elements_at(px, py) if guard_ui is not None else []
+            return px, py, f"ref:{target_el.ref}:{target_el.label}", target_el, guard_ui, covering_els
         if x is not None and y is not None:
             px, py = self._resolve_pixel_point(x, y, normalized=normalized, state=state, cancel_token=cancel_token)
             guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
-            target_el = guard_ui.element_at(px, py) if guard_ui is not None else None
-            return px, py, f"{px},{py}", target_el, guard_ui
+            covering_els = guard_ui.elements_at(px, py) if guard_ui is not None else []
+            target_el = covering_els[0] if covering_els else None
+            return px, py, f"{px},{py}", target_el, guard_ui, covering_els
         raise ValueError(f"{action_name} requires either (x, y), ref, or text/desc/res_id locator")
 
     def _resolve_pixel_point(
@@ -937,7 +962,7 @@ class PhoneController:
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
-            px, py, target_str, target_el, guard_ui = self._resolve_tap_target(
+            px, py, target_str, target_el, guard_ui, covering_els = self._resolve_tap_target(
                 action_name="tap",
                 x=x,
                 y=y,
@@ -957,6 +982,7 @@ class PhoneController:
                 action_target=target_str,
                 state=st,
                 target_element=target_el,
+                covering_elements=covering_els,
                 ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
@@ -1009,7 +1035,7 @@ class PhoneController:
         with self._mu:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
-            px, py, target_str, target_el, guard_ui = self._resolve_tap_target(
+            px, py, target_str, target_el, guard_ui, covering_els = self._resolve_tap_target(
                 action_name="double_tap",
                 x=x,
                 y=y,
@@ -1029,6 +1055,7 @@ class PhoneController:
                 action_target=target_str,
                 state=st,
                 target_element=target_el,
+                covering_elements=covering_els,
                 ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
@@ -1114,12 +1141,14 @@ class PhoneController:
                 raise ValueError("swipe requires either direction or (x1, y1, x2, y2)")
 
             guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
-            start_el = guard_ui.element_at(sx1, sy1) if (direction is None and guard_ui is not None) else None
+            covering_els = guard_ui.elements_at(sx1, sy1) if (direction is None and guard_ui is not None) else []
+            start_el = covering_els[0] if covering_els else None
             self.guard.check_or_raise(
                 action_kind="swipe",
                 action_target=target_str,
                 state=st,
                 target_element=start_el,
+                covering_elements=covering_els,
                 ui_snapshot=guard_ui,
                 swipe_span_px=swipe_span_px,
                 confirm_token=confirm_token,
@@ -1178,13 +1207,15 @@ class PhoneController:
             sx1, sy1 = self._resolve_pixel_point(x1, y1, normalized=normalized, state=st, cancel_token=cancel_token)
             sx2, sy2 = self._resolve_pixel_point(x2, y2, normalized=normalized, state=st, cancel_token=cancel_token)
             guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
-            start_el = guard_ui.element_at(sx1, sy1) if guard_ui is not None else None
+            covering_els = guard_ui.elements_at(sx1, sy1) if guard_ui is not None else []
+            start_el = covering_els[0] if covering_els else None
 
             self.guard.check_or_raise(
                 action_kind="drag_and_drop",
                 action_target=f"{sx1},{sy1}->{sx2},{sy2}",
                 state=st,
                 target_element=start_el,
+                covering_elements=covering_els,
                 ui_snapshot=guard_ui,
                 confirm_token=confirm_token,
             )
@@ -1346,11 +1377,13 @@ class PhoneController:
             serial = self.serial
             st = self.state(cancel_token=cancel_token)
             guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token)
+            clip_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
             self.guard.check_or_raise(
                 action_kind="clipboard_set",
                 action_target=f"len={len(text)}",
                 state=st,
                 ui_snapshot=guard_ui,
+                binding_extra=f"sha256={clip_hash}",
                 confirm_token=confirm_token,
             )
             _set_clipboard_text(self.transport, serial, text, cancel_token=cancel_token)
@@ -1417,15 +1450,23 @@ class PhoneController:
             guard_ui = self._ensure_ui_for_guard(cancel_token=cancel_token, preserve_cache=(ref is not None))
             if ref is not None and target_el is not None:
                 self._verify_live_ref_target(ref, target_el, guard_ui)
+            covering_els = (
+                guard_ui.elements_at(*target_el.center)
+                if (target_el is not None and guard_ui is not None)
+                else []
+            )
             target_summary = f"ref:{target_el.ref}" if target_el is not None else "focused_field"
             submit_tag = ":submit" if submit else ""
+            text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
             self.guard.check_or_raise(
                 action_kind="input_text",
                 action_target=f"{target_summary}:len={len(text)}{submit_tag}",
                 state=st,
                 target_element=target_el,
+                covering_elements=covering_els,
                 ui_snapshot=guard_ui,
                 submit=submit,
+                binding_extra=f"sha256={text_hash}|clear={int(clear_first)}|submit={int(submit)}",
                 confirm_token=confirm_token,
             )
 
@@ -1826,11 +1867,15 @@ class PhoneController:
 
     def system_info(self, *, cancel_token: CancelLike | None = None) -> SystemInfo:
         """Query lightweight read-only battery, Wi-Fi, Bluetooth, and media volume telemetry."""
+        if cancel_token is not None:
+            cancel_token.check()
         with self._mu:
             return query_system_info(self.transport, self.serial, cancel_token=cancel_token)
 
     def ime_state(self, *, cancel_token: CancelLike | None = None) -> ImeState:
         """Query zero-screenshot IME visibility, focus, password inputType, and Enter action."""
+        if cancel_token is not None:
+            cancel_token.check()
         with self._mu:
             return query_ime_state(self.transport, self.serial, cancel_token=cancel_token)
 
@@ -1959,7 +2004,7 @@ class PhoneController:
                 cancel_token.check()
             snap = self.ui_tree(mode="auto", force_refresh=True, cancel_token=cancel_token)
             last_snap = snap
-            if snap.text_omitted and (c_text is not None or c_desc is not None) and c_res_id is None:
+            if snap.text_omitted and (c_text is not None or c_desc is not None):
                 return {
                     "found": False,
                     "swipes": swipes_done,
@@ -2134,6 +2179,8 @@ class PhoneController:
         if last_snap is not None:
             live_refs: dict[tuple[str, str, str], int] = {}
             for el in last_snap.elements:
+                if clickable_only and not (el.clickable or el.editable):
+                    continue
                 live_refs.setdefault((el.text, el.desc, el.res_id), el.ref)
             for key, entry in zip(item_keys, items):
                 if key in live_refs:
@@ -2283,7 +2330,19 @@ class PhoneController:
         obs_mode, base_settle = self._validate_observe_after(observe_after, settle_sec)
 
         allowed_ops = frozenset(
-            {"tap", "double_tap", "swipe", "input", "key", "wait", "launch", "open_deeplink", "open_setting", "sleep"}
+            {
+                "tap",
+                "double_tap",
+                "swipe",
+                "input",
+                "key",
+                "wait",
+                "launch",
+                "open_deeplink",
+                "open_setting",
+                "open_search",
+                "sleep",
+            }
         )
 
         def _p_bool(d: dict[str, Any], key: str, default: bool, step_i: int) -> bool:
@@ -2369,7 +2428,7 @@ class PhoneController:
                 t_desc = _p_opt_str(step, "desc", idx)
                 t_rid = _p_opt_str(step, "res_id", idx)
                 _p_bool(step, "exact", False, idx)
-                _p_bool(step, "normalized", False, idx)
+                t_norm = _p_bool(step, "normalized", False, idx)
                 if op == "tap":
                     lp = _p_int(step, "long_press_ms", 0, idx)
                     assert lp is not None
@@ -2380,8 +2439,20 @@ class PhoneController:
                     self._require_non_neg_int(iv, "interval_ms")
                 has_coords = tx is not None or ty is not None
                 has_loc = any(v is not None for v in (step_ref, t_text, t_desc, t_rid))
+                if has_coords and (tx is None or ty is None):
+                    raise ValueError(f"Plan step #{idx} {op} requires both x and y when specifying coordinates")
                 if not has_loc and not (tx is not None and ty is not None):
                     raise ValueError(f"Plan step #{idx} {op} requires (x, y), ref, or text/desc/res_id")
+                if tx is not None and ty is not None:
+                    if t_norm:
+                        if not (0.0 <= tx <= 1.0 and 0.0 <= ty <= 1.0):
+                            raise ValueError(
+                                f"Plan step #{idx} {op} normalized coordinates must be in [0, 1], got ({tx}, {ty})"
+                            )
+                    elif tx < 0.0 or ty < 0.0:
+                        raise ValueError(
+                            f"Plan step #{idx} {op} pixel coordinates must be non-negative, got ({tx}, {ty})"
+                        )
                 if not is_final:
                     if has_coords and not has_loc:
                         raise ValueError(
@@ -2418,6 +2489,15 @@ class PhoneController:
                         raise ValueError(f"Plan step #{idx} swipe direction invalid: {s_dir!r}")
                 elif None not in (sx1, sy1, sx2, sy2):
                     assert sx1 is not None and sy1 is not None and sx2 is not None and sy2 is not None
+                    if s_norm:
+                        if not all(0.0 <= c <= 1.0 for c in (sx1, sy1, sx2, sy2)):
+                            raise ValueError(
+                                f"Plan step #{idx} swipe normalized coordinates must be in [0, 1], got ({sx1}, {sy1}, {sx2}, {sy2})"
+                            )
+                    elif any(c < 0.0 for c in (sx1, sy1, sx2, sy2)):
+                        raise ValueError(
+                            f"Plan step #{idx} swipe pixel coordinates must be non-negative, got ({sx1}, {sy1}, {sx2}, {sy2})"
+                        )
                     span = math.hypot(sx2 - sx1, sy2 - sy1)
                     if not is_final and ((s_norm and span < 0.15) or (not s_norm and span < 80.0)):
                         raise ValueError(
@@ -2492,6 +2572,8 @@ class PhoneController:
                 act_name = resolve_setting_action(st_name)
                 if act_name == "android.settings.APPLICATION_DETAILS_SETTINGS":
                     validate_package_name(st_pkg)
+            elif op == "open_search":
+                pass
             else:  # op == "sleep"
                 sec = _p_num(step, "seconds", 0.3, idx)
                 assert sec is not None
@@ -2512,7 +2594,7 @@ class PhoneController:
             is_final = idx == len(step_list) - 1
 
             try:
-                # Runtime Law 4 irreversibility fence on resolved non-final tap/double_tap/input-with-locator targets (C3/R2-H2)
+                # Atomic runtime Law 4 irreversibility fence + ref-bound execution under self._mu (C3/R2-H2/R2B-C1/R2B-M4)
                 needs_rt_fence = not is_final and (
                     op in ("tap", "double_tap")
                     or (
@@ -2525,19 +2607,81 @@ class PhoneController:
                 )
                 if needs_rt_fence:
                     loc_text = _p_opt_str(step, "locator_text", idx) if op == "input" else _p_opt_str(step, "text", idx)
+                    rt_hit: str | None = None
                     with self._mu:
+                        s_ref = _p_int(step, "ref", None, idx)
+                        s_epoch = _p_int(step, "expected_epoch", None, idx)
                         resolved_el = self._resolve_target_element(
-                            ref=_p_int(step, "ref", None, idx),
-                            expected_epoch=_p_int(step, "expected_epoch", None, idx),
+                            ref=s_ref,
+                            expected_epoch=s_epoch,
                             text=loc_text,
                             desc=_p_opt_str(step, "desc", idx),
                             res_id=_p_opt_str(step, "res_id", idx),
                             exact=(False if op == "input" else _p_bool(step, "exact", False, idx)),
                             cancel_token=cancel_token,
                         )
-                    rt_hit = self._matches_nonfinal_irreversible_text(
-                        resolved_el.text, resolved_el.desc, resolved_el.res_id
-                    )
+                        guard_snap = self._ensure_ui_for_guard(
+                            cancel_token=cancel_token,
+                            preserve_cache=True,
+                        )
+                        if s_ref is not None:
+                            self._verify_live_ref_target(s_ref, resolved_el, guard_snap)
+                        rx, ry = resolved_el.center
+                        snap_for_cov = guard_snap or self._ui_cache
+                        cov_els = snap_for_cov.elements_at(rx, ry) if snap_for_cov is not None else []
+                        rt_candidates: list[UiElement] = [resolved_el]
+                        seen_cands: set[int] = {id(resolved_el)}
+                        for ce in cov_els:
+                            if id(ce) in seen_cands:
+                                continue
+                            if not ce.scrollable and (
+                                ce.clickable or ce.long_clickable or ce.editable or ce.checkable or ce.password
+                            ):
+                                seen_cands.add(id(ce))
+                                rt_candidates.append(ce)
+                        for cand in rt_candidates:
+                            if cand.password:
+                                rt_hit = "password"
+                                break
+                            rt_hit = self._matches_nonfinal_irreversible_text(cand.text, cand.desc, cand.res_id)
+                            if rt_hit is not None:
+                                break
+                        if rt_hit is None:
+                            bound_epoch = (
+                                s_epoch
+                                if s_epoch is not None
+                                else (self._ui_cache.ui_epoch if self._ui_cache is not None else None)
+                            )
+                            if op == "tap":
+                                lp = _p_int(step, "long_press_ms", 0, idx)
+                                assert lp is not None
+                                res = self.tap(
+                                    ref=resolved_el.ref,
+                                    expected_epoch=bound_epoch,
+                                    long_press_ms=lp,
+                                    cancel_token=cancel_token,
+                                )
+                            elif op == "double_tap":
+                                iv = _p_int(step, "interval_ms", 80, idx)
+                                assert iv is not None
+                                res = self.double_tap(
+                                    ref=resolved_el.ref,
+                                    expected_epoch=bound_epoch,
+                                    interval_ms=iv,
+                                    cancel_token=cancel_token,
+                                )
+                            else:  # op == "input"
+                                res = self.input_text(
+                                    _p_req_str(step, "text", idx, allow_empty=True),
+                                    ref=resolved_el.ref,
+                                    expected_epoch=bound_epoch,
+                                    strategy=_p_opt_str(step, "strategy", idx) or "auto",
+                                    clear_first=_p_bool(step, "clear_first", False, idx),
+                                    submit=_p_bool(step, "submit", False, idx),
+                                    clear_clipboard_after=_p_bool(step, "clear_clipboard_after", False, idx),
+                                    restore_clipboard=_p_bool(step, "restore_clipboard", False, idx),
+                                    cancel_token=cancel_token,
+                                )
                     if rt_hit is not None:
                         step_results.append(
                             {
@@ -2562,8 +2706,7 @@ class PhoneController:
                             started_at=t0,
                             cancel_token=cancel_token,
                         )
-
-                if op == "tap":
+                elif op == "tap":
                     lp = _p_int(step, "long_press_ms", 0, idx)
                     assert lp is not None
                     res = self.tap(
@@ -2676,6 +2819,8 @@ class PhoneController:
                         package=_p_opt_str(step, "package", idx),
                         cancel_token=cancel_token,
                     )
+                elif op == "open_search":
+                    res = self.open_global_search(cancel_token=cancel_token)
                 else:  # op == "sleep"
                     sec = _p_num(step, "seconds", 0.3, idx)
                     assert sec is not None

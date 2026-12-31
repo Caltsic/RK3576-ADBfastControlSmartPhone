@@ -724,7 +724,10 @@ def parse_app_functions_output(
 ) -> dict[str, Any]:
     """Parse `cmd app_function list-app-functions` output cleanly (Android 16+ / graceful on older SDKs)."""
     low = raw_output.lower()
-    if (not ok) or any(tok in low for tok in ("can't find service", "unknown service", "not found", "unknown command")):
+    if (not ok) or any(
+        tok in low
+        for tok in ("can't find service", "unknown service", "unknown command", "cmd: not found", "inaccessible or not found")
+    ):
         return {
             "supported": False,
             "count": 0,
@@ -773,7 +776,7 @@ def list_app_functions(
     """Discover registered Android 16 `@AppFunction` entries via `cmd app_function list-app-functions`."""
     t0 = time.perf_counter()
     parts = ["cmd", "app_function", "list-app-functions"]
-    if package is not None and package.strip():
+    if package is not None:
         pkg = validate_package_name(package)
         parts += ["--package", pkg]
     cmd = " ".join(shlex.quote(p) for p in parts)
