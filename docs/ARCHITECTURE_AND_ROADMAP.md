@@ -72,7 +72,7 @@ flowchart TD
 2. **RK3576 Media Pitfalls (Verified in `imx415-cam`)**:
    - **Never use `mppjpegenc`** on RK3576 Debian 12 (emits corrupt solid-gray entropy streams); encode JPEG via Pillow / `libjpeg-turbo` / on-phone Skia or `gi` `videoconvert ! jpegenc`.
    - **Isolate C-level `fd 1` (`stdout`)** when invoking `librga` / `librknnrt` (native banners corrupt CLI `--json` and MCP stdio).
-   - **Keep video streaming physically decoupled** from the exclusive `UiAutomation` control daemon (`TspiCtrl`), staged as an optional Tier-B `extras/rkmpp` plugin.
+   - **Keep video streaming physically decoupled** from the exclusive `UiAutomation` control daemon (`TspiCtrl`), staged as an external optional Tier-B `rkmpp`/`scrcpy` plugin repo.
 3. **Core Decoupling & Zero Residue (`AGENTS.md`)**: `src/tspi_phone/` depends strictly on Python stdlib + optional Pillow + system `adb` (and optional `gcc` for `fastcap`). Upper-layer Stage-2 agent runtimes (`liveFullDuplexRK3576drivePhone`) and optional NPU sidecars (`tspi-reflex-daemon`) live in **separate repositories** and plug in solely through clean SDK/protocol interfaces.
 
 ---
@@ -106,7 +106,7 @@ All `tspi_phone` PRs branch from `main`, run full unit tests + non-root `lckfb` 
   - **Post-Merge Audit Disposition of `daemon.py`**: PR #8 also included an experimental Unix-socket `PhoneDaemon` (`tspi-phone daemon`). Because Stage-2 runs an in-process `PhoneController` and `daemon.py` remained half-wired with a single-threaded blocking lock (regressing lock-free barge-in), **`PhoneDaemon` is scheduled for clean removal in Convergence PR #10**.
 
 ### Convergence Track — PR #9 & PR #10 (In-Repo Stabilization & Milestone Cut)
-- **PR #9 (Active)**: Sync documentation, freeze horizontal features & hand-assembled Dalvik bytecode, lock cross-repo boundaries (moving Phase 3 & Phase 4 out of `src/tspi_phone/`), and prune stale remote branch refs.
+- **PR #9 (Docs & Governance Convergence — Completed)**: Sync documentation, freeze horizontal features & hand-assembled Dalvik bytecode, lock cross-repo boundaries (moving Phase 3 & Phase 4 out of `src/tspi_phone/`), and prune stale remote branch refs.
 - **PR #10 (Next)**: Remove half-wired `src/tspi_phone/daemon.py` and `tspi-phone daemon` CLI subcommand, bump `pyproject.toml` to `0.2.0`, and tag the first clean Stage-1 milestone (`v0.2.0`) before shifting focus to Stage-2 adoption.
 
 ### Phase 3 (External Repository — NOT in `src/tspi_phone/`): Stage-2 Persistent Agent Runtime (`liveFullDuplexRK3576drivePhone`)
@@ -126,4 +126,4 @@ All `tspi_phone` PRs branch from `main`, run full unit tests + non-root `lckfb` 
   - **Dual-Scope Visual `ActionGuard`** (full-screen text detect + selective recognition of target + top/center dialog headline + bottom checkout bar, closing Canvas/image payment bypasses);
   - Strict **4-condition cold-launch splash-ad skip** (normal modal `×` stays hint-only `v#close_*`, never auto-clicked without LLM) + optional L0.5 semantic intent router (`~8 ms`);
   - Optional decoupled `imx415-cam` zero-idle-power physical-to-digital workflows (receipts/labels/QR codes/out-of-band USB-debugging recovery; never optical capture of `FLAG_SECURE` screens);
-  - Optional Tier-B `extras/rkmpp` (`scrcpy-server v3.x` → `h264_rkmpp` + `RGA2-Pro`) for continuous high-FPS visual tasks.
+  - Optional external Tier-B `rkmpp`/`scrcpy` plugin repo (`scrcpy-server v3.x` → `h264_rkmpp` + `RGA2-Pro`) for continuous high-FPS visual tasks.

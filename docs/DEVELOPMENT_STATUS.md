@@ -13,12 +13,12 @@ This document candidly records the current verified state of `tspi_phone`, histo
 - **Architectural Convergence & Scope Freeze (PR #9 – PR #10)**:
   - **Repository boundary locked**: `src/tspi_phone/` is frozen as the Stage-1 smartphone control engine; Phase 3 (Agent runtime / Live Voice) belongs to `liveFullDuplexRK3576drivePhone`, and Phase 4 (NPU/vision sidecar) belongs to separate plugin repos.
   - **Hand-assembled Dalvik bytecode frozen**: `_tspi_ctrl_builder.py` / `_dex_asm.py` accept bug/security fixes only (no new hand-assembled commands).
-  - **PR #9 (Active)**: Sync docs/redlines and prune stale remote refs.
+  - **PR #9 (Docs & Governance Convergence — Completed)**: Sync docs/redlines and prune stale remote refs.
   - **PR #10 (Next)**: Remove half-wired `daemon.py` / `tspi-phone daemon` (which regressed lock-free barge-in and is unneeded for Stage-2's in-process `PhoneController`), bump version to `0.2.0`, and tag `v0.2.0`, then pivot immediately to real-device integration in `liveFullDuplexRK3576drivePhone`.
 
 ---
 
-## 1. [Historical] Early Verified Baseline (`main @ 2ef3e2e`, PR #1–#2)
+## 1. [Historical] Early Verified Baseline (`main @ ecd4516`, PR #1–#2)
 
 Tested on **LCSC TaishanPi 3M (RK3576, Debian 12 arm64, non-root `lckfb`)** + USB-attached **realme GT7 Pro Racing Edition (`RMX5090`, SM8750, Android 16 / SDK 36, ColorOS V16.1.0, `1264x2780`)**:
 
@@ -191,7 +191,7 @@ PR #6 formalizes the 4-phase complex-task architecture roadmap ([ARCHITECTURE_AN
 
 ---
 
-## 8. PR #7 Real-Device Audit Hardening (`main @ 0c6bf5e`) & PR #8 Phase-2 Unified `TspiCtrl v2` + Shared Board Daemon
+## 8. PR #7 Real-Device Audit Hardening (`main @ 0c6bf5e`) & PR #8 Phase-2 Unified `TspiCtrl v2`
 
 ### 8.1 PR #7 Real-Device Hardening Summary (`0c6bf5e`)
 - Closed 12 initial live `RMX5090` audit findings + 11 additional Stage-1/Stage-2 dual-reviewer live-hardware findings: lock-free `SIGTERM` cleanup + nonce-scoped PGID wrapper reaping (`8/8` live trials zero stray at `+0.0s`), 25+ real Android 16 / ColorOS 16 banking/brokerage/FIDO2/credential packages + focused overlay blocking, 2D 8px-quantized 120Hz fling settlement, strict `4096 B` inline JPEG cap, Android 16 `SkRegion` IME height parsing, and `open_setting("settings")` `-f 0x10008000` cross-package reset.

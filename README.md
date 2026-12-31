@@ -13,16 +13,16 @@
 2. **极速截屏与低上下文感知（实测提速 ~9x）**
    - **端侧 C 盒式滤波下采样器（`fastcap.c`）**：纯源码（~140 行 C，无第三方库），在 RK3576 上按需调用预装 `gcc -O3 -static` 编译为 arm64 静态二进制，流式接收 `screencap` 原始 RGBA 并实时完成抗锯齿盒式缩放后再经 USB 2.0 回传，结束立即删除手机端临时文件（零残留）；在不支持或无 `gcc` 环境自动回退至直连 Socket 原始 RGBA `exec:screencap`。
    - **零空闲等待控件树与统一突发引擎（`TspiCtrl v2` + 多窗口 Z 序 + 三级级联 + 显式降级元数据）**：
-     1. **Tier 1 — `TspiCtrl v2` / `fastui`（默认，零 APK、突发会话自动退出）**：由纯 Python（`_dex_asm.py` + `_tspi_ctrl_builder.py` + `fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖；当前手写字节码已按 `AGENTS.md` 红线冻结新增指令）按需生成的 `10,940 B` 只读 DEX，以 `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` 复用系统 `UiAutomation`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（根治抖音/B站/淘宝/地图/全局搜索等动效页卡死 10 秒）。支持多窗口 `getWindowsOnAllDisplays()` + Z 序遮挡过滤、进程内热态触控/按键（`16–32 ms`）、手机端 Skia JPEG 截屏（`~74–85 ms`）、5 s Toast 环形缓冲与事件驱动 `WAIT_QUIET`，空闲或退出时无条件清理进程、临时 DEX 及 `oat` 侧车文件（零残留），并支持 `fastui_daemon=False` 回退单次模式；
+     1. **Tier 1 — `TspiCtrl v2` / `fastui`（默认，零 APK、突发会话自动退出）**：由纯 Python（`_dex_asm.py` + `_tspi_ctrl_builder.py` + `fastui_dex.py`，零 `javac`/`d8` 与预编译二进制依赖；当前手写字节码已按 `AGENTS.md` 红线冻结新增指令）按需生成的 `10,940 B` 只读 DEX，以 `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` 复用系统 `UiAutomation`，**跳过原生 `uiautomator dump` 写死的 `waitForIdle(1000, 10000)` 死等**（根治抖音/B站/淘宝/地图/全局搜索等动效页卡死 10 秒）。支持多窗口 `getWindowsOnAllDisplays()` + Z 序遮挡过滤、进程内热态触控/按键（`16–32 ms`）、手机端 Skia JPEG 截屏（`540px` 实测 `84.5 ms`）、5 s Toast 环形缓冲与事件驱动 `WAIT_QUIET`，空闲或退出时无条件清理进程、临时 DEX 及 `oat` 侧车文件（零残留），并支持 `fastui_daemon=False` 回退单次模式；
      2. **Tier 2 — 原生 `uiautomator dump --compressed /dev/tty`**：当系统签名或隐藏 API 变更导致 `fastui` 不可用时自动无缝回退；
      3. **Tier 3 — `dumpsys` 轻量视图回退（`mode="auto"`）**：仅当完整无障碍采集失败时回退，并在结果中**显式标注 `source="dumpsys"`、`degraded_from="full"`、`degraded_reason` 与 `text_omitted=true`**，防止 Agent 误把结构性缺文本的视图当作真实文本为空。
    - **低上下文预算、语义折叠、高杠杆原语与可选 Set-of-Mark（`annotate_som=True`）**：递归将无交互子文本无损折叠进可点击父容器，按顶/底操作区保护节点预算并附带 `ui_epoch` 防陈旧点击（`StaleElementError`）；提供原子 `Act-and-Diff`（`observe_after="diff"`）、受控 2–5 步微计划（`phone_plan`）、板端本地滚动查找/分页聚合（`phone_scroll_find` / `phone_collect_list`）及原生分辨率 ROI 裁剪放大（`phone_observe_roi`，严格 `<= 96 KiB`）。
 3. **免 APK 中文输入多策略级联**
-   - 针对 Android 16 原生 `input text "中文"` 直接触发 `NullPointerException` 崩溃的问题，内置多级无痛策略：
-     1. **热态零剪贴板直写（`TspiCtrl v2` `ACTION_SET_TEXT`）**：对非密码、非 `FLAG_SECURE` 聚焦输入框直接写入中文/Emoji 并回读自校验（实测 **`8–33 ms`**，完全不触碰系统剪贴板），回读不符自动回退清理重填；
+   - 针对 Android 16 原生 `input text "中文"` 直接触发 `NullPointerException` 崩溃的问题，在 `strategy="auto"` 下按如下顺序级联：
+     1. **热态零剪贴板直写（`TspiCtrl v2` `ACTION_SET_TEXT`）**：当 `TspiCtrl v2` 已处于热态、目标框非密码且非 `FLAG_SECURE`，且满足 `clear_first=True` 或已知目标框为空时，直接写入中文/Emoji 并回读自校验（实测 **`7.7–33.4 ms`**，完全不触碰系统剪贴板）；回读不符时自动清理并回退；
      2. 检测到 `ADBKeyboard` 时优先使用 `ADB_INPUT_B64` 广播；
-     3. **原生零 APK 剪贴板方案**：通过实测验证的 Android 14–16 规范 `IClipboard.setPrimaryClip` UTF-8 (`string8`) Parcel 写入剪贴板（`~80 ms`）+ `KEYCODE_PASTE (279)`（含剪贴板原样恢复），无需安装第三方 APK 或切换输入法，并自动检测锁屏状态；
-     4. 纯安全 ASCII 短串直通 `input text` 快速路径。
+     3. 纯安全 ASCII 短串（`[A-Za-z0-9._:@/+-]+`）直通 `input text` 快速路径（不触碰剪贴板）；
+     4. **原生零 APK 剪贴板方案**：通过实测验证的 Android 14–16 规范 `IClipboard.setPrimaryClip` UTF-8 (`string8`) Parcel 写入剪贴板（`~80 ms`）+ `KEYCODE_PASTE (279)`（可选开启 `--restore-clipboard` / `restore_clipboard=True` 恢复原剪贴板），无需安装第三方 APK 或切换输入法，并自动检测锁屏状态。
 4. **支付与敏感页面强制人工确认护栏（`ActionGuard` + TOCTOU 复验）**
    - 结合**跨窗口预裁剪全树安全扫描**与**两级动作作用域护栏**（Tier-A 全屏锁定 / Tier-B 提交确认门禁），覆盖支付宝/微信支付/云闪付/银行与券商/FIDO2 凭据/权限授权/安装卸载/恢复出厂、聚焦与悬浮窗口 `FLAG_SECURE` 及敏感控件文案，并在派发前执行 **TOCTOU 窗口指纹复验**。
    - 命中风险时强制拦截并抛出 `GuardBlockedError`（`code="confirmation_required"`，详情位于 `exc.confirmation` / `exc.details`，CLI/MCP 统一通过 `exc.to_response_dict()` 返回含 **单次有效、60s 过期、绑定动作与页面指纹的 `confirm_token`** 的结构化拦截结果）；安全只读查询与逃生键（`back` / `home` / `sleep`）永不阻塞。
@@ -38,12 +38,12 @@
 
 | 能力项 | 实测基线 | 本引擎方案 | 实测表现 |
 | :--- | :--- | :--- | :--- |
-| 亮屏彩色截图 + 缩略 JPEG | `screencap -p` + PIL：`3003 ms`（4.56 MB PNG） | 热态 `TspiCtrl v2` 手机端 Skia JPEG / 回退 `fastcap` 盒式下采样 | **`74–85 ms`（热态 Skia JPEG，`43 KiB`）** / `301–416 ms`（`fastcap` 热态），体积 `<= 96 KiB` |
+| 亮屏彩色截图 + 缩略 JPEG | `screencap -p` + PIL：`3003 ms`（4.56 MB PNG） | 热态 `TspiCtrl v2` 手机端 Skia JPEG / 回退 `fastcap` 盒式下采样 | **`84.5 ms`（热态 `540px` Skia JPEG，`43.1 KiB`）** / `301–416 ms`（`fastcap` 热态），体积 `<= 96 KiB` |
 | 无 C 工具回退截图 | `screencap -p` + PIL：`3003 ms` | 直连 Socket 原始 RGBA `exec:screencap` | **1079 ms** 端到端 JPEG（提速 **2.8x**） |
 | 设备/窗口/锁屏/`FLAG_SECURE` 状态 | 多次 `adb shell` 子进程 | 单次直连 Socket `shell,v2` 合并查询 | **~176–215 ms** |
-| 一站式低上下文感知（`observe` 含截屏 + 控件树） | 串行 `state + fastui + fastcap`：`~1885 ms` | 并发多 Socket `state` + `TspiCtrl v2` 多窗口 `DUMP_W_C` + Skia JPEG + 语义折叠 | 全量热态 **`278–315 ms`**（提速 **6×**），纯 UI `observe` **`188–201 ms`**；单次 `DUMP_W_C` **`~64–127 ms`** |
+| 一站式低上下文感知（`observe` 含截屏 + 控件树） | 串行 `state + fastui + fastcap`：`~1885 ms` | 并发多 Socket `state` + `TspiCtrl v2` 多窗口 `DUMP_W_C` + Skia JPEG + 语义折叠 | 全量热态 **`278–315 ms`**（提速 **6×**），进程内纯 UI `observe` **`~188 ms`**；单次多窗口 `DUMP_W_C` **`~64 ms`**（单窗口 `DUMP_C` `83–127 ms`） |
 | 触控与按键注入 | `adb shell input`（`~230–350 ms`） | 热态 `TspiCtrl v2` 进程内 `injectInputEvent` / 冷态直通 `input` | 热态 `tap`/`key` **`16–32 ms`**（提速 **10×**）；冷态 `key("home")` **`227 ms`**（避免 880 ms ART 冷启） |
-| 中文与 Emoji 输入（零第三方 APK） | `input text "你好"` 触发 Android 16 NPE 崩溃 | 热态自校验零剪贴板 `ACTION_SET_TEXT` → `ADBKeyboard` → Android 14–16 `IClipboard` 粘贴并恢复 | 热态直写 **`8–33 ms`**（零剪贴板扰动）；剪贴板回退 **`295 ms`**（含原样恢复），免装 APK |
+| 中文与 Emoji 输入（零第三方 APK） | `input text "你好"` 触发 Android 16 NPE 崩溃 | 热态自校验零剪贴板 `ACTION_SET_TEXT` → `ADBKeyboard` → ASCII 直通 / Android 14–16 `IClipboard` 粘贴 | 热态直写 **`7.7–33.4 ms`**（零剪贴板扰动）；剪贴板回退 **`295 ms`**（开启 `restore_clipboard=True` 含原样恢复），免装 APK |
 | 系统快捷操作（直达设置 / 全局搜索） | 人工翻页截图寻找 | `open_setting` / `open_global_search` / L0 `fastpath` | 蓝牙设置直达 **255 ms** / 全局搜索直达 **122 ms** |
 
 ### 板端 Agent 多推理等级评测（Gemini 4 Helium + `tspi_phone` MCP）
